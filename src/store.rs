@@ -3,9 +3,9 @@ use crate::fs::{
     store_blob_streaming, write_atomic_fsync,
 };
 use crate::kernel::{
-    AdmittedStep, CONFIG_FILE, Delta, Entry, LawSpec, LenrekError, ProofNode, Result, STORE_DIR,
-    StepKind, Tree, VerifiedChain, hash_blob, invert, is_ignored, is_valid_hex64, project,
-    validate_law, verify_cas, verify_chain,
+    AdmittedStep, CONFIG_FILE, Delta, DeltaEntry, Entry, LawConfig, LawSpec, LenrekError,
+    ProofNode, Result, STORE_DIR, StepKind, Tree, VerifiedChain, hash_blob, invert, is_ignored,
+    is_valid_hex64, project, validate_law, verify_cas, verify_chain,
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, unlinkat};
@@ -167,6 +167,23 @@ pub fn load_verified_baseline(
     Ok((ws, objs, nodes_dir, verified))
 }
 
+fn derive_target_law(objs: &SafeDir, delta: &[DeltaEntry]) -> Result<Option<LawConfig>> {
+    let Some(d) = delta.iter().find(|d| d.path == CONFIG_FILE) else {
+        return Ok(None);
+    };
+    let Some(Entry::File { sha256, .. }) = &d.new else {
+        return Err(LenrekError::Tampered(
+            "delta removes or symlinks lenrek.toml".into(),
+        ));
+    };
+    let bytes = objs
+        .read_file_bytes(sha256)
+        .map_err(|_| LenrekError::Tampered("missing target lenrek.toml blob".into()))?;
+    let raw = std::str::from_utf8(&bytes)
+        .map_err(|_| LenrekError::Tampered("non-UTF-8 target lenrek.toml".into()))?;
+    Ok(Some(parse_law_toml(raw)?.law))
+}
+
 fn recover_wal_locked(
     ws_path: &Path,
     ws: &SafeDir,
@@ -183,9 +200,12 @@ fn recover_wal_locked(
         .map_err(|e| LenrekError::Tampered(format!("corrupt WAL: {e}")))?;
     let head = read_head_from_store(store)?;
     if head == wal.target_head {
-        apply_delta_disk(ws, objs, tmp_dir, &wal.delta)?;
+        let target_law = derive_target_law(objs, &wal.delta)?;
+        apply_delta_disk(ws, objs, tmp_dir, &wal.delta, target_law.as_ref())?;
     } else {
-        apply_delta_disk(ws, objs, tmp_dir, &invert(&wal.delta))?;
+        let inv = invert(&wal.delta);
+        let target_law = derive_target_law(objs, &inv)?;
+        apply_delta_disk(ws, objs, tmp_dir, &inv, target_law.as_ref())?;
     }
     unlinkat(&store.fd, "WAL", AtFlags::empty())
         .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
@@ -276,7 +296,8 @@ pub fn commit_admitted(
         return Ok(());
     }
 
-    preflight_delta_disk(&ws, &admitted.node.delta)?;
+    let target_law = derive_target_law(&objs, &admitted.node.delta)?;
+    preflight_delta_disk(&ws, &admitted.node.delta, target_law.as_ref())?;
     let wal = WalEntry {
         target_head: Some(admitted.node.node_hash.clone()),
         delta: admitted.node.delta.clone(),
@@ -284,7 +305,13 @@ pub fn commit_admitted(
     let wal_bytes = serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?;
     write_atomic_fsync(&store.fd, "WAL", &wal_bytes, 0o600)?;
 
-    apply_delta_disk(&ws, &objs, &tmp_dir, &admitted.node.delta)?;
+    apply_delta_disk(
+        &ws,
+        &objs,
+        &tmp_dir,
+        &admitted.node.delta,
+        target_law.as_ref(),
+    )?;
 
     let (_, check_u, check_law) = scan_workspace(ws_path)?;
     let (w2_t, p2_t) = project(&check_u, &check_law.law);
@@ -292,7 +319,9 @@ pub fn commit_admitted(
         || crate::kernel::hash_world(&w2_t)? != admitted.node.w2
         || crate::kernel::hash_law(&p2_t)? != admitted.node.l2
     {
-        apply_delta_disk(&ws, &objs, &tmp_dir, &invert(&admitted.node.delta))?;
+        let inv = invert(&admitted.node.delta);
+        let rollback_law = derive_target_law(&objs, &inv)?;
+        apply_delta_disk(&ws, &objs, &tmp_dir, &inv, rollback_law.as_ref())?;
         let _ = unlinkat(&store.fd, "WAL", AtFlags::empty());
         return Err(LenrekError::Tampered("post-commit world mismatch".into()));
     }
@@ -360,7 +389,8 @@ pub fn revert_head(
     }
 
     let inv = invert(&head.delta);
-    preflight_delta_disk(&ws, &inv)?;
+    let target_law = derive_target_law(&objs, &inv)?;
+    preflight_delta_disk(&ws, &inv, target_law.as_ref())?;
     if dry_run {
         return Ok(head);
     }
@@ -378,7 +408,7 @@ pub fn revert_head(
         &serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?,
         0o600,
     )?;
-    apply_delta_disk(&ws, &objs, &tmp_dir, &inv)?;
+    apply_delta_disk(&ws, &objs, &tmp_dir, &inv, target_law.as_ref())?;
     write_atomic_fsync(
         &store.fd,
         "HEAD",

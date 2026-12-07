@@ -67,6 +67,13 @@ impl SafeDir {
         for seg in norm.split('/') {
             match mkdirat(&cur, seg, Mode::from_bits_truncate(mode)) {
                 Ok(()) | Err(Errno::EXIST) => {}
+                Err(Errno::ACCESS) => {
+                    ensure_dir_writable(&cur);
+                    match mkdirat(&cur, seg, Mode::from_bits_truncate(mode)) {
+                        Ok(()) | Err(Errno::EXIST) => {}
+                        Err(e) => return Err(io_err(e)),
+                    }
+                }
                 Err(e) => return Err(io_err(e)),
             }
             let next = openat(
@@ -551,10 +558,14 @@ fn entry_matches_disk(pfd: &OwnedFd, leaf: &str, st: Stat, expected: &Entry) -> 
     }
 }
 
-pub fn preflight_delta_disk(ws: &SafeDir, delta: &[DeltaEntry]) -> Result<()> {
+pub fn preflight_delta_disk(
+    ws: &SafeDir,
+    delta: &[DeltaEntry],
+    target_law: Option<&LawConfig>,
+) -> Result<()> {
     let deletes: HashSet<&str> = delta
         .iter()
-        .filter(|d| d.new.is_none())
+        .filter(|d| d.new.is_none() && !target_law.is_some_and(|c| is_ignored(c, &d.path)))
         .map(|d| d.path.as_str())
         .collect();
     for d in delta.iter().filter(|d| d.new.is_some()) {
@@ -641,9 +652,14 @@ pub fn apply_delta_disk(
     cas: &SafeDir,
     tmp_dir: &SafeDir,
     delta: &[DeltaEntry],
+    target_law: Option<&LawConfig>,
 ) -> Result<()> {
     // Phase 1: deletes deepest-first so directory replacements and empty-dir pruning work cleanly.
-    let mut del_list: Vec<&DeltaEntry> = delta.iter().filter(|d| d.new.is_none()).collect();
+    // Delete entries ignored under C_target are preserved losslessly on disk.
+    let mut del_list: Vec<&DeltaEntry> = delta
+        .iter()
+        .filter(|d| d.new.is_none() && !target_law.is_some_and(|c| is_ignored(c, &d.path)))
+        .collect();
     del_list.sort_by(|a, b| {
         b.path
             .matches('/')

@@ -20,7 +20,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 const HELP: &str = "\
-lenrek — sovereign proof-carrying reality kernel (v0.2.2: W ⊥ L, openat2, bind-mount)
+lenrek — sovereign proof-carrying reality kernel (v0.2.3: W ⊥ L, openat2, bind-mount)
 
 USAGE:
   lenrek init [-m <msg>] [--collapse ask|never]

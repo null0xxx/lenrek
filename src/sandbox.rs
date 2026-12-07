@@ -6,8 +6,9 @@ use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
     RulesetCreated, RulesetCreatedAttr, RulesetStatus,
 };
+use rustix::fs::{FileType, fstat};
 use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
-use rustix::process::{getgid, getuid, setsid};
+use rustix::process::{Signal, getgid, getppid, getuid, set_parent_process_death_signal, setsid};
 use rustix::thread::{UnshareFlags, set_no_new_privs};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -148,8 +149,14 @@ fn add_landlock_opt(
     dir_acc: landlock::BitFlags<AccessFs>,
     file_acc: landlock::BitFlags<AccessFs>,
 ) -> std::io::Result<RulesetCreated> {
-    if let (Ok(meta), Ok(fd)) = (fs::metadata(p), PathFd::new(p)) {
-        let acc = if meta.is_dir() { dir_acc } else { file_acc };
+    if let Ok(fd) = PathFd::new(p)
+        && let Ok(st) = fstat(&fd)
+    {
+        let acc = if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+            dir_acc
+        } else {
+            file_acc
+        };
         return rs
             .add_rule(PathBeneath::new(fd, acc))
             .map_err(std::io::Error::other);
@@ -237,6 +244,7 @@ struct ExecArgs<'a> {
     w_prime: Option<PathBuf>,
     run_tmp: PathBuf,
     timeout_secs: u64,
+    ppid: Option<u32>,
     read_allow: Vec<String>,
     rw_allow: Vec<String>,
     prog: &'a String,
@@ -244,8 +252,8 @@ struct ExecArgs<'a> {
 }
 
 fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
-    let (mut prof, mut w_live, mut w_prime, mut run_tmp, mut timeout_secs) =
-        (None, None, None, None, 120u64);
+    let (mut prof, mut w_live, mut w_prime, mut run_tmp, mut timeout_secs, mut ppid) =
+        (None, None, None, None, 120u64, None);
     let (mut read_allow, mut rw_allow, mut i) = (Vec::new(), Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
@@ -268,6 +276,10 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
             "--timeout" => {
                 i += 1;
                 timeout_secs = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(120);
+            }
+            "--ppid" => {
+                i += 1;
+                ppid = args.get(i).and_then(|s| s.parse().ok());
             }
             "--read" => {
                 i += 1;
@@ -295,6 +307,7 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
         w_prime,
         run_tmp: run_tmp?,
         timeout_secs,
+        ppid,
         read_allow,
         rw_allow,
         prog: args.get(i)?,
@@ -313,6 +326,12 @@ pub fn exec_child(args: &[String]) -> i32 {
     };
 
     let step = || -> std::io::Result<i32> {
+        set_parent_process_death_signal(Some(Signal::KILL))?;
+        if let Some(expected) = ea.ppid
+            && getppid().map(|p| p.as_raw_nonzero().get() as u32) != Some(expected)
+        {
+            return Ok(128 + 9);
+        }
         let w_live = fs::canonicalize(&ea.w_live)?;
         let w_prime = fs::canonicalize(&w_prime)?;
         let run_tmp = fs::canonicalize(&ea.run_tmp)?;
@@ -321,7 +340,7 @@ pub fn exec_child(args: &[String]) -> i32 {
         let (uid, gid) = (getuid().as_raw(), getgid().as_raw());
         let mut flags = UnshareFlags::NEWUSER | UnshareFlags::NEWNS;
         if ea.prof != Profile::ActorHost {
-            flags |= UnshareFlags::NEWNET | UnshareFlags::NEWPID;
+            flags |= UnshareFlags::NEWNET | UnshareFlags::NEWPID | UnshareFlags::NEWIPC;
         }
         #[allow(deprecated)]
         rustix::thread::unshare(flags)?;
@@ -386,6 +405,7 @@ pub fn exec_init(args: &[String]) -> i32 {
         return 2;
     };
     let step = || -> std::io::Result<()> {
+        set_parent_process_death_signal(Some(Signal::KILL))?;
         // New session/pgid inside the PID namespace detaches inherited host PGID so kill(0) cannot signal host processes.
         let _ = setsid();
         set_no_new_privs(true)?;
@@ -428,7 +448,9 @@ fn build_confined(
         .arg("--run-tmp")
         .arg(run_tmp)
         .arg("--timeout")
-        .arg(law.timeout_secs.max(1).to_string());
+        .arg(law.timeout_secs.max(1).to_string())
+        .arg("--ppid")
+        .arg(std::process::id().to_string());
     for rp in &law.read_allow {
         cmd.arg("--read").arg(rp);
     }

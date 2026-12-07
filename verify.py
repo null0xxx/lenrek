@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent zero-dependency proof verifier for lenrek v0.2.2 (implements LAW.md)."""
+"""Independent zero-dependency proof verifier for lenrek v0.2.3 (implements LAW.md)."""
 
 import hashlib
 import json
@@ -296,6 +296,23 @@ def scan_live_disk(ws: pathlib.Path, law: dict) -> dict[str, dict]:
     return out
 
 
+def no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    out: dict[str, object] = {}
+    for k, v in pairs:
+        if k in out:
+            fail(f"duplicate json key `{k}`")
+        out[k] = v
+    return out
+
+
+def load_json_strict(text: str) -> object:
+    return json.loads(
+        text,
+        object_pairs_hook=no_dup_pairs,
+        parse_constant=lambda c: fail(f"invalid json constant `{c}`"),
+    )
+
+
 def verify_workspace(ws: pathlib.Path) -> None:
     store = ws / ".lenrek"
     if os.path.lexists(store / "WAL"):
@@ -315,7 +332,7 @@ def verify_workspace(ws: pathlib.Path) -> None:
         np = store / "nodes" / f"{cur}.json"
         if np.is_symlink() or not np.is_file():
             fail(f"missing node {cur[:12]}")
-        n = json.loads(np.read_text(encoding="utf-8"))
+        n = load_json_strict(np.read_text(encoding="utf-8"))
         if type(n.get("node_hash")) is not str or n.get("node_hash") != cur or node_canonical_hash(n) != cur:
             fail(f"node hash mismatch {cur[:12]}")
         chain.append(n)

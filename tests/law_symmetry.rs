@@ -991,7 +991,10 @@ fn redteam_v022_all_10_findings_closed() {
         Some("y\n"),
     );
     assert_eq!(amend_readd.status.code(), Some(0));
-    fs::create_dir_all(ws4.join("foo.d")).unwrap();
+    assert_eq!(
+        fs::read_to_string(ws4.join("foo.d/bar.rs")).unwrap(),
+        "v1\n"
+    );
     fs::write(ws4.join("foo.d/bar.rs"), "modified-while-ignored\n").unwrap();
     let rev4 = run_lenrek(&ws4, &c4, &h4, &["revert"], Some("y\n"));
     assert_eq!(rev4.status.code(), Some(1));
@@ -1184,4 +1187,185 @@ fn redteam_v022_all_10_findings_closed() {
         "FIFO ancestor wrote WAL!"
     );
     assert_eq!(run_verify_py(&ws8).status.code(), Some(0));
+}
+
+#[test]
+fn redteam_v023_ipc_pdeathsig_0555_keep_ignored_and_json_strict() {
+    // 1. Dir0555 -> Dir0555/newsub/f.txt succeeds cleanly via lazy ensure_subdir without leaving WAL
+    let (_tmp, ws, cache, home) = setup_ws(
+        "[law]\ncollapse = \"auto\"\n[[invariant]]\nname = \"ok\"\ncmd = [\"test\", \"-f\", \"ok.flag\"]\nweight = 10\n",
+    );
+    fs::create_dir_all(ws.join("x")).unwrap();
+    fs::write(ws.join("x/old.txt"), "1\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::set_permissions(ws.join("x"), fs::Permissions::from_mode(0o555)).unwrap();
+    let r0555 = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "mkdir -p x/newsub && echo hi > x/newsub/f.txt && touch ok.flag",
+        ],
+        None,
+    );
+    assert_eq!(
+        r0555.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&r0555.stderr)
+    );
+    assert!(!ws.join(".lenrek/WAL").exists());
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+    // 2. Lossless keep-ignored: amend un-ignores notes.tmp, revert returns to C1 AND preserves notes.tmp on disk!
+    let (_tmp2, ws2, c2, h2) = setup_ws(
+        "[law]\nignore_suffixes = [\".tmp\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n",
+    );
+    fs::write(ws2.join("notes.tmp"), "important draft\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws2, &c2, &h2, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws2,
+            &c2,
+            &h2,
+            &[
+                "amend",
+                "--",
+                "sh",
+                "-c",
+                "cat > lenrek.toml << 'EOF'\n[law]\nignore_suffixes = []\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\nEOF",
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fs::read_to_string(ws2.join("notes.tmp")).unwrap(),
+        "important draft\n"
+    );
+    assert_eq!(
+        run_lenrek(&ws2, &c2, &h2, &["revert"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        fs::read_to_string(ws2.join("notes.tmp")).unwrap(),
+        "important draft\n"
+    );
+    assert_eq!(
+        run_lenrek(&ws2, &c2, &h2, &["verify"], None).status.code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws2).status.code(), Some(0));
+
+    // 3. Strict JSON parity in verify.py: duplicate keys (top-level + nested) & NaN/Infinity rejected identically to serde_json
+    let head2 = fs::read_to_string(ws2.join(".lenrek/HEAD")).unwrap();
+    let np2 = ws2.join(format!(".lenrek/nodes/{}.json", head2.trim()));
+    let orig2 = fs::read_to_string(&np2).unwrap();
+    fs::set_permissions(&np2, fs::Permissions::from_mode(0o644)).unwrap();
+    for bad in [
+        orig2.replace("\"version\": 1,", "\"version\": 999,\n  \"version\": 1,"),
+        orig2.replace("\"energy\": 0,", "\"energy\": 1,\n    \"energy\": 0,"),
+        orig2.replace("\"energy\": 0,", "\"energy\": NaN,"),
+        orig2.replace("\"energy\": 0,", "\"energy\": Infinity,"),
+    ] {
+        fs::write(&np2, bad).unwrap();
+        assert_eq!(
+            run_lenrek(&ws2, &c2, &h2, &["verify"], None).status.code(),
+            Some(1)
+        );
+        assert_eq!(run_verify_py(&ws2).status.code(), Some(1));
+    }
+    fs::write(&np2, orig2).unwrap();
+
+    // 4. PR_SET_PDEATHSIG(SIGKILL): SIGKILLing outer lenrek leaves 0 orphan __exec / PID 1 / probe children
+    let (_tmp3, ws3, c3, h3) = setup_ws(
+        "[law]\ntimeout_secs = 20\n[[invariant]]\nname = \"slp\"\ncmd = [\"sh\", \"-c\", \"exec sleep 19\"]\nweight = 10\n",
+    );
+    let mut child = Command::new(bin())
+        .arg("status")
+        .current_dir(&ws3)
+        .env("XDG_RUNTIME_DIR", &c3)
+        .env("XDG_CACHE_HOME", &c3)
+        .env("HOME", &h3)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(250));
+    let _ = child.kill();
+    let _ = child.wait();
+    std::thread::sleep(std::time::Duration::from_millis(150));
+    let pg = Command::new("pgrep")
+        .args(["-f", "sleep 19"])
+        .output()
+        .unwrap();
+    assert!(
+        String::from_utf8_lossy(&pg.stdout).trim().is_empty(),
+        "orphan child survived outer SIGKILL: {}",
+        String::from_utf8_lossy(&pg.stdout)
+    );
+
+    // 5. CLONE_NEWIPC: Confined actor cannot access host SysV SHM segment when /usr/bin/python3 is present
+    if Path::new("/usr/bin/python3").exists() {
+        let out = Command::new("/usr/bin/python3")
+            .arg("-c")
+            .arg(format!(
+                r#"import ctypes, subprocess
+libc = ctypes.CDLL("libc.so.6", use_errno=True)
+libc.shmat.restype = ctypes.c_void_p
+libc.shmat.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_int]
+libc.shmdt.argtypes = [ctypes.c_void_p]
+key = 0x4C4E5223
+sid = libc.shmget(key, 4096, 0o1000 | 0o600)
+assert sid >= 0
+try:
+    p = libc.shmat(sid, None, 0)
+    ctypes.memmove(p, b"SECRET_IPC_023\0", 15)
+    libc.shmdt(p)
+    r = subprocess.run([
+        {bin_p:?}, "run", "--collapse", "ask", "--", "/usr/bin/python3", "-c",
+        "import ctypes, sys; l=ctypes.CDLL('libc.so.6', use_errno=True); s=l.shmget(0x4C4E5223, 4096, 0); sys.exit(1) if s >= 0 else open('ipc_ok', 'w').write('1')"
+    ], cwd={ws_p:?}, env={{"XDG_RUNTIME_DIR": {c_p:?}, "HOME": {h_p:?}}}, input="y\n", capture_output=True, text=True)
+    assert r.returncode == 0, f"IPC leak! rc={{r.returncode}} out={{r.stdout}} err={{r.stderr}}"
+finally:
+    libc.shmctl(sid, 0, None)
+"#,
+                bin_p = bin(),
+                ws_p = ws,
+                c_p = cache,
+                h_p = home,
+            ))
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "CLONE_NEWIPC check failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
