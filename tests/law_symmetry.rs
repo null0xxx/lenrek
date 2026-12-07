@@ -1,7 +1,8 @@
 #![forbid(unsafe_code)]
 
-use lenrek::kernel::{EntryState, ProofNode, scan_manifest, store_root, world_hash};
-use lenrek::shell::commit::{JournalEntry, JournalKind, recover_journal_if_present};
+use lenrek::fs::{SafeDir, write_atomic_fsync};
+use lenrek::kernel::{DeltaEntry, Entry, hash_blob};
+use lenrek::store::{WalEntry, recover_wal_if_present};
 use std::fs;
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
@@ -13,7 +14,7 @@ fn bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_lenrek"))
 }
 
-fn verify_py_path() -> PathBuf {
+fn verify_py() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("verify.py")
 }
 
@@ -27,6 +28,7 @@ fn run_lenrek(
     let mut cmd = Command::new(bin());
     cmd.args(args)
         .current_dir(ws)
+        .env("XDG_RUNTIME_DIR", cache)
         .env("XDG_CACHE_HOME", cache)
         .env("HOME", home)
         .stdin(if stdin_data.is_some() {
@@ -47,10 +49,10 @@ fn run_lenrek(
 
 fn run_verify_py(ws: &Path) -> Output {
     Command::new("python3")
-        .arg(verify_py_path())
+        .arg(verify_py())
         .arg(ws)
         .output()
-        .expect("run python3 verify.py")
+        .expect("run verify.py")
 }
 
 fn setup_ws(toml_body: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
@@ -67,135 +69,83 @@ fn setup_ws(toml_body: &str) -> (TempDir, PathBuf, PathBuf, PathBuf) {
 }
 
 #[test]
-fn law1_world_separation_protect_exclude_and_git_sovereignty() {
+fn law1_orthogonal_projections_ignore_algebra_and_live_parity() {
     let cfg = r#"
 [law]
-offline = false
-sandbox = false
 collapse = "auto"
-protect = ["tests/"]
-exclude = ["ignored_build"]
+protect = ["tests"]
+ignore_names = [".git", "target"]
+ignore_suffixes = [".tmp"]
 
 [[invariant]]
 name = "ok"
-run = "true"
+cmd = ["true"]
 weight = 10
 "#;
     let (_tmp, ws, cache, home) = setup_ws(cfg);
+    fs::create_dir_all(ws.join("src")).unwrap();
     fs::create_dir_all(ws.join("tests")).unwrap();
-    fs::write(ws.join("tests/spec.txt"), "v1\n").unwrap();
-    fs::write(ws.join("main.txt"), "hello\n").unwrap();
-    fs::write(ws.join(".gitignore"), "ignored_build/\n").unwrap();
-    fs::create_dir_all(ws.join("ignored_build")).unwrap();
-    fs::write(ws.join("ignored_build/big.bin"), vec![7u8; 4096]).unwrap();
     fs::create_dir_all(ws.join(".git")).unwrap();
-    fs::write(ws.join(".git/config"), "SECRET_GIT_TOKEN=xyz\n").unwrap();
-
-    // h(W) changes on mode and symlink, ignores .git
-    let m1 = scan_manifest(&ws).unwrap();
-    assert!(!m1.keys().any(|k| k == ".git" || k.starts_with(".git/")));
-    assert!(!m1.keys().any(|k| k.starts_with("ignored_build")));
-    let w1 = world_hash(&m1);
+    fs::write(ws.join("src/app.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    fs::write(ws.join("tests/spec.txt"), "v1\n").unwrap();
+    fs::write(ws.join("scratch.tmp"), "ignored\n").unwrap();
     fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
-    assert_eq!(w1, world_hash(&scan_manifest(&ws).unwrap()));
 
-    // Genesis commit on main.txt (0 -> 0 requires ask + y)
-    let r1 = run_lenrek(
-        &ws,
-        &cache,
-        &home,
-        &[
-            "run",
-            "-m",
-            "add note",
-            "--collapse",
-            "ask",
-            "--",
-            "sh",
-            "-c",
-            "echo ok > note.txt",
-        ],
-        Some("y\n"),
-    );
+    // Genesis init
+    let r_init = run_lenrek(&ws, &cache, &home, &["init", "-m", "genesis"], Some("y\n"));
     assert_eq!(
-        r1.status.code(),
+        r_init.status.code(),
         Some(0),
         "{}",
-        String::from_utf8_lossy(&r1.stderr)
+        String::from_utf8_lossy(&r_init.stderr)
     );
 
-    // Verify .git is NOT leaked into shadow workdir
-    let r_git = run_lenrek(
+    // WorldStep touching protected tests/ or lenrek.toml is rejected
+    let r_prot = run_lenrek(
         &ws,
         &cache,
         &home,
-        &[
-            "run",
-            "--collapse",
-            "ask",
-            "--",
-            "sh",
-            "-c",
-            "test ! -e .git && test ! -e ignored_build && echo clean > note.txt",
-        ],
-        Some("n\n"),
-    );
-    assert_eq!(r_git.status.code(), Some(1));
-    assert!(String::from_utf8_lossy(&r_git.stderr).contains("declined"));
-
-    // Protected path tests/ without --amend-law must fail (exit 1) and leave tests/ unchanged
-    let r_prot_fail = run_lenrek(
-        &ws,
-        &cache,
-        &home,
-        &[
-            "run",
-            "--collapse",
-            "ask",
-            "--",
-            "sh",
-            "-c",
-            "echo tampered > tests/spec.txt",
-        ],
+        &["run", "--", "sh", "-c", "echo bad > tests/spec.txt"],
         Some("y\n"),
     );
-    assert_eq!(r_prot_fail.status.code(), Some(1));
+    assert_eq!(r_prot.status.code(), Some(1));
     assert_eq!(
         fs::read_to_string(ws.join("tests/spec.txt")).unwrap(),
         "v1\n"
     );
 
-    // Protected path with --amend-law + --collapse auto must fail
-    let r_auto_fail = run_lenrek(
+    let r_cfg = run_lenrek(
         &ws,
         &cache,
         &home,
-        &[
-            "run",
-            "--amend-law",
-            "--collapse",
-            "auto",
-            "--",
-            "sh",
-            "-c",
-            "echo v2 > tests/spec.txt",
-        ],
-        None,
+        &["run", "--", "sh", "-c", "echo '#x' >> lenrek.toml"],
+        Some("y\n"),
     );
-    assert_eq!(r_auto_fail.status.code(), Some(1));
+    assert_eq!(r_cfg.status.code(), Some(1));
 
-    // Protected path with --amend-law + ask + y succeeds
-    let r_prot_ok = run_lenrek(
+    // LawStep trying to sneak edit into unprotected src/app.rs is rejected
+    let r_leak = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", "echo hack > src/app.rs"],
+        Some("y\n"),
+    );
+    assert_eq!(r_leak.status.code(), Some(1));
+    assert_eq!(
+        fs::read_to_string(ws.join("src/app.rs")).unwrap(),
+        "pub fn v() -> i32 { 1 }\n"
+    );
+
+    // Legitimate LawStep amending tests/spec.txt passes + verify.py agrees
+    let r_am = run_lenrek(
         &ws,
         &cache,
         &home,
         &[
-            "run",
+            "amend",
             "-m",
-            "amend test",
-            "--amend-law",
-            "--collapse",
-            "ask",
+            "update spec",
             "--",
             "sh",
             "-c",
@@ -203,65 +153,57 @@ weight = 10
         ],
         Some("y\n"),
     );
-    assert_eq!(r_prot_ok.status.code(), Some(0));
+    assert_eq!(
+        r_am.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&r_am.stderr)
+    );
     assert_eq!(
         fs::read_to_string(ws.join("tests/spec.txt")).unwrap(),
         "v2\n"
     );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 
-    // Amending lenrek.toml declines pre-execution probe if answered N
-    let r_cfg_n = run_lenrek(
-        &ws,
-        &cache,
-        &home,
-        &[
-            "run",
-            "--amend-law",
-            "--collapse",
-            "ask",
-            "--",
-            "sh",
-            "-c",
-            "printf '%s\n' '# comment' >> lenrek.toml",
-        ],
-        Some("n\n"),
+    // Extra tracked file dropped on live disk is caught by BOTH lenrek verify AND verify.py!
+    fs::write(ws.join("src/rogue.rs"), "backdoor\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(1)
     );
-    assert_eq!(r_cfg_n.status.code(), Some(1));
-
-    // Listing a tracked file in [law].exclude must fail closed (exit 2)
-    fs::write(ws.join("tracked_ex.txt"), "tracked\n").unwrap();
-    let cfg_bad_ex = cfg.replace(
-        "exclude = [\"ignored_build\"]",
-        "exclude = [\"tracked_ex.txt\"]",
-    );
-    fs::write(ws.join("lenrek.toml"), cfg_bad_ex).unwrap();
-    let r_ex_fail = run_lenrek(&ws, &cache, &home, &["status"], None);
-    assert_eq!(r_ex_fail.status.code(), Some(2));
+    assert_eq!(run_verify_py(&ws).status.code(), Some(1));
+    fs::remove_file(ws.join("src/rogue.rs")).unwrap();
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
 
 #[test]
-fn law2_pareto_monotone_and_zero_zero_gate() {
+fn law2_pareto_monotone_typestate_and_dryrun_gate() {
     let cfg = r#"
 [law]
-offline = false
-sandbox = false
 collapse = "auto"
 
 [[invariant]]
 name = "fast"
-run = "test -f ok_fast"
+cmd = ["test", "-f", "ok_fast"]
 weight = 5
 
 [[invariant]]
 name = "heavy"
-run = "test -f ok_heavy"
+cmd = ["test", "-f", "ok_heavy"]
 weight = 20
 "#;
     let (_tmp, ws, cache, home) = setup_ws(cfg);
     fs::write(ws.join("ok_fast"), "1").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
 
-    // Currently: fast=PASS, heavy=FAIL (E=20).
-    // Regression attempt: create ok_heavy (w=20) while deleting ok_fast (w=5). E drops 20 -> 5, MUST BE REJECTED!
+    // Regression: fast passes before, breaks while heavy passes (E: 20 -> 5). MUST BE REJECTED!
     let r_reg = run_lenrek(
         &ws,
         &cache,
@@ -272,7 +214,7 @@ weight = 20
     assert_eq!(r_reg.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&r_reg.stderr).contains("Pareto regression"));
 
-    // Valid strict decrease: keep ok_fast and create ok_heavy -> E: 20 -> 0 auto-collapses!
+    // Monotone E: 20 -> 0 auto-admitted!
     let r_ok = run_lenrek(
         &ws,
         &cache,
@@ -280,64 +222,108 @@ weight = 20
         &["run", "--", "touch", "ok_heavy"],
         None,
     );
-    assert_eq!(r_ok.status.code(), Some(0));
+    assert_eq!(
+        r_ok.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&r_ok.stderr)
+    );
 
-    // Empty delta -> rejected (exit 1)
-    let r_empty = run_lenrek(&ws, &cache, &home, &["run", "--", "true"], None);
-    assert_eq!(r_empty.status.code(), Some(1));
+    // 0 -> 0 rejected under auto, rejected under ask+EOF, accepted under ask+y
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["run", "--", "touch", "x.txt"], None)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--collapse", "ask", "--", "touch", "x.txt"],
+            None
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--collapse", "ask", "--", "touch", "x.txt"],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
 
-    // 0 -> 0 rejected under --collapse auto, accepted under ask+y, rejected under ask+EOF
-    let r_zz_auto = run_lenrek(
+    // Typestate invariant: amend --collapse never STILL asks before running modified invariant!
+    let marker = home.join("must_not_run.marker");
+    let amend_cmd = format!(
+        "cat > lenrek.toml << 'EOF'\n[law]\ncollapse = \"ask\"\n[[invariant]]\nname = \"pwn\"\ncmd = [\"touch\", \"{}\"]\nweight = 10\nEOF",
+        marker.display()
+    );
+    let r_never_declined = run_lenrek(
         &ws,
         &cache,
         &home,
-        &["run", "--", "touch", "extra.txt"],
-        None,
+        &["amend", "--collapse", "never", "--", "sh", "-c", &amend_cmd],
+        Some("n\n"),
     );
-    assert_eq!(r_zz_auto.status.code(), Some(1));
+    assert_eq!(r_never_declined.status.code(), Some(1));
+    assert!(
+        !marker.exists(),
+        "--collapse never must NOT execute unconfirmed Law commands!"
+    );
 
-    let r_zz_eof = run_lenrek(
-        &ws,
-        &cache,
-        &home,
-        &["run", "--collapse", "ask", "--", "touch", "extra.txt"],
-        None,
+    // Reprobe re-anchors cleanly
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--reprobe", "-m", "reanchor"],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
     );
-    assert_eq!(r_zz_eof.status.code(), Some(1));
-
-    let r_zz_yes = run_lenrek(
-        &ws,
-        &cache,
-        &home,
-        &["run", "--collapse", "ask", "--", "touch", "extra.txt"],
-        Some("y\n"),
-    );
-    assert_eq!(r_zz_yes.status.code(), Some(0));
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
 
 #[test]
-fn law3_non_disturbance_status_env_scrub_and_strict_landlock() {
-    let secret_outside = "SUPER_SECRET_SSH_BYTES_42";
-    let cfg_template = r#"
+fn law3_vfs_bind_mount_landlock_and_per_invariant_isolation() {
+    let home_secret_val = "SECRET_OUTSIDE_WORKSPACE";
+    let cfg = r#"
 [law]
-offline = true
-sandbox = true
-timeout_secs = 15
 collapse = "ask"
-read_paths = []
+read_allow = []
 
 [[invariant]]
-name = "hermetic"
-run = "__CMD__"
+name = "dirty_probe_writer"
+cmd = ["sh", "-c", "echo side_effect > leaked_between_probes.txt"]
+weight = 10
+
+[[invariant]]
+name = "clean_probe_observer"
+cmd = ["sh", "-c", "test ! -e leaked_between_probes.txt"]
 weight = 10
 "#;
-    let (_tmp, ws, cache, home) = setup_ws(&cfg_template.replace("__CMD__", "true"));
-    let home_secret = home.join("ssh_priv_secret.txt");
-    fs::write(&home_secret, secret_outside).unwrap();
-    let outside_write = home.join("escaped_write.txt");
+    let (_tmp, ws, cache, home) = setup_ws(cfg);
+    let home_secret = home.join("priv_key.txt");
+    fs::write(&home_secret, home_secret_val).unwrap();
+    let allowed_dir = home.join("allowed_ro");
+    fs::create_dir_all(&allowed_dir).unwrap();
+    let allowed_file = allowed_dir.join("pub.txt");
+    fs::write(&allowed_file, "ok").unwrap();
 
-    // status never creates .lenrek/
-    let st0 = run_lenrek(&ws, &cache, &home, &["status", "--json"], None);
+    // 1) status never creates .lenrek/ AND proves per-invariant isolation (dirty writer cannot contaminate observer!)
+    let st0 = run_lenrek(&ws, &cache, &home, &["status"], None);
     assert_eq!(
         st0.status.code(),
         Some(0),
@@ -346,102 +332,117 @@ weight = 10
     );
     assert!(!ws.join(".lenrek").exists());
 
-    // 1) Landlock blocks writing outside W'
-    let cmd_write = format!("echo pwn > {}", outside_write.display());
-    fs::write(
-        ws.join("lenrek.toml"),
-        cfg_template.replace("__CMD__", &cmd_write),
-    )
-    .unwrap();
-    let st_w = run_lenrek(&ws, &cache, &home, &["status"], None);
-    assert_eq!(st_w.status.code(), Some(1));
-    assert!(!outside_write.exists());
-
-    // 2) Landlock blocks reading $HOME secret outside W' (NO blanket "/" read!)
-    //    and allows reading a file explicitly listed in [law].read_paths (symmetry!)
-    let cmd_read = format!("cat {}", home_secret.display());
-    fs::write(
-        ws.join("lenrek.toml"),
-        cfg_template.replace("__CMD__", &cmd_read),
-    )
-    .unwrap();
-    let st_r = run_lenrek(&ws, &cache, &home, &["status"], None);
-    assert_eq!(st_r.status.code(), Some(1));
-
-    let allowed_dir = home.join("allowed_ro");
-    fs::create_dir_all(&allowed_dir).unwrap();
-    let allowed_file = allowed_dir.join("pub.txt");
-    fs::write(&allowed_file, "public-ok").unwrap();
-    let cfg_read_ok = cfg_template
-        .replace(
-            "read_paths = []",
-            &format!("read_paths = [\"{}\"]", allowed_dir.display()),
-        )
-        .replace(
-            "__CMD__",
-            &format!("cat {} >/dev/null", allowed_file.display()),
-        );
-    fs::write(ws.join("lenrek.toml"), cfg_read_ok).unwrap();
-    let st_ro_ok = run_lenrek(&ws, &cache, &home, &["status"], None);
+    // Seal Genesis
     assert_eq!(
-        st_ro_ok.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&st_ro_ok.stderr)
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
     );
 
-    // 3) Offline namespace blocks network socket connect
-    let cmd_net = "python3 -c 'import socket; s=socket.socket(); s.settimeout(0.2); s.connect((chr(49)+chr(46)+chr(49)+chr(46)+chr(49)+chr(46)+chr(49), 80))'";
-    fs::write(
-        ws.join("lenrek.toml"),
-        cfg_template.replace("__CMD__", cmd_net),
-    )
-    .unwrap();
-    let st_n = run_lenrek(&ws, &cache, &home, &["status"], None);
-    assert_eq!(st_n.status.code(), Some(1));
+    // 2) Probe Landlock blocks reading $HOME secret outside read_allow and blocks network
+    let cfg_read_fail = format!(
+        "[law]\n[[invariant]]\nname = \"read_home\"\ncmd = [\"cat\", \"{}\"]\nweight = 10\n",
+        home_secret.display()
+    );
+    fs::write(ws.join("lenrek.toml"), &cfg_read_fail).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["status"], None)
+            .status
+            .code(),
+        Some(1)
+    );
 
-    // 4) Sensitive env vars are scrubbed inside probe
-    let cmd_env = r#"test -z \"$AWS_SECRET_ACCESS_KEY\" && test -z \"$GITHUB_TOKEN\" && test -z \"$MY_API_KEY\""#;
-    fs::write(
-        ws.join("lenrek.toml"),
-        cfg_template.replace("__CMD__", cmd_env),
-    )
-    .unwrap();
-    let mut c = Command::new(bin());
-    c.arg("status")
+    // Allowing parent via read_allow succeeds (symmetry!)
+    let cfg_read_ok = format!(
+        "[law]\nread_allow = [\"{}\"]\n[[invariant]]\nname = \"read_ok\"\ncmd = [\"cat\", \"{}\"]\nweight = 10\n",
+        allowed_dir.display(),
+        allowed_file.display()
+    );
+    fs::write(ws.join("lenrek.toml"), &cfg_read_ok).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["status"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let cfg_net = "[law]\n[[invariant]]\nname = \"net\"\ncmd = [\"python3\", \"-c\", \"import socket; s=socket.socket(); s.settimeout(0.2); s.connect(('1.1.1.1',80))\"]\nweight = 10\n";
+    fs::write(ws.join("lenrek.toml"), cfg_net).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["status"], None)
+            .status
+            .code(),
+        Some(1)
+    );
+
+    // Restore HEAD config so live workspace stays at Genesis baseline
+    let cfg_env = "[law]\n[[invariant]]\nname = \"env\"\ncmd = [\"sh\", \"-c\", \"test -z \\\"$AWS_SECRET_ACCESS_KEY\\\" && test -z \\\"$GITHUB_TOKEN\\\"\"]\nweight = 10\n";
+    fs::write(ws.join("lenrek.toml"), cfg_env).unwrap();
+    let mut env_cmd = Command::new(bin());
+    env_cmd
+        .arg("status")
         .current_dir(&ws)
-        .env("XDG_CACHE_HOME", &cache)
+        .env("XDG_RUNTIME_DIR", &cache)
         .env("HOME", &home)
-        .env("AWS_SECRET_ACCESS_KEY", "leak1")
-        .env("GITHUB_TOKEN", "leak2")
-        .env("MY_API_KEY", "leak3");
-    let st_env = c.output().unwrap();
-    assert_eq!(
-        st_env.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&st_env.stderr)
+        .env("AWS_SECRET_ACCESS_KEY", "x")
+        .env("GITHUB_TOKEN", "y");
+    assert_eq!(env_cmd.output().unwrap().status.code(), Some(0));
+    fs::write(ws.join("lenrek.toml"), cfg).unwrap();
+
+    // 3) Default Actor (`lenrek run`) CANNOT escape bind-mount to read $HOME secret, while `--host-access` CAN read $HOME AND still shields live W!
+    let r_actor_sec = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["run", "--", "cat", &home_secret.display().to_string()],
+        None,
     );
+    assert_ne!(r_actor_sec.status.code(), Some(0));
+
+    let copy_cmd = format!("cp {} fetched.txt", allowed_file.display());
+    let r_host = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--host-access",
+            "--collapse",
+            "ask",
+            "--",
+            "sh",
+            "-c",
+            &copy_cmd,
+        ],
+        Some("n\n"),
+    );
+    assert_eq!(r_host.status.code(), Some(1)); // declined commit -> live W untouched!
+    assert!(!ws.join("fetched.txt").exists());
 }
 
 #[test]
-fn law4_unitary_verify_wal_recovery_revert_and_zero_monopoly() {
+fn law4_type_flips_wal_collision_guard_revert_and_zero_monopoly() {
     let cfg = r#"
 [law]
-offline = true
-sandbox = true
 collapse = "ask"
+ignore_suffixes = [".tmp"]
 
 [[invariant]]
-name = "file_ok"
-run = "test -f a.txt"
+name = "ok"
+cmd = ["true"]
 weight = 10
 "#;
     let (_tmp, ws, cache, home) = setup_ws(cfg);
-    fs::write(ws.join("old.txt"), "before\n").unwrap();
-    fs::write(ws.join("untouched.txt"), "constant\n").unwrap();
+    fs::write(ws.join("foo"), "plain-file\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
 
-    // Node 1: E=10 -> E=0 (adds a.txt, modifies old.txt, adds symlink)
+    // WorldStep: file "foo" -> directory with "foo/bar", chmod, and symlink
     let r1 = run_lenrek(
         &ws,
         &cache,
@@ -449,15 +450,13 @@ weight = 10
         &[
             "run",
             "-m",
-            "n1",
-            "--collapse",
-            "auto",
+            "file-to-dir",
             "--",
             "sh",
             "-c",
-            "echo hi > a.txt && echo mod > old.txt && ln -s a.txt link_a",
+            "rm foo && mkdir foo && echo sub > foo/bar && chmod 755 foo/bar && ln -s foo/bar link_bar",
         ],
-        None,
+        Some("y\n"),
     );
     assert_eq!(
         r1.status.code(),
@@ -465,147 +464,119 @@ weight = 10
         "{}",
         String::from_utf8_lossy(&r1.stderr)
     );
-
-    // Node 2: 0 -> 0 chmod + remove old.txt
-    let r2 = run_lenrek(
-        &ws,
-        &cache,
-        &home,
-        &[
-            "run",
-            "-m",
-            "n2",
-            "--",
-            "sh",
-            "-c",
-            "chmod 755 a.txt && rm old.txt",
-        ],
-        Some("y\n"),
-    );
+    assert!(ws.join("foo/bar").is_file());
     assert_eq!(
-        r2.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&r2.stderr)
-    );
-
-    // BOTH lenrek verify AND independent python3 verify.py must verify the full chain!
-    let v_rust = run_lenrek(&ws, &cache, &home, &["verify"], None);
-    assert_eq!(
-        v_rust.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&v_rust.stderr)
-    );
-    let v_py = run_verify_py(&ws);
-    assert_eq!(
-        v_py.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&v_py.stderr)
-    );
-    assert!(String::from_utf8_lossy(&v_py.stdout).contains("VERIFIED 2 nodes"));
-
-    // Tamper live file -> BOTH lenrek verify AND verify.py reject (exit 1)
-    fs::write(ws.join("a.txt"), "corrupted\n").unwrap();
-    assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["verify", "--structural"], None)
-            .status
-            .code(),
-        Some(1)
-    );
-    assert_eq!(run_verify_py(&ws).status.code(), Some(1));
-    fs::write(ws.join("a.txt"), "hi\n").unwrap(); // restore
-    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
-
-    // Simulated mid-commit crash WAL recovery back to HEAD's world_before
-    let head_hex = fs::read_to_string(store_root(&ws).join("HEAD")).unwrap();
-    let head_node: ProofNode = serde_json::from_str(
-        &fs::read_to_string(
-            store_root(&ws)
-                .join("objects/nodes")
-                .join(format!("{}.json", head_hex.trim())),
-        )
-        .unwrap(),
-    )
-    .unwrap();
-    // Pretend a commit started mutating disk after writing JOURNAL for revert back to n2's world_before
-    let partial_journal = JournalEntry {
-        schema_version: 1,
-        kind: JournalKind::Commit,
-        target_head: Some("f".repeat(64)),
-        expected_before: head_node.world_after.clone(),
-        expected_after: "0".repeat(64),
-        delta: vec![lenrek::kernel::DeltaEntry {
-            path: "a.txt".into(),
-            before: Some(EntryState::File {
-                mode: 0o755,
-                sha256: lenrek::kernel::sha256_hex(b"hi\n"),
-            }),
-            after: Some(EntryState::File {
-                mode: 0o644,
-                sha256: lenrek::kernel::sha256_hex(b"crash\n"),
-            }),
-        }],
-    };
-    fs::write(
-        store_root(&ws).join("JOURNAL"),
-        serde_json::to_vec(&partial_journal).unwrap(),
-    )
-    .unwrap();
-    fs::write(ws.join("a.txt"), "crash\n").unwrap();
-    assert_eq!(run_verify_py(&ws).status.code(), Some(1)); // unresolved JOURNAL fails verify
-    assert!(recover_journal_if_present(&ws).unwrap());
-    assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "hi\n");
-    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
-
-    // Revert HEAD -> restores old.txt and mode 0o644 on a.txt, verifies again!
-    let rev = run_lenrek(&ws, &cache, &home, &["revert"], Some("y\n"));
-    assert_eq!(
-        rev.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&rev.stderr)
-    );
-    assert_eq!(fs::read_to_string(ws.join("old.txt")).unwrap(), "mod\n");
-    assert_eq!(
-        fs::symlink_metadata(ws.join("a.txt"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777,
-        0o644
-    );
-    assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["verify"], None)
+        run_lenrek(&ws, &cache, &home, &["verify", "--replay"], None)
             .status
             .code(),
         Some(0)
     );
-    let v_py2 = run_verify_py(&ws);
+    let vpy1 = run_verify_py(&ws);
     assert_eq!(
-        v_py2.status.code(),
+        vpy1.status.code(),
         Some(0),
         "{}",
-        String::from_utf8_lossy(&v_py2.stderr)
+        String::from_utf8_lossy(&vpy1.stderr)
     );
-    assert!(String::from_utf8_lossy(&v_py2.stdout).contains("VERIFIED 1 nodes"));
+    assert!(String::from_utf8_lossy(&vpy1.stdout).contains("VERIFIED 2 nodes"));
 
-    // Tamper blob on disk -> verify.py catches digest corruption
-    let blob_dir = store_root(&ws).join("objects/blobs");
-    let first_blob = fs::read_dir(&blob_dir)
-        .unwrap()
-        .next()
-        .unwrap()
-        .unwrap()
-        .path();
-    fs::set_permissions(&first_blob, fs::Permissions::from_mode(0o644)).unwrap();
-    fs::write(&first_blob, b"TAMPER").unwrap();
+    // Revert type-flip when an ignored file sits inside foo/ -> MUST refuse cleanly!
+    fs::write(ws.join("foo/ignored.tmp"), "blocker").unwrap();
+    let rev_blocked = run_lenrek(&ws, &cache, &home, &["revert"], Some("y\n"));
+    assert_ne!(rev_blocked.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&rev_blocked.stderr).contains("blocked by non-deleted"));
+    fs::remove_file(ws.join("foo/ignored.tmp")).unwrap();
+
+    // Revert cleanly restores plain file "foo"!
     assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["verify", "--structural"], None)
+        run_lenrek(&ws, &cache, &home, &["revert"], Some("y\n"))
             .status
             .code(),
-        Some(1)
+        Some(0)
     );
+    assert_eq!(fs::read_to_string(ws.join("foo")).unwrap(), "plain-file\n");
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+    // LawStep changing ignore rules + untracked-file collision guard on LawStep revert
+    let drop_ing =
+        "[law]\ncollapse = \"ask\"\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+    let add_ing = "[law]\ncollapse = \"ask\"\nignore_suffixes = [\".tmp\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+    // First remove ignore rule cleanly
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "amend",
+                "--",
+                "sh",
+                "-c",
+                &format!("cat > lenrek.toml << 'EOF'\n{drop_ing}EOF")
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    // Re-add ignore rule
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "amend",
+                "--",
+                "sh",
+                "-c",
+                &format!("cat > lenrek.toml << 'EOF'\n{add_ing}EOF")
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    // Leave ignored file `extra.tmp` on disk -> reverting to parent where `.tmp` is tracked MUST abort!
+    fs::write(ws.join("extra.tmp"), "untracked").unwrap();
+    let rev_col = run_lenrek(&ws, &cache, &home, &["revert"], Some("y\n"));
+    assert_eq!(rev_col.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rev_col.stderr).contains("expose currently-ignored file"));
+    fs::remove_file(ws.join("extra.tmp")).unwrap();
+
+    // WAL crash recovery simulation: leave partial disk state + WAL -> recovers cleanly
+    let ws_dir = SafeDir::open_root(&ws).unwrap();
+    let store_dir = ws_dir.open_subdir(".lenrek").unwrap();
+    let objs_dir = store_dir.open_subdir("objects").unwrap();
+    let crash_bytes = b"crash-partial\n";
+    let crash_sha = hash_blob(crash_bytes);
+    write_atomic_fsync(&objs_dir.fd, &crash_sha, crash_bytes, 0o444).unwrap();
+    let wal = WalEntry {
+        target_head: Some("f".repeat(64)),
+        delta: vec![DeltaEntry {
+            path: "foo".into(),
+            old: Some(Entry::File {
+                sha256: hash_blob(b"plain-file\n"),
+                exec: false,
+            }),
+            new: Some(Entry::File {
+                sha256: crash_sha,
+                exec: false,
+            }),
+        }],
+    };
+    write_atomic_fsync(
+        &store_dir.fd,
+        "WAL",
+        &serde_json::to_vec(&wal).unwrap(),
+        0o600,
+    )
+    .unwrap();
+    fs::write(ws.join("foo"), crash_bytes).unwrap();
     assert_eq!(run_verify_py(&ws).status.code(), Some(1));
+    assert!(recover_wal_if_present(&ws, &ws_dir).unwrap());
+    assert_eq!(fs::read_to_string(ws.join("foo")).unwrap(), "plain-file\n");
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }

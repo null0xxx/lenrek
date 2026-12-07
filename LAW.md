@@ -1,111 +1,118 @@
-# The Four Laws of `lenrek`
+# The Four Laws of `lenrek` (v0.2)
 
 `lenrek` is defined backwards from the proof that holds at the end.
-The code (`src/kernel.rs`, `src/shell/`, and `verify.py`) is only an executor of this specification.
+This document sits **above** all implementations (`src/kernel.rs` and `verify.py`).
 
 ## Primitive
 
-`H(x) = lowercase_hex(SHA256(x))` (64 lowercase hexadecimal ASCII characters, FIPS 180-4).
-
-All lengths `u32_le(n)` and `u64_le(n)` and `u128_le(n)` are fixed-width unsigned little-endian integers.
+- `H(x) = lowercase_hex(SHA256(x))` (64 lowercase hexadecimal ASCII characters, FIPS 180-4).
+- Integers in canonical binary preimages are fixed-width unsigned **big-endian**: `u8`, `u32_be`, `u64_be`.
+- `raw32(hex64)` is the 32-byte raw digest of a 64-char hex string.
+- `enc_str(s) = u64_be(len(utf8(s))) || utf8(s)`.
 
 ---
 
-## Law I — Identity & Separation ($W \perp L$)
+## Law I — Single Tracked Map `U` & Orthogonal Projections ($W \perp L$)
 
-### Tracked Workspace (`Tracked(W)`)
-- Paths are relative UTF-8 POSIX paths (`/`), with no leading `/`, no `.` or `..` segments, and no NUL bytes.
-- Symlink targets (if present) are valid UTF-8 strings.
-- Excluded unconditionally: any path containing a component ASCII-case-insensitively equal to `.lenrek` or `.git`.
-- `.gitignore` rules inside `W` ONLY are honored (`parents = false`, `git_global = false`, `git_exclude = false`, `require_git = false`, `hidden = false`).
-- Special files (FIFOs, sockets, device nodes) are skipped without opening.
-- `[law].exclude` in `lenrek.toml` names ignored build caches omitted from shadow copies; it MUST NOT match any tracked file in `Tracked(W)` (fail-closed).
+### Canonical Paths & Entries
+- Every tracked path is a relative UTF-8 POSIX path $p = s_1 / s_2 / \dots / s_k$:
+  non-empty, no leading or trailing `/`, no `.` or `..` segments, no `\0` or `\n` or `\`.
+- `Entry` is one of:
+  - `File { sha256: hex64, exec: bool }` where `sha256 = H_blob(bytes)` and `exec = (st_mode & 0o111) != 0` (restored as `0o755` / `0o644` regardless of `umask`).
+  - `Symlink { target: String }` (valid UTF-8, never `\0`, symlinks are never followed).
+- Special files (FIFOs, sockets, device nodes) and empty directories are never tracked.
+- `lenrek.toml` MUST be a regular file (`S_ISREG`, never a symlink) and is unconditionally tracked.
 
-### World Manifest (`LENREK-W1`)
-Entries are sorted in ascending UTF-8 byte order of `path`:
-- Regular file canonical line:
-  `b"F\0" || path_utf8 || b"\0" || format!("{:04o}", mode & 0o777) || b"\0" || sha256_hex || b"\n"`
-- Symlink canonical line (non-Unix regular files use mode `0o644` if read-only `0o444`, or `0o755`/`0o644` as observed):
-  `b"L\0" || path_utf8 || b"\0" || u64_le(target_utf8.len()) || target_utf8 || b"\n"`
+### Parser-Free 3-Set Ignore Algebra (Strictly Inside `[law]` of `lenrek.toml`)
+Given path $p = s_1 / s_2 / \dots / s_k$ (`p != "lenrek.toml"`):
+- Excluded iff:
+  1. $s_1 = \texttt{".lenrek"}$ (unconditional axiom), OR
+  2. $\exists\, i \in \{1..k\}: s_i \in L.\text{ignore\_names}$, OR
+  3. $\exists\, q \in L.\text{ignore\_prefixes}: p = q \lor p \text{ starts with } q \texttt{"/"}$, OR
+  4. $\exists\, x \in L.\text{ignore\_suffixes}: s_k \text{ ends with } x$.
+- Ignored subtrees are excluded during workspace scans and are absent from the clean baseline `U`.
 
-Manifest encoding:
+### Pure Orthogonal Projections (`W ∩ P = ∅`)
+Let $C = \text{parse\_toml}(U[\texttt{"lenrek.toml"}])$.
+A path $k \in \text{dom}(U)$ satisfies `is_protected(C, k)` iff:
+`k == "lenrek.toml"` OR $\exists\, q \in C.\text{protect}: k = q \lor k \text{ starts with } q \texttt{"/"}$.
+
+- `P(U) = { (k, v) ∈ U | is_protected(C, k) }`
+- `W(U) = { (k, v) ∈ U | ¬is_protected(C, k) }`
+
+### Canonical Preimages
 ```text
-manifest_bytes = b"LENREK-W1\0" || concat(canonical_line(e) for e in sorted_entries)
-h(W) = H(manifest_bytes)
+H_blob(bytes) = H("lenrek:blob:v1\0" || bytes)
+
+enc_opt_e(None)                       = 0x00
+enc_opt_e(Some(File{sha256, exec}))   = 0x01 || raw32(sha256) || u8(exec ? 1 : 0)
+enc_opt_e(Some(Symlink{target}))      = 0x02 || enc_str(target)
+
+H_map(domain, M) = H(
+    domain
+ || u64_be(len(M))
+ || concat(enc_str(k) || enc_opt_e(Some(v)) for (k, v) sorted ascending by utf8(k))
+)
+
+h(W) = H_map("lenrek:world:v1\0", W(U))
+h(L) = H_map("lenrek:law:v1\0",   P(U))
+
+H_delta(D) = H(
+    "lenrek:delta:v1\0"
+ || u64_be(len(D))
+ || concat(enc_str(d.path) || enc_opt_e(d.old) || enc_opt_e(d.new) for d in D)
+)
+
+enc_metrics(m) =
+    u64_be(m.energy)
+ || u64_be(len(m.passed))
+ || concat(enc_str(n) for n in sorted(m.passed))
+
+H_node(N) = H(
+    "lenrek:node:v1\0"
+ || u32_be(N.version)
+ || u8(kind_code)         // 0=genesis, 1=world, 2=law
+ || (0x00 if parent==None else 0x01 || raw32(parent))
+ || (0x00 if message==None else 0x01 || enc_str(message))
+ || raw32(w1) || raw32(w2) || raw32(l1) || raw32(l2)
+ || (0x00 if before==None else 0x01 || enc_metrics(before))
+ || enc_metrics(after)
+ || u8(confirm_code)      // 0=none, 1=zero_to_zero, 2=law_amend
+ || raw32(H_delta(delta))
+)
 ```
 
-### Law Fingerprint (`LENREK-L1`)
-Computed purely from `(Manifest, protect_prefixes)` where `protect_prefixes` are normalized, sorted, deduplicated prefixes from `[law].protect`:
-```text
-law_bytes =
-    b"LENREK-L1\0"
- || b"TOML\0" || (canonical_line("lenrek.toml") if top-level path == "lenrek.toml" ASCII-ci, else empty)
- || b"IGN\0"  || concat(canonical_line(e) for e in sorted_entries where basename(e.path) == ".gitignore" ASCII-ci)
- || b"PROT\0" || u64_le(prefixes.len())
-              || concat(u64_le(p.len()) || p_utf8 for p in prefixes)
-              || b"\0"
-              || concat(canonical_line(e) for e in sorted_entries where any p: e.path == p || e.path.starts_with(p + "/"))
+---
 
-h(L) = H(law_bytes)
-```
+## Law II — Orthogonal Transitions & Pareto Equilibrium (No Diagonals)
+
+Every edge in the proof graph moves along either the $W$-axis or the $L$-axis — never diagonally.
+For every config $C$, invariants specify `name`, `cmd = [...]` (direct argv), and `weight >= 1` (`checked_sum`).
+Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.weight for inv in C.invariant if inv.name ∉ passed)`.
+
+1. **Genesis (`lenrek init`):** `version = 1`, `kind = genesis`, `parent = None`, `w1 = H_map("lenrek:world:v1\0", ∅)`, `l1 = H_map("lenrek:law:v1\0", ∅)`, `before = None`, `confirmation = law_amend` (human-confirmed before executing probes), `delta = ∅ → U_0`.
+2. **WorldStep (`lenrek run`):** `kind = world`, `before == parent.after`, `l1 == l2` ($C_1 = C_2 \land P(U_1) = P(U_2)$), `delta ≠ ∅`, every `k ∈ dom(delta)` is tracked-and-unprotected under $C_1$, `before.passed ⊆ after.passed`, and either:
+   - `after.energy < before.energy` (`confirmation = none`, auto-admissible), OR
+   - `before.energy == 0 && after.energy == 0` (`confirmation = zero_to_zero`, explicit human confirmation).
+3. **LawStep (`lenrek amend`):** `kind = law`, `before == parent.after`, `confirmation = law_amend` (human-confirmed **before** running probes, regardless of `--collapse`), and no `k ∈ dom(delta)` is tracked-and-unprotected in both $C_1$ and $C_2$ — i.e. for every `k ∈ dom(delta)`, at least one holds:
+   `k == "lenrek.toml"` OR `is_protected(C1, k)` OR `is_protected(C2, k)` OR `is_ignored(C1, k)` OR `is_ignored(C2, k)`.
+   (`delta = ∅` is permitted for `--reprobe` host re-anchoring.)
 
 ---
 
-## Law II — Equilibrium & Pareto Monotonicity
+## Law III — Unconditional Non-Disturbance (Kernel VFS Confinement)
 
-A transition $W_1 \xrightarrow{\Delta} W_2$ is admissible ONLY if:
-1. $\Delta \neq \emptyset$ (every path unique, sorted ascending, `before != after`).
-2. Let `law_touched` be true iff `law_before != law_after` OR any `d.path` in $\Delta$ matches `lenrek.toml` (ASCII-ci), any `.gitignore` (ASCII-ci basename), or any `[law].protect` prefix (under before or after config).
-   - If `law_touched`:
-     - Requires explicit `--amend-law`;
-     - Forbids `--collapse auto`;
-     - If `lenrek.toml` changed, requires displaying the diff and receiving explicit confirmation BEFORE running the modified invariants.
-3. If `law_before == law_after`:
-   - **De Morgan Pareto:** no invariant `(name, run)` that passed in $W_1$ appears in `failing_after` ($\text{Passed}_1 \subseteq \text{Passed}_2$).
-   - **Lyapunov Gate:** either `energy_after < energy_before` (auto-collapsible), or `(energy_before == 0 && energy_after == 0)` (requires explicit human confirmation).
+- Observation (`status`) and execution (`run`, `amend`, `verify --replay`) NEVER mutate live $W$.
+- Each probe runs in a fresh disposable shadow `w_prime_i` + private `0700` `run_tmp_i` (`TMPDIR`) inside Linux namespaces:
+  - Detach live `W` dentry (`chdir("/")`), `CLONE_NEWUSER | CLONE_NEWNS | [CLONE_NEWNET]`, map `<uid> <uid> 1`, `mount --make-rprivate /`, `mount --bind w_prime w_live`, `chdir(w_live)`, `PR_SET_NO_NEW_PRIVS`, then Landlock ABI V3 (`HardRequirement`, `FullyEnforced`) with `w_live` + `run_tmp_i` (+ declared `rw_allow`) RW and OS runtime + `read_allow` RO (never blanket `/`).
+- Default `Actor` (`lenrek run` / `lenrek amend`) uses the same hostile-actor confinement (RW on `w_live`). Explicit `--host-access` relaxes `CLONE_NEWNET` and Landlock for trusted human editors while STILL eclipsing live `W` and `.lenrek/` behind `mount_bind`.
 
 ---
 
-## Law III — Non-Disturbance (Hermetic Shadow Execution)
+## Law IV — Unitary Reversibility, Lock-Time CAS, WAL & Zero Monopoly
 
-- Observation (`status`) and trial execution (`run`, `verify`) NEVER mutate live `W`.
-- Evaluation executes in an isolated `0700` CoW shadow `W'` outside `W` with sensitive environment variables scrubbed, bounded output capture, and process-group timeout termination (`killpg`).
-- On Linux: `offline = true` isolates network via `unshare -rn`; `sandbox = true` enforces Landlock ABI V3 (`HardRequirement` + `FullyEnforced`) with write access limited to `W'` + `/dev/null` and a **strict read allowlist** (OS runtime + `W'` + explicit `[law].read_paths`; never blanket `/`).
-- On non-Linux hosts: `offline = true` or `sandbox = true` fails closed (exit `2`).
-- `status` never creates `.lenrek/`.
-
----
-
-## Law IV — Unitary Reversibility & Zero-Monopoly Proof
-
-- `invert(Δ)` swaps `before` and `after` for every `DeltaEntry`. Applying `invert(Δ)` to $W_2$ recovers exact manifest $W_1$, and `diff(W_1, W_2) == Δ`.
-- `ProofNode` (`schema_version = 1`) commits to:
-  ```text
-  node_bytes =
-      b"LENREK-N1\0"
-   || u32_le(schema_version)
-   || opt_str(parent)
-   || opt_str(message)
-   || len_str(world_before)
-   || len_str(world_after)
-   || len_str(law_before)
-   || len_str(law_after)
-   || u64_le(energy_before)
-   || u64_le(energy_after)
-   || pairs(failing_before)
-   || pairs(failing_after)
-   || delta_enc(delta)
-   || u128_le(timestamp_ms)
-
-  id = H(node_bytes)
-  ```
-  where:
-  - `len_str(s) = u64_le(s.len()) || s_utf8`
-  - `opt_str(None) = 0u8`, `opt_str(Some(s)) = 1u8 || len_str(s)`
-  - `pairs(v) = u64_le(v.len()) || concat(len_str(a) || len_str(b) for (a, b) in v)`
-  - `delta_enc(Δ) = u64_le(Δ.len()) || concat(len_str(d.path) || opt_state(d.before) || opt_state(d.after) for d in Δ)`
-  - `opt_state(None) = 0u8`
-  - `opt_state(Some(File{mode, sha256})) = 1u8 || u32_le(mode & 0o777) || len_str(sha256)`
-  - `opt_state(Some(Symlink{target})) = 2u8 || len_str(target)`
-- Store layout: `.lenrek/{HEAD, JOURNAL, LOCK, objects/blobs/<sha256>, objects/trees/<world_hash>, objects/nodes/<node_id>.json}`.
-- Any independent program implementing this document (e.g., `verify.py`) can verify the complete proof chain and live `HEAD` workspace without running `lenrek`.
+- `delta` is strictly sorted by UTF-8 `path`, unique keys, `old != new`. `invert(D)` swaps `(old, new)`. `apply(U_1, D) = U_2` and `apply(U_2, invert(D)) = U_1`.
+- Store layout: `.lenrek/{HEAD, LOCK, WAL, objects/<sha256>, nodes/<node_hash>.json, tmp/}`.
+- Under `flock(LOCK_EX)`: rescan live disk, verify `verify_cas` before mutating disk, write verified blobs + node JSON, write `WAL` (`fsync`), run 2-phase disk apply (deletes deepest-first with ignored-file collision preflight, then creates/modifies shallowest-first), flip `HEAD` (`fsync`), unlink `WAL` (`fsync`).
+- `lenrek revert` is a unitary stack pop (`HEAD -> HEAD.parent`) across both `WorldStep` and `LawStep` (refusing `Genesis` and refusing ignored-file collisions under `C_parent`).
+- Any independent program implementing this document (e.g., `verify.py`) verifies the full chain and live disk (`W_live, L_live`) without running `lenrek`.

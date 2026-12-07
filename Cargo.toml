@@ -1,24 +1,18 @@
 [package]
 name = "lenrek"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/null0xxx/lenrek"
 description = "Sovereign proof-carrying reality kernel built backwards from 4 mathematical laws"
 
 [dependencies]
-ignore = "0.4"
-reflink-copy = "0.1"
+landlock = "0.4"
+rustix = { version = "1.1", features = ["fs", "mount", "process", "thread"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.10"
 toml = "0.8"
-
-[target.'cfg(unix)'.dependencies]
-rustix = { version = "1.1", features = ["fs", "process"] }
-
-[target.'cfg(target_os = "linux")'.dependencies]
-landlock = "0.4"
 
 [dev-dependencies]
 tempfile = "3.19"

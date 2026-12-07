@@ -1,0 +1,379 @@
+use crate::fs::{
+    SafeDir, apply_delta_disk, lock_exclusive, preflight_delta_disk, read_dir_names,
+    write_atomic_fsync,
+};
+use crate::kernel::{
+    AdmittedStep, CONFIG_FILE, Delta, Entry, LawSpec, LenrekError, ProofNode, Result, STORE_DIR,
+    StepKind, Tree, VerifiedBaseline, hash_blob, invert, is_ignored, is_valid_hex64, project,
+    validate_law, verify_cas, verify_chain,
+};
+use rustix::fs::{AtFlags, unlinkat};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WalEntry {
+    pub target_head: Option<String>,
+    pub delta: Delta,
+}
+
+pub fn parse_law_toml(raw: &str) -> Result<LawSpec> {
+    let spec: LawSpec = toml::from_str(raw)
+        .map_err(|e| LenrekError::Invalid(format!("invalid {CONFIG_FILE}: {e}")))?;
+    validate_law(spec)
+}
+
+pub fn scan_workspace(ws_path: &Path) -> Result<(SafeDir, Tree, LawSpec)> {
+    let dir = SafeDir::open_root(ws_path)?;
+    let cfg_bytes = dir
+        .read_file_bytes(CONFIG_FILE)
+        .map_err(|e| LenrekError::Invalid(format!("reading {CONFIG_FILE}: {e}")))?;
+    let cfg_str = std::str::from_utf8(&cfg_bytes)
+        .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 {CONFIG_FILE}")))?;
+    let spec = parse_law_toml(cfg_str)?;
+    let tree = dir.scan_tree(&spec.law)?;
+    if let Some(Entry::File { sha256, .. }) = tree.get(CONFIG_FILE) {
+        if *sha256 != hash_blob(&cfg_bytes) {
+            return Err(LenrekError::Invalid(format!(
+                "{CONFIG_FILE} modified during scan"
+            )));
+        }
+    } else {
+        return Err(LenrekError::Invalid(format!(
+            "missing {CONFIG_FILE} in scan"
+        )));
+    }
+    Ok((dir, tree, spec))
+}
+
+pub fn ensure_store_dirs(ws: &SafeDir) -> Result<(SafeDir, SafeDir, SafeDir)> {
+    let store = ws.ensure_subdir(STORE_DIR, 0o700)?;
+    let objs = store.ensure_subdir("objects", 0o700)?;
+    let nodes = store.ensure_subdir("nodes", 0o700)?;
+    let _tmp = store.ensure_subdir("tmp", 0o700)?;
+    Ok((store, objs, nodes))
+}
+
+pub fn has_store(ws_path: &Path) -> bool {
+    ws_path.join(STORE_DIR).is_dir()
+}
+
+pub fn read_head_from_store(store: &SafeDir) -> Result<Option<String>> {
+    let Some(bytes) = store.read_file_bytes_opt("HEAD")? else {
+        return Ok(None);
+    };
+    let s = std::str::from_utf8(&bytes)
+        .map_err(|_| LenrekError::Tampered("non-UTF-8 HEAD".into()))?
+        .trim()
+        .to_string();
+    if s.is_empty() {
+        return Ok(None);
+    }
+    if !is_valid_hex64(&s) {
+        return Err(LenrekError::Tampered("corrupt HEAD".into()));
+    }
+    Ok(Some(s))
+}
+
+pub fn load_node(nodes: &SafeDir, hash: &str) -> Result<ProofNode> {
+    if !is_valid_hex64(hash) {
+        return Err(LenrekError::Tampered("invalid node hash".into()));
+    }
+    let bytes = nodes
+        .read_file_bytes(&format!("{hash}.json"))
+        .map_err(|_| LenrekError::Tampered(format!("missing node `{}`", &hash[..12])))?;
+    let node: ProofNode = serde_json::from_slice(&bytes)
+        .map_err(|e| LenrekError::Tampered(format!("corrupt node json: {e}")))?;
+    if node.node_hash != hash {
+        return Err(LenrekError::Tampered("node filename/hash mismatch".into()));
+    }
+    node.verify_hash()?;
+    Ok(node)
+}
+
+pub fn resolve_node_hash(nodes: &SafeDir, head: &str, prefix: Option<&str>) -> Result<String> {
+    let Some(p) = prefix else {
+        return Ok(head.to_string());
+    };
+    if is_valid_hex64(p) {
+        return Ok(p.to_string());
+    }
+    if p.len() < 4 || !p.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(LenrekError::Usage(format!("invalid node prefix `{p}`")));
+    }
+    let low = p.to_ascii_lowercase();
+    let hits: Vec<String> = read_dir_names(&nodes.fd)?
+        .into_iter()
+        .filter_map(|n| {
+            n.strip_suffix(".json")
+                .filter(|s| s.starts_with(&low))
+                .map(str::to_string)
+        })
+        .collect();
+    match hits.as_slice() {
+        [one] => Ok(one.clone()),
+        [] => Err(LenrekError::Invalid(format!("node `{p}` not found"))),
+        _ => Err(LenrekError::Invalid(format!("ambiguous node prefix `{p}`"))),
+    }
+}
+
+pub fn walk_chronological(store: &SafeDir, nodes: &SafeDir) -> Result<Vec<ProofNode>> {
+    let head = read_head_from_store(store)?.ok_or_else(|| {
+        LenrekError::Invalid(
+            "repository not initialized (`HEAD` missing; run `lenrek init`)".into(),
+        )
+    })?;
+    let mut rev = Vec::new();
+    let mut seen = HashSet::new();
+    let mut cur = Some(head);
+    while let Some(id) = cur {
+        if !seen.insert(id.clone()) {
+            return Err(LenrekError::Tampered("cycle in proof chain".into()));
+        }
+        let n = load_node(nodes, &id)?;
+        cur = n.parent.clone();
+        rev.push(n);
+    }
+    rev.reverse();
+    Ok(rev)
+}
+
+pub fn load_verified_baseline(
+    ws_path: &Path,
+) -> Result<(SafeDir, SafeDir, SafeDir, VerifiedBaseline)> {
+    let (ws, live_u, live_law) = scan_workspace(ws_path)?;
+    let store = ws
+        .open_subdir(STORE_DIR)
+        .map_err(|_| LenrekError::Invalid("missing .lenrek/ store (run `lenrek init`)".into()))?;
+    if store.read_file_bytes_opt("WAL")?.is_some() {
+        return Err(LenrekError::Tampered(
+            "unresolved .lenrek/WAL present".into(),
+        ));
+    }
+    let objs = store.open_subdir("objects")?;
+    let nodes_dir = store.open_subdir("nodes")?;
+    let chain = walk_chronological(&store, &nodes_dir)?;
+    let base = verify_chain(
+        &chain,
+        |sha| objs.read_file_bytes(sha),
+        parse_law_toml,
+        &live_u,
+        &live_law,
+    )?;
+    Ok((ws, objs, nodes_dir, base))
+}
+
+pub fn recover_wal_if_present(ws_path: &Path, ws: &SafeDir) -> Result<bool> {
+    let (store, objs, _) = ensure_store_dirs(ws)?;
+    let _lock = lock_exclusive(&store.fd, "LOCK")?;
+    reap_dead_tmp_dirs(ws_path);
+    let Some(bytes) = store.read_file_bytes_opt("WAL")? else {
+        return Ok(false);
+    };
+    let wal: WalEntry = serde_json::from_slice(&bytes)
+        .map_err(|e| LenrekError::Tampered(format!("corrupt WAL: {e}")))?;
+    let head = read_head_from_store(&store)?;
+    if head == wal.target_head {
+        apply_delta_disk(ws, &objs, &wal.delta)?;
+    } else {
+        apply_delta_disk(ws, &objs, &invert(&wal.delta))?;
+    }
+    unlinkat(&store.fd, "WAL", AtFlags::empty())
+        .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
+    let _ = rustix::fs::fsync(&store.fd);
+    Ok(true)
+}
+
+fn reap_dead_tmp_dirs(ws_path: &Path) {
+    let tmp_dir = ws_path.join(STORE_DIR).join("tmp");
+    if let Ok(rd) = std::fs::read_dir(tmp_dir) {
+        for e in rd.flatten() {
+            if let Some(name) = e.file_name().to_str()
+                && let Some(pid_s) = name.strip_prefix("work-").and_then(|r| r.split('-').next())
+                && !PathBuf::from("/proc").join(pid_s).exists()
+            {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
+}
+
+pub fn commit_admitted(
+    ws_path: &Path,
+    src_tree_dir: &SafeDir,
+    admitted: &AdmittedStep,
+    expected_cas: Option<(&str, &str, &str)>,
+) -> Result<()> {
+    let ws = SafeDir::open_root(ws_path)?;
+    recover_wal_if_present(ws_path, &ws)?;
+    let (store, objs, nodes_dir) = ensure_store_dirs(&ws)?;
+    let _lock = lock_exclusive(&store.fd, "LOCK")?;
+
+    let (_, live_u, live_law) = scan_workspace(ws_path)?;
+    let live_head = read_head_from_store(&store)?;
+    match expected_cas {
+        None => {
+            if live_head.is_some() {
+                return Err(LenrekError::Invalid(
+                    "repository already initialized".into(),
+                ));
+            }
+        }
+        Some((ew, el, eh)) => verify_cas(ew, el, eh, &live_u, &live_law, live_head.as_deref())?,
+    }
+
+    preflight_delta_disk(&ws, &admitted.node.delta)?;
+
+    // Archive all referenced blobs in objects/<sha256> before touching disk.
+    for (rel, entry) in &admitted.next_tree {
+        if let Entry::File { sha256, .. } = entry {
+            store_blob_from(&objs, src_tree_dir, rel, sha256)?;
+        }
+    }
+    for d in &admitted.node.delta {
+        if let Some(Entry::File { sha256, .. }) = &d.old {
+            store_blob_from(&objs, &ws, &d.path, sha256)?;
+        }
+        if let Some(Entry::File { sha256, .. }) = &d.new {
+            store_blob_from(&objs, src_tree_dir, &d.path, sha256)?;
+        }
+    }
+
+    let node_json =
+        serde_json::to_vec_pretty(&admitted.node).map_err(|e| LenrekError::Io(e.to_string()))?;
+    write_atomic_fsync(
+        &nodes_dir.fd,
+        &format!("{}.json", admitted.node.node_hash),
+        &node_json,
+        0o444,
+    )?;
+
+    let wal = WalEntry {
+        target_head: Some(admitted.node.node_hash.clone()),
+        delta: admitted.node.delta.clone(),
+    };
+    let wal_bytes = serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?;
+    write_atomic_fsync(&store.fd, "WAL", &wal_bytes, 0o600)?;
+
+    apply_delta_disk(&ws, &objs, &admitted.node.delta)?;
+
+    let (_, check_u, check_law) = scan_workspace(ws_path)?;
+    let (w2_t, p2_t) = project(&check_u, &check_law.law);
+    if check_u != admitted.next_tree
+        || crate::kernel::hash_world(&w2_t)? != admitted.node.w2
+        || crate::kernel::hash_law(&p2_t)? != admitted.node.l2
+    {
+        apply_delta_disk(&ws, &objs, &invert(&admitted.node.delta))?;
+        let _ = unlinkat(&store.fd, "WAL", AtFlags::empty());
+        return Err(LenrekError::Tampered("post-commit world mismatch".into()));
+    }
+
+    write_atomic_fsync(
+        &store.fd,
+        "HEAD",
+        format!("{}\n", admitted.node.node_hash).as_bytes(),
+        0o644,
+    )?;
+    unlinkat(&store.fd, "WAL", AtFlags::empty()).map_err(|e| LenrekError::Io(e.to_string()))?;
+    let _ = rustix::fs::fsync(&store.fd);
+    Ok(())
+}
+
+fn store_blob_from(objs: &SafeDir, src: &SafeDir, rel: &str, expected_sha: &str) -> Result<()> {
+    if objs.read_file_bytes_opt(expected_sha)?.is_some() {
+        return Ok(());
+    }
+    let bytes = src.read_file_bytes(rel)?;
+    if hash_blob(&bytes) != expected_sha {
+        return Err(LenrekError::Tampered(format!(
+            "blob hash mismatch for `{rel}`"
+        )));
+    }
+    write_atomic_fsync(&objs.fd, expected_sha, &bytes, 0o444)
+}
+
+pub fn revert_head(
+    ws_path: &Path,
+    dry_run: bool,
+    confirm: impl FnOnce(&ProofNode) -> bool,
+) -> Result<ProofNode> {
+    let ws = SafeDir::open_root(ws_path)?;
+    recover_wal_if_present(ws_path, &ws)?;
+    let (store, objs, nodes_dir) = ensure_store_dirs(&ws)?;
+    let _lock = lock_exclusive(&store.fd, "LOCK")?;
+
+    let (_, live_u, live_law) = scan_workspace(ws_path)?;
+    let chain = walk_chronological(&store, &nodes_dir)?;
+    let base = verify_chain(
+        &chain,
+        |s| objs.read_file_bytes(s),
+        parse_law_toml,
+        &live_u,
+        &live_law,
+    )?;
+    let head = base.head;
+    if head.kind == StepKind::Genesis {
+        return Err(LenrekError::Rejected("cannot revert Genesis node".into()));
+    }
+    let parent_id = head
+        .parent
+        .as_deref()
+        .ok_or_else(|| LenrekError::Tampered("missing parent".into()))?;
+    let prev_tree = crate::kernel::apply(&live_u, &invert(&head.delta))?;
+
+    // Guard untracked-file collision on LawStep revert: check no ignored file on live disk becomes tracked under C_parent.
+    if head.kind == StepKind::Law {
+        let cfg_b = match prev_tree.get(CONFIG_FILE) {
+            Some(Entry::File { sha256, .. }) => parse_law_toml(
+                std::str::from_utf8(&objs.read_file_bytes(sha256)?)
+                    .map_err(|_| LenrekError::Tampered("bad cfg".into()))?,
+            )?,
+            _ => return Err(LenrekError::Tampered("missing parent config".into())),
+        };
+        if cfg_b.law != live_law.law {
+            let under_parent = ws.scan_tree(&cfg_b.law)?;
+            let expected_ignored_ok: Tree = prev_tree
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            for k in under_parent.keys() {
+                if !expected_ignored_ok.contains_key(k) && is_ignored(&live_law.law, k) {
+                    return Err(LenrekError::Rejected(format!(
+                        "reverting LawStep would expose currently-ignored file `{k}` under parent ignore rules"
+                    )));
+                }
+            }
+        }
+    }
+
+    let inv = invert(&head.delta);
+    preflight_delta_disk(&ws, &inv)?;
+    if dry_run {
+        return Ok(head);
+    }
+    if !confirm(&head) {
+        return Err(LenrekError::Rejected("revert declined".into()));
+    }
+
+    let wal = WalEntry {
+        target_head: Some(parent_id.to_string()),
+        delta: inv.clone(),
+    };
+    write_atomic_fsync(
+        &store.fd,
+        "WAL",
+        &serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?,
+        0o600,
+    )?;
+    apply_delta_disk(&ws, &objs, &inv)?;
+    write_atomic_fsync(
+        &store.fd,
+        "HEAD",
+        format!("{parent_id}\n").as_bytes(),
+        0o644,
+    )?;
+    unlinkat(&store.fd, "WAL", AtFlags::empty()).map_err(|e| LenrekError::Io(e.to_string()))?;
+    let _ = rustix::fs::fsync(&store.fd);
+    Ok(head)
+}

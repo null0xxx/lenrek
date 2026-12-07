@@ -1,37 +1,22 @@
-# lenrek
+# lenrek (v0.2)
 
-> **`kernel` reversed** — a sovereign, proof-carrying reality kernel built backwards from 4 mathematical laws.
+> **`kernel` reversed** — a sovereign, proof-carrying reality kernel for workspaces built backwards from 4 orthogonal mathematical laws.
 
-`lenrek` does not care who edits your files (human, script, or agent) and has zero dependency on `.git/`. It enforces conservation of reality across workspace transitions:
+## The Four Laws ([LAW.md](LAW.md))
 
-1. **Law I — Identity & Separation ($W \perp L$):** `h(W)` hashes tracked files, Unix permissions (`& 0o777`), and symlinks into a canonical `LENREK-W1` manifest. `h(L)` separately fingerprints `lenrek.toml`, `.gitignore`, and `[law].protect` paths (`LENREK-L1`).
-2. **Law II — Equilibrium & Pareto Monotonicity:** No passing invariant may regress ($\text{Passed}_1 \subseteq \text{Passed}_2$), energy must strictly decrease (or preserve `0 -> 0` under explicit human consent), and law/protected edits require `--amend-law` (never `--collapse auto`).
-3. **Law III — Non-Disturbance:** All probes run inside an isolated `0700` CoW shadow (`W'`) with scrubbed env vars, process-group timeouts, Linux network namespace isolation (`unshare -rn`), and Landlock ABI V3 (`FullyEnforced`) with a strict read-allowlist (never blanket `/`). `lenrek status` never creates `.lenrek/`.
-4. **Law IV — Unitary Reversibility & Zero-Monopoly Proof:** Every accepted transition seals an immutable `ProofNode` (`LENREK-N1`), stores CAS blobs/trees + crash-atomic WAL (`JOURNAL`), verifies backward/forward unitarity in $O(N \cdot |\Delta|)$, and can be verified completely independently by the zero-dependency Python verifier (`python3 verify.py`) implementing [`LAW.md`](LAW.md) without running `lenrek`.
+1. **Law I — Single Tree & Orthogonal Projections ($W \perp L$):** Tracked files form one finite map `U` filtered by a parser-free 3-set ignore algebra (`ignore_names`, `ignore_prefixes`, `ignore_suffixes` — zero `.gitignore` dependency). `lenrek.toml` and `protect` prefixes project cleanly into Law $P(U)$ while everything else projects into World $W(U)$, with $W \cap P = \emptyset$.
+2. **Law II — Orthogonal Transitions & Pareto Equilibrium:** Diagonal transitions mutating $W$ and $L$ together are forbidden:
+   - `WorldStep` (`lenrek run`): $L$ fixed ($C_1 = C_2 \land P_1 = P_2$), Pareto monotonicity ($\text{Passed}_1 \subseteq \text{Passed}_2$), and $E_2 < E_1$ (or confirmed $0 \to 0$).
+   - `LawStep` (`lenrek amend`): changes only `lenrek.toml`, protected paths, or ignore boundaries, enforced by an unforgeable compile-time typestate gate (`AuthorizedLaw`) requiring pre-execution confirmation even on `--collapse never`.
+3. **Law III — Kernel VFS Non-Disturbance:** Both actors and per-invariant probes execute inside `CLONE_NEWUSER | CLONE_NEWNS` with live `W` detached (`chdir("/")`) and shadowed via `mount_bind(w_prime, w_live)`. Default mode adds `CLONE_NEWNET` + Landlock ABI V3 (`FullyEnforced`, strict allowlist, zero blanket `/`); `--host-access` relaxes net/Landlock for human editors while keeping live `W` & `.lenrek/` eclipsed in VFS.
+4. **Law IV — Unitary Reversibility, Lock-Time CAS, WAL & Zero Monopoly:** Content-addressed store (`.lenrek/objects/`), crash-atomic WAL, lock-time CAS verification (`openat2(RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS)`), unitary `revert` across both `WorldStep` and `LawStep`, and 1-to-1 independent live+chain verification by [`verify.py`](verify.py) (Python 3.11+ stdlib only).
 
----
+## Architecture
 
-## Architecture (De Bruijn Split)
-
-- [`LAW.md`](LAW.md) — frozen 1-page specification *above* the code.
-- [`src/kernel.rs`](src/kernel.rs) — pure mathematical kernel (`#![forbid(unsafe_code)]`, 0 OS/shadow/CLI code).
-- [`src/shell/`](src/shell) — thin OS shell (`shadow.rs`, `probe.rs`, `commit.rs`, `mod.rs`) + [`src/main.rs`](src/main.rs).
-- [`verify.py`](verify.py) — independent Python 3 stdlib verifier (no external packages, no trust in `lenrek`).
-
----
-
-## Usage
-
-```bash
-lenrek init                                                     # Generate starter lenrek.toml
-lenrek status [--json]                                          # Measure h(W), h(L), E(W', L); exit 0 iff E == 0
-lenrek run [-m "..."] [--collapse ask|auto|never] [--amend-law] -- <cmd...>
-                                                                # Execute cmd in CoW shadow -> probe -> admit/commit
-lenrek log [--limit N] [--json]                                 # Walk verified proof chain
-lenrek show [id] [--json]                                       # Show sealed ProofNode + delta
-lenrek verify [id] [--structural] [--allow-unsafe-replay]       # Verify chain + replay invariants
-python3 verify.py                                               # Independent zero-dependency proof verification
-lenrek revert [--amend-law] [--collapse ask|never]              # Unitary HEAD rollback
-```
-
-**Exit codes:** `0` = equilibrium / verified / dry-run admitted · `1` = rejected / tampered · `2` = invalid config / CLI / isolation preflight.
+- [LAW.md](LAW.md) — frozen specification *above* all code
+- [src/kernel.rs](src/kernel.rs) — zero-I/O De Bruijn kernel (`#![forbid(unsafe_code)]`, only `sha2` + `serde`)
+- [src/fs.rs](src/fs.rs) — FD-pinned `SafeDir` (`openat2`, `ioctl_ficlone` / `copy_file_range`, 2-phase atomic delta)
+- [src/sandbox.rs](src/sandbox.rs) — unified Linux namespace + bind-mount + Landlock V3 confinement
+- [src/store.rs](src/store.rs) — CAS store, WAL recovery, lock-time CAS commits, unitary revert
+- [src/main.rs](src/main.rs) — thin CLI (`init`, `status`, `run`, `amend`, `log`, `show`, `verify`, `revert`)
+- [verify.py](verify.py) — zero-dependency independent proof witness

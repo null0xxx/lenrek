@@ -1,23 +1,24 @@
 [law]
-offline = true
-sandbox = true
 timeout_secs = 120
 collapse = "ask"
-protect = ["LAW.md", "verify.py", "tests/"]
-read_paths = ["~/.cargo", "~/.rustup"]
-exclude = ["target"]
+protect = ["LAW.md", "verify.py", "tests"]
+ignore_names = [".git", "target"]
+ignore_prefixes = []
+ignore_suffixes = []
+read_allow = ["~/.cargo", "~/.rustup"]
+rw_allow = []
 
 [[invariant]]
 name = "cargo-check"
-run = "cargo check --offline --quiet"
+cmd = ["cargo", "check", "--offline", "--quiet"]
 weight = 10
 
 [[invariant]]
 name = "cargo-clippy"
-run = "cargo clippy --offline --all-targets -- -D warnings"
+cmd = ["cargo", "clippy", "--offline", "--all-targets", "--", "-D", "warnings"]
 weight = 10
 
 [[invariant]]
 name = "kernel-unit-tests"
-run = "cargo test --offline --lib --quiet"
+cmd = ["cargo", "test", "--offline", "--lib", "--quiet"]
 weight = 10

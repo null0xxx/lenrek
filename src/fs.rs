@@ -1,0 +1,575 @@
+use crate::kernel::{
+    CONFIG_FILE, DeltaEntry, Entry, LawConfig, LenrekError, Result, Tree, hash_blob, is_ignored,
+    normalize_rel_path,
+};
+use rustix::fd::{AsFd, OwnedFd};
+use rustix::fs::{
+    AtFlags, FileType, FlockOperation, Mode, OFlags, RawDir, RenameFlags, ResolveFlags, Stat,
+    copy_file_range, fchmod, flock, fstat, fsync, ioctl_ficlone, mkdirat, open, openat, openat2,
+    readlinkat, renameat_with, statat, symlinkat, unlinkat,
+};
+use rustix::io::Errno;
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+fn io_err(e: Errno) -> LenrekError {
+    LenrekError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
+}
+
+pub struct SafeDir {
+    pub fd: OwnedFd,
+    pub root_dev: u64,
+}
+
+impl SafeDir {
+    pub fn open_root(path: &Path) -> Result<Self> {
+        let fd = open(
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io_err)?;
+        let st = fstat(&fd).map_err(io_err)?;
+        Ok(Self {
+            fd,
+            root_dev: st.st_dev,
+        })
+    }
+
+    pub fn open_subdir(&self, rel: &str) -> Result<Self> {
+        let norm = normalize_rel_path(rel)?;
+        let fd = openat2(
+            &self.fd,
+            &norm,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(io_err)?;
+        let st = fstat(&fd).map_err(io_err)?;
+        if st.st_dev != self.root_dev {
+            return Err(LenrekError::Invalid(format!(
+                "cross-device directory `{norm}`"
+            )));
+        }
+        Ok(Self {
+            fd,
+            root_dev: self.root_dev,
+        })
+    }
+
+    pub fn ensure_subdir(&self, rel: &str, mode: u32) -> Result<Self> {
+        let norm = normalize_rel_path(rel)?;
+        let mut cur = self.dup_fd()?;
+        for seg in norm.split('/') {
+            match mkdirat(&cur, seg, Mode::from_bits_truncate(mode)) {
+                Ok(()) | Err(Errno::EXIST) => {}
+                Err(e) => return Err(io_err(e)),
+            }
+            let next = openat(
+                &cur,
+                seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io_err)?;
+            let st = fstat(&next).map_err(io_err)?;
+            if st.st_dev != self.root_dev {
+                return Err(LenrekError::Invalid("cross-device subdir".into()));
+            }
+            cur = next;
+        }
+        Ok(Self {
+            fd: cur,
+            root_dev: self.root_dev,
+        })
+    }
+
+    pub fn dup_fd(&self) -> Result<OwnedFd> {
+        openat2(
+            &self.fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::empty(),
+        )
+        .map_err(io_err)
+    }
+
+    pub fn open_parent(&self, rel: &str) -> Result<(OwnedFd, String)> {
+        let norm = normalize_rel_path(rel)?;
+        match norm.rsplit_once('/') {
+            None => Ok((self.dup_fd()?, norm)),
+            Some((parent, leaf)) => {
+                let pfd = openat2(
+                    &self.fd,
+                    parent,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                )
+                .map_err(io_err)?;
+                if fstat(&pfd).map_err(io_err)?.st_dev != self.root_dev {
+                    return Err(LenrekError::Invalid("cross-device parent".into()));
+                }
+                Ok((pfd, leaf.to_string()))
+            }
+        }
+    }
+
+    pub fn open_parent_create(&self, rel: &str) -> Result<(OwnedFd, String)> {
+        let norm = normalize_rel_path(rel)?;
+        match norm.rsplit_once('/') {
+            None => Ok((self.dup_fd()?, norm)),
+            Some((parent, leaf)) => {
+                let sub = self.ensure_subdir(parent, 0o755)?;
+                Ok((sub.fd, leaf.to_string()))
+            }
+        }
+    }
+
+    pub fn open_file_ro(&self, rel: &str) -> Result<(OwnedFd, Stat)> {
+        let norm = normalize_rel_path(rel)?;
+        let fd = openat2(
+            &self.fd,
+            &norm,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(io_err)?;
+        let st = fstat(&fd).map_err(io_err)?;
+        if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile {
+            return Err(LenrekError::Invalid(format!(
+                "not a regular file: `{norm}`"
+            )));
+        }
+        if st.st_dev != self.root_dev {
+            return Err(LenrekError::Invalid(format!("cross-device file `{norm}`")));
+        }
+        Ok((fd, st))
+    }
+
+    pub fn read_file_bytes(&self, rel: &str) -> Result<Vec<u8>> {
+        let (fd, st) = self.open_file_ro(rel)?;
+        read_all_fd(&fd, st.st_size as usize)
+    }
+
+    pub fn read_file_bytes_opt(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        let norm = normalize_rel_path(rel)?;
+        match openat2(
+            &self.fd,
+            &norm,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(io_err(e)),
+            Ok(fd) => {
+                let st = fstat(&fd).map_err(io_err)?;
+                if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile {
+                    return Err(LenrekError::Tampered(format!("not regular file `{norm}`")));
+                }
+                Ok(Some(read_all_fd(&fd, st.st_size as usize)?))
+            }
+        }
+    }
+
+    pub fn scan_tree(&self, law: &LawConfig) -> Result<Tree> {
+        let mut tree = Tree::new();
+        self.scan_dir_rec(&self.fd, "", law, &mut tree)?;
+        Ok(tree)
+    }
+
+    fn scan_dir_rec(
+        &self,
+        dir_fd: &OwnedFd,
+        prefix: &str,
+        law: &LawConfig,
+        out: &mut Tree,
+    ) -> Result<()> {
+        let names = read_dir_names(dir_fd)?;
+        for name in names {
+            let rel = if prefix.is_empty() {
+                name.clone()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if is_ignored(law, &rel) {
+                continue;
+            }
+            let st = statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
+            let ft = FileType::from_raw_mode(st.st_mode as _);
+            match ft {
+                FileType::Symlink => {
+                    if rel == CONFIG_FILE {
+                        return Err(LenrekError::Invalid(
+                            "lenrek.toml cannot be a symlink".into(),
+                        ));
+                    }
+                    let raw = readlinkat(dir_fd, &name, Vec::new()).map_err(io_err)?;
+                    let target = String::from_utf8(raw.into_bytes())
+                        .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 symlink `{rel}`")))?;
+                    out.insert(rel, Entry::Symlink { target });
+                }
+                FileType::Directory => {
+                    let sub = openat(
+                        dir_fd,
+                        &name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(io_err)?;
+                    if fstat(&sub).map_err(io_err)?.st_dev != self.root_dev {
+                        return Err(LenrekError::Invalid(format!(
+                            "mount point `{rel}` disallowed"
+                        )));
+                    }
+                    self.scan_dir_rec(&sub, &rel, law, out)?;
+                }
+                FileType::RegularFile => {
+                    let fd = openat(
+                        dir_fd,
+                        &name,
+                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(io_err)?;
+                    let fst = fstat(&fd).map_err(io_err)?;
+                    if FileType::from_raw_mode(fst.st_mode as _) != FileType::RegularFile
+                        || fst.st_dev != self.root_dev
+                    {
+                        return Err(LenrekError::Invalid(format!(
+                            "file changed during scan `{rel}`"
+                        )));
+                    }
+                    let bytes = read_all_fd(&fd, fst.st_size as usize)?;
+                    out.insert(
+                        rel,
+                        Entry::File {
+                            sha256: hash_blob(&bytes),
+                            exec: (fst.st_mode & 0o111) != 0,
+                        },
+                    );
+                }
+                _ => {} // Special files (FIFOs/sockets/devices) are never opened.
+            }
+        }
+        Ok(())
+    }
+}
+
+pub fn read_dir_names(dir_fd: &impl AsFd) -> Result<Vec<String>> {
+    let mut names = Vec::new();
+    let mut buf = [const { std::mem::MaybeUninit::<u8>::uninit() }; 8192];
+    let mut rd = RawDir::new(dir_fd, &mut buf);
+    while let Some(res) = rd.next() {
+        let entry = res.map_err(io_err)?;
+        let s = entry
+            .file_name()
+            .to_str()
+            .map_err(|_| LenrekError::Invalid("non-UTF-8 filename".into()))?;
+        if s != "." && s != ".." {
+            names.push(s.to_string());
+        }
+    }
+    Ok(names)
+}
+
+pub fn read_all_fd(fd: &impl AsFd, hint: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(hint);
+    let mut chunk = [0u8; 16384];
+    loop {
+        match rustix::io::read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => out.extend_from_slice(&chunk[..n]),
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Ok(out)
+}
+
+pub fn copy_fd(src: &impl AsFd, dst: &impl AsFd) -> Result<()> {
+    if ioctl_ficlone(dst, src).is_ok() {
+        return Ok(());
+    }
+    loop {
+        match copy_file_range(src, None, dst, None, 1 << 20) {
+            Ok(0) => return Ok(()),
+            Ok(_) => continue,
+            Err(Errno::INTR) => continue,
+            Err(Errno::XDEV | Errno::NOSYS | Errno::INVAL) => break,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    let mut buf = [0u8; 32768];
+    loop {
+        let n = match rustix::io::read(src, &mut buf) {
+            Ok(0) => return Ok(()),
+            Ok(n) => n,
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        };
+        write_all_fd(dst, &buf[..n])?;
+    }
+}
+
+pub fn write_all_fd(fd: &impl AsFd, mut data: &[u8]) -> Result<()> {
+    while !data.is_empty() {
+        match rustix::io::write(fd, data) {
+            Ok(n) => data = &data[n..],
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Ok(())
+}
+
+pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u32) -> Result<()> {
+    let tmp = format!(
+        ".lenrek.tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let fd = openat(
+        dir_fd,
+        &tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(mode),
+    )
+    .map_err(io_err)?;
+    write_all_fd(&fd, bytes)?;
+    let _ = fchmod(&fd, Mode::from_bits_truncate(mode));
+    fsync(&fd).map_err(io_err)?;
+    drop(fd);
+    renameat_with(dir_fd, &tmp, dir_fd, leaf, RenameFlags::empty()).map_err(io_err)?;
+    let _ = fsync(dir_fd);
+    Ok(())
+}
+
+pub fn lock_exclusive(dir_fd: &impl AsFd, leaf: &str) -> Result<OwnedFd> {
+    let fd = openat(
+        dir_fd,
+        leaf,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o600),
+    )
+    .map_err(io_err)?;
+    flock(&fd, FlockOperation::LockExclusive).map_err(io_err)?;
+    Ok(fd)
+}
+
+pub enum BlobSource<'a> {
+    Dir(&'a SafeDir),
+    Cas(&'a SafeDir),
+}
+
+pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Result<()> {
+    for (rel, entry) in tree {
+        let (pfd, leaf) = dst.open_parent_create(rel)?;
+        match entry {
+            Entry::File { sha256, exec } => {
+                let (sfd, _) = match src {
+                    BlobSource::Dir(d) => d.open_file_ro(rel)?,
+                    BlobSource::Cas(c) => c.open_file_ro(sha256)?,
+                };
+                let mode = if *exec { 0o755 } else { 0o644 };
+                let tmp = format!(
+                    ".lenrek.tmp.{}.{}",
+                    std::process::id(),
+                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                let dfd = openat(
+                    &pfd,
+                    &tmp,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(mode),
+                )
+                .map_err(io_err)?;
+                copy_fd(&sfd, &dfd)?;
+                fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
+                drop(dfd);
+                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
+            }
+            Entry::Symlink { target } => {
+                let tmp = format!(
+                    ".lenrek.sym.{}.{}",
+                    std::process::id(),
+                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                symlinkat(target, &pfd, &tmp).map_err(io_err)?;
+                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn preflight_delta_disk(ws: &SafeDir, delta: &[DeltaEntry]) -> Result<()> {
+    let deletes: HashSet<&str> = delta
+        .iter()
+        .filter(|d| d.new.is_none())
+        .map(|d| d.path.as_str())
+        .collect();
+    for d in delta.iter().filter(|d| d.new.is_some()) {
+        if let Ok((pfd, leaf)) = ws.open_parent(&d.path)
+            && let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode as _) == FileType::Directory
+        {
+            let sub = ws.open_subdir(&d.path)?;
+            check_dir_empty_after(&sub.fd, &d.path, &deletes)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_dir_empty_after(dir_fd: &OwnedFd, prefix: &str, deletes: &HashSet<&str>) -> Result<()> {
+    for name in read_dir_names(dir_fd)? {
+        let rel = format!("{prefix}/{name}");
+        let st = statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
+        if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+            let sub = openat(
+                dir_fd,
+                &name,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io_err)?;
+            check_dir_empty_after(&sub, &rel, deletes)?;
+        } else if !deletes.contains(rel.as_str()) {
+            return Err(LenrekError::Invalid(format!(
+                "directory `{prefix}` blocked by non-deleted `{rel}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn remove_empty_dir_tree(dir_fd: &OwnedFd, pfd: &OwnedFd, leaf: &str) -> Result<()> {
+    for name in read_dir_names(dir_fd)? {
+        let sub = openat(
+            dir_fd,
+            &name,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(io_err)?;
+        remove_empty_dir_tree(&sub, dir_fd, &name)?;
+    }
+    match unlinkat(pfd, leaf, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => Ok(()),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+pub fn apply_delta_disk(ws: &SafeDir, cas: &SafeDir, delta: &[DeltaEntry]) -> Result<()> {
+    // Phase 1: deletes deepest-first so directory replacements and empty-dir pruning work cleanly.
+    let mut del_list: Vec<&DeltaEntry> = delta.iter().filter(|d| d.new.is_none()).collect();
+    del_list.sort_by(|a, b| {
+        b.path
+            .matches('/')
+            .count()
+            .cmp(&a.path.matches('/').count())
+            .then(b.path.cmp(&a.path))
+    });
+    let mut parents_to_prune = BTreeSet::new();
+    for d in del_list {
+        if let Ok((pfd, leaf)) = ws.open_parent(&d.path) {
+            match unlinkat(&pfd, &leaf, AtFlags::empty()) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => return Err(io_err(e)),
+            }
+            let _ = fsync(&pfd);
+            let mut cur = d.path.as_str();
+            while let Some((par, _)) = cur.rsplit_once('/') {
+                parents_to_prune.insert(par.to_string());
+                cur = par;
+            }
+        }
+    }
+    let mut prune_vec: Vec<String> = parents_to_prune.into_iter().collect();
+    prune_vec.sort_by(|a, b| {
+        b.matches('/')
+            .count()
+            .cmp(&a.matches('/').count())
+            .then(b.cmp(a))
+    });
+    for dir in prune_vec {
+        if let Ok((pfd, leaf)) = ws.open_parent(&dir) {
+            let _ = unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR);
+        }
+    }
+
+    // Phase 2: creates/modifies shallowest-first.
+    let mut put_list: Vec<&DeltaEntry> = delta.iter().filter(|d| d.new.is_some()).collect();
+    put_list.sort_by(|a, b| {
+        a.path
+            .matches('/')
+            .count()
+            .cmp(&b.path.matches('/').count())
+            .then(a.path.cmp(&b.path))
+    });
+    for d in put_list {
+        let (pfd, leaf) = ws.open_parent_create(&d.path)?;
+        if let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
+            && FileType::from_raw_mode(st.st_mode as _) == FileType::Directory
+        {
+            let sub = openat(
+                &pfd,
+                &leaf,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io_err)?;
+            remove_empty_dir_tree(&sub, &pfd, &leaf)?;
+        }
+        match d.new.as_ref().unwrap() {
+            Entry::File { sha256, exec } => {
+                let (sfd, _) = cas.open_file_ro(sha256)?;
+                let mode = if *exec { 0o755 } else { 0o644 };
+                let tmp = format!(
+                    ".lenrek.tmp.{}.{}",
+                    std::process::id(),
+                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                let dfd = openat(
+                    &pfd,
+                    &tmp,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(mode),
+                )
+                .map_err(io_err)?;
+                copy_fd(&sfd, &dfd)?;
+                fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
+                fsync(&dfd).map_err(io_err)?;
+                drop(dfd);
+                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
+                let _ = fsync(&pfd);
+            }
+            Entry::Symlink { target } => {
+                let tmp = format!(
+                    ".lenrek.sym.{}.{}",
+                    std::process::id(),
+                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+                );
+                symlinkat(target, &pfd, &tmp).map_err(io_err)?;
+                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
+                let _ = fsync(&pfd);
+            }
+        }
+    }
+    Ok(())
+}
