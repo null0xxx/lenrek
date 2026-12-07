@@ -306,6 +306,7 @@ pub fn store_blob_streaming(
 ) -> Result<()> {
     if let Ok(st) = statat(&objs.fd, expected_sha, AtFlags::SYMLINK_NOFOLLOW) {
         if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
+            objs.verify_blob_file(expected_sha)?;
             return Ok(());
         }
         return Err(LenrekError::Tampered(format!(
@@ -439,10 +440,16 @@ pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u3
         Mode::from_bits_truncate(mode),
     )
     .map_err(io_err)?;
-    write_all_fd(&fd, bytes)?;
-    let _ = fchmod(&fd, Mode::from_bits_truncate(mode));
-    fsync(&fd).map_err(io_err)?;
+    let res = (|| {
+        write_all_fd(&fd, bytes)?;
+        let _ = fchmod(&fd, Mode::from_bits_truncate(mode));
+        fsync(&fd).map_err(io_err)
+    })();
     drop(fd);
+    if let Err(e) = res {
+        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return Err(e);
+    }
     renameat_with(dir_fd, &tmp, dir_fd, leaf, RenameFlags::empty()).map_err(io_err)?;
     let _ = fsync(dir_fd);
     Ok(())
@@ -510,6 +517,40 @@ pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Res
     Ok(())
 }
 
+fn ensure_dir_writable(dir_fd: &impl AsFd) {
+    if let Ok(st) = fstat(dir_fd)
+        && (st.st_mode & 0o700) != 0o700
+    {
+        let _ = fchmod(dir_fd, Mode::from_bits_truncate(st.st_mode | 0o700));
+    }
+}
+
+fn entry_matches_disk(pfd: &OwnedFd, leaf: &str, st: Stat, expected: &Entry) -> Result<bool> {
+    let ft = FileType::from_raw_mode(st.st_mode as _);
+    match expected {
+        Entry::File { sha256, exec } => {
+            if ft != FileType::RegularFile || ((st.st_mode & 0o111) != 0) != *exec {
+                return Ok(false);
+            }
+            let fd = openat(
+                pfd,
+                leaf,
+                OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(io_err)?;
+            Ok(hash_blob_fd(&fd)? == *sha256)
+        }
+        Entry::Symlink { target } => {
+            if ft != FileType::Symlink {
+                return Ok(false);
+            }
+            let raw = readlinkat(pfd, leaf, Vec::new()).map_err(io_err)?;
+            Ok(raw.into_bytes() == target.as_bytes())
+        }
+    }
+}
+
 pub fn preflight_delta_disk(ws: &SafeDir, delta: &[DeltaEntry]) -> Result<()> {
     let deletes: HashSet<&str> = delta
         .iter()
@@ -517,57 +558,90 @@ pub fn preflight_delta_disk(ws: &SafeDir, delta: &[DeltaEntry]) -> Result<()> {
         .map(|d| d.path.as_str())
         .collect();
     for d in delta.iter().filter(|d| d.new.is_some()) {
+        for (idx, _) in d.path.match_indices('/') {
+            let anc = &d.path[..idx];
+            if !deletes.contains(anc)
+                && let Ok((pfd, leaf)) = ws.open_parent(anc)
+                && let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
+                && FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
+            {
+                return Err(LenrekError::Invalid(format!(
+                    "ancestor `{anc}` is not a directory"
+                )));
+            }
+        }
         if let Ok((pfd, leaf)) = ws.open_parent(&d.path)
             && let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
-            && FileType::from_raw_mode(st.st_mode as _) == FileType::Directory
         {
-            let sub = ws.open_subdir(&d.path)?;
-            check_dir_empty_after(&sub.fd, &d.path, &deletes)?;
+            if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+                check_dir_empty_after(ws, &d.path, &deletes)?;
+            } else if d.old.is_none()
+                && !entry_matches_disk(&pfd, &leaf, st, d.new.as_ref().unwrap())?
+            {
+                return Err(LenrekError::Invalid(format!(
+                    "untracked entry exists at `{}`",
+                    d.path
+                )));
+            }
         }
     }
     Ok(())
 }
 
-fn check_dir_empty_after(dir_fd: &OwnedFd, prefix: &str, deletes: &HashSet<&str>) -> Result<()> {
-    for name in read_dir_names(dir_fd)? {
-        let rel = format!("{prefix}/{name}");
-        let st = statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
-        if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
-            let sub = openat(
-                dir_fd,
-                &name,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(io_err)?;
-            check_dir_empty_after(&sub, &rel, deletes)?;
-        } else if !deletes.contains(rel.as_str()) {
-            return Err(LenrekError::Invalid(format!(
-                "directory `{prefix}` blocked by non-deleted `{rel}`"
-            )));
+fn check_dir_empty_after(ws: &SafeDir, root_rel: &str, deletes: &HashSet<&str>) -> Result<()> {
+    let mut stack = vec![root_rel.to_string()];
+    while let Some(cur) = stack.pop() {
+        let sub = ws.open_subdir(&cur)?;
+        for name in read_dir_names(&sub.fd)? {
+            let rel = format!("{cur}/{name}");
+            let st = statat(&sub.fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
+            if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+                stack.push(rel);
+            } else if !deletes.contains(rel.as_str()) {
+                return Err(LenrekError::Invalid(format!(
+                    "directory `{root_rel}` blocked by non-deleted `{rel}`"
+                )));
+            }
         }
     }
     Ok(())
 }
 
-fn remove_empty_dir_tree(dir_fd: &OwnedFd, pfd: &OwnedFd, leaf: &str) -> Result<()> {
-    for name in read_dir_names(dir_fd)? {
-        let sub = openat(
-            dir_fd,
-            &name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map_err(io_err)?;
-        remove_empty_dir_tree(&sub, dir_fd, &name)?;
+fn remove_empty_dir_tree(ws: &SafeDir, root_rel: &str) -> Result<()> {
+    let mut stack = vec![root_rel.to_string()];
+    let mut order = Vec::new();
+    while let Some(cur) = stack.pop() {
+        let sub = ws.open_subdir(&cur)?;
+        ensure_dir_writable(&sub.fd);
+        for name in read_dir_names(&sub.fd)? {
+            let st = statat(&sub.fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
+            if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+                stack.push(format!("{cur}/{name}"));
+            } else {
+                return Err(LenrekError::Invalid(format!(
+                    "directory `{cur}` not empty (`{name}`)"
+                )));
+            }
+        }
+        order.push(cur);
     }
-    match unlinkat(pfd, leaf, AtFlags::REMOVEDIR) {
-        Ok(()) | Err(Errno::NOENT) => Ok(()),
-        Err(e) => Err(io_err(e)),
+    for dir_rel in order.into_iter().rev() {
+        let (pfd, leaf) = ws.open_parent(&dir_rel)?;
+        ensure_dir_writable(&pfd);
+        match unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR) {
+            Ok(()) | Err(Errno::NOENT) => {}
+            Err(e) => return Err(io_err(e)),
+        }
     }
+    Ok(())
 }
 
-pub fn apply_delta_disk(ws: &SafeDir, cas: &SafeDir, delta: &[DeltaEntry]) -> Result<()> {
+pub fn apply_delta_disk(
+    ws: &SafeDir,
+    cas: &SafeDir,
+    tmp_dir: &SafeDir,
+    delta: &[DeltaEntry],
+) -> Result<()> {
     // Phase 1: deletes deepest-first so directory replacements and empty-dir pruning work cleanly.
     let mut del_list: Vec<&DeltaEntry> = delta.iter().filter(|d| d.new.is_none()).collect();
     del_list.sort_by(|a, b| {
@@ -580,6 +654,7 @@ pub fn apply_delta_disk(ws: &SafeDir, cas: &SafeDir, delta: &[DeltaEntry]) -> Re
     let mut parents_to_prune = BTreeSet::new();
     for d in del_list {
         if let Ok((pfd, leaf)) = ws.open_parent(&d.path) {
+            ensure_dir_writable(&pfd);
             match unlinkat(&pfd, &leaf, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT | Errno::ISDIR) => {}
                 Err(e) => return Err(io_err(e)),
@@ -601,11 +676,12 @@ pub fn apply_delta_disk(ws: &SafeDir, cas: &SafeDir, delta: &[DeltaEntry]) -> Re
     });
     for dir in prune_vec {
         if let Ok((pfd, leaf)) = ws.open_parent(&dir) {
+            ensure_dir_writable(&pfd);
             let _ = unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR);
         }
     }
 
-    // Phase 2: creates/modifies shallowest-first.
+    // Phase 2: creates/modifies shallowest-first, staging temps in .lenrek/tmp/ (never live W).
     let mut put_list: Vec<&DeltaEntry> = delta.iter().filter(|d| d.new.is_some()).collect();
     put_list.sort_by(|a, b| {
         a.path
@@ -616,29 +692,23 @@ pub fn apply_delta_disk(ws: &SafeDir, cas: &SafeDir, delta: &[DeltaEntry]) -> Re
     });
     for d in put_list {
         let (pfd, leaf) = ws.open_parent_create(&d.path)?;
+        ensure_dir_writable(&pfd);
         if let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
             && FileType::from_raw_mode(st.st_mode as _) == FileType::Directory
         {
-            let sub = openat(
-                &pfd,
-                &leaf,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(io_err)?;
-            remove_empty_dir_tree(&sub, &pfd, &leaf)?;
+            remove_empty_dir_tree(ws, &d.path)?;
         }
+        let tmp = format!(
+            "stage-{}-{}",
+            std::process::id(),
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
         match d.new.as_ref().unwrap() {
             Entry::File { sha256, exec } => {
                 let (sfd, _) = cas.open_file_ro(sha256)?;
                 let mode = if *exec { 0o755 } else { 0o644 };
-                let tmp = format!(
-                    ".lenrek.tmp.{}.{}",
-                    std::process::id(),
-                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-                );
                 let dfd = openat(
-                    &pfd,
+                    &tmp_dir.fd,
                     &tmp,
                     OFlags::WRONLY
                         | OFlags::CREATE
@@ -648,24 +718,26 @@ pub fn apply_delta_disk(ws: &SafeDir, cas: &SafeDir, delta: &[DeltaEntry]) -> Re
                     Mode::from_bits_truncate(mode),
                 )
                 .map_err(io_err)?;
-                copy_fd(&sfd, &dfd)?;
-                fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
-                fsync(&dfd).map_err(io_err)?;
+                let prep = (|| {
+                    copy_fd(&sfd, &dfd)?;
+                    fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
+                    fsync(&dfd).map_err(io_err)
+                })();
                 drop(dfd);
-                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
-                let _ = fsync(&pfd);
+                if let Err(e) = prep {
+                    let _ = unlinkat(&tmp_dir.fd, &tmp, AtFlags::empty());
+                    return Err(e);
+                }
             }
             Entry::Symlink { target } => {
-                let tmp = format!(
-                    ".lenrek.sym.{}.{}",
-                    std::process::id(),
-                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-                );
-                symlinkat(target, &pfd, &tmp).map_err(io_err)?;
-                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
-                let _ = fsync(&pfd);
+                symlinkat(target, &tmp_dir.fd, &tmp).map_err(io_err)?;
             }
         }
+        if let Err(e) = renameat_with(&tmp_dir.fd, &tmp, &pfd, &leaf, RenameFlags::empty()) {
+            let _ = unlinkat(&tmp_dir.fd, &tmp, AtFlags::empty());
+            return Err(io_err(e));
+        }
+        let _ = fsync(&pfd);
     }
     Ok(())
 }

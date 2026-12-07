@@ -14,6 +14,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WalEntry {
     pub target_head: Option<String>,
     pub delta: Delta,
@@ -48,12 +49,12 @@ pub fn scan_workspace(ws_path: &Path) -> Result<(SafeDir, Tree, LawSpec)> {
     Ok((dir, tree, spec))
 }
 
-pub fn ensure_store_dirs(ws: &SafeDir) -> Result<(SafeDir, SafeDir, SafeDir)> {
+pub fn ensure_store_dirs(ws: &SafeDir) -> Result<(SafeDir, SafeDir, SafeDir, SafeDir)> {
     let store = ws.ensure_subdir(STORE_DIR, 0o700)?;
     let objs = store.ensure_subdir("objects", 0o700)?;
     let nodes = store.ensure_subdir("nodes", 0o700)?;
-    let _tmp = store.ensure_subdir("tmp", 0o700)?;
-    Ok((store, objs, nodes))
+    let tmp = store.ensure_subdir("tmp", 0o700)?;
+    Ok((store, objs, nodes, tmp))
 }
 
 pub fn has_store(ws_path: &Path) -> bool {
@@ -171,6 +172,7 @@ fn recover_wal_locked(
     ws: &SafeDir,
     store: &SafeDir,
     objs: &SafeDir,
+    tmp_dir: &SafeDir,
     _lock: &OwnedFd,
 ) -> Result<bool> {
     reap_dead_tmp_dirs(ws_path);
@@ -181,9 +183,9 @@ fn recover_wal_locked(
         .map_err(|e| LenrekError::Tampered(format!("corrupt WAL: {e}")))?;
     let head = read_head_from_store(store)?;
     if head == wal.target_head {
-        apply_delta_disk(ws, objs, &wal.delta)?;
+        apply_delta_disk(ws, objs, tmp_dir, &wal.delta)?;
     } else {
-        apply_delta_disk(ws, objs, &invert(&wal.delta))?;
+        apply_delta_disk(ws, objs, tmp_dir, &invert(&wal.delta))?;
     }
     unlinkat(&store.fd, "WAL", AtFlags::empty())
         .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
@@ -192,9 +194,9 @@ fn recover_wal_locked(
 }
 
 pub fn recover_wal_if_present(ws_path: &Path, ws: &SafeDir) -> Result<bool> {
-    let (store, objs, _) = ensure_store_dirs(ws)?;
+    let (store, objs, _, tmp_dir) = ensure_store_dirs(ws)?;
     let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, ws, &store, &objs, &lock)
+    recover_wal_locked(ws_path, ws, &store, &objs, &tmp_dir, &lock)
 }
 
 fn reap_dead_tmp_dirs(ws_path: &Path) {
@@ -202,10 +204,18 @@ fn reap_dead_tmp_dirs(ws_path: &Path) {
     if let Ok(rd) = std::fs::read_dir(tmp_dir) {
         for e in rd.flatten() {
             if let Some(name) = e.file_name().to_str()
-                && let Some(pid_s) = name.strip_prefix("work-").and_then(|r| r.split('-').next())
+                && let Some(pid_s) = name
+                    .strip_prefix("work-")
+                    .or_else(|| name.strip_prefix("stage-"))
+                    .and_then(|r| r.split('-').next())
                 && !PathBuf::from("/proc").join(pid_s).exists()
             {
-                let _ = std::fs::remove_dir_all(e.path());
+                let p = e.path();
+                if matches!(std::fs::symlink_metadata(&p), Ok(m) if m.is_dir()) {
+                    let _ = std::fs::remove_dir_all(&p);
+                } else {
+                    let _ = std::fs::remove_file(&p);
+                }
             }
         }
     }
@@ -218,9 +228,9 @@ pub fn commit_admitted(
     expected_cas: Option<(&str, &str, &str)>,
 ) -> Result<()> {
     let ws = SafeDir::open_root(ws_path)?;
-    let (store, objs, nodes_dir) = ensure_store_dirs(&ws)?;
+    let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
     let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, &ws, &store, &objs, &lock)?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
 
     let (_, live_u, live_law) = scan_workspace(ws_path)?;
     let live_head = read_head_from_store(&store)?;
@@ -235,12 +245,7 @@ pub fn commit_admitted(
         Some((ew, el, eh)) => verify_cas(ew, el, eh, &live_u, &live_law, live_head.as_deref())?,
     }
 
-    // Stream all referenced blobs into objects/<sha256> before writing metadata.
-    for (rel, entry) in &admitted.next_tree {
-        if let Entry::File { sha256, .. } = entry {
-            store_blob_streaming(&objs, src_tree_dir, rel, sha256)?;
-        }
-    }
+    // Stream and verify every blob referenced by delta into objects/<sha256> before writing metadata.
     for d in &admitted.node.delta {
         if let Some(Entry::File { sha256, .. }) = &d.old {
             store_blob_streaming(&objs, &ws, &d.path, sha256)?;
@@ -279,7 +284,7 @@ pub fn commit_admitted(
     let wal_bytes = serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?;
     write_atomic_fsync(&store.fd, "WAL", &wal_bytes, 0o600)?;
 
-    apply_delta_disk(&ws, &objs, &admitted.node.delta)?;
+    apply_delta_disk(&ws, &objs, &tmp_dir, &admitted.node.delta)?;
 
     let (_, check_u, check_law) = scan_workspace(ws_path)?;
     let (w2_t, p2_t) = project(&check_u, &check_law.law);
@@ -287,7 +292,7 @@ pub fn commit_admitted(
         || crate::kernel::hash_world(&w2_t)? != admitted.node.w2
         || crate::kernel::hash_law(&p2_t)? != admitted.node.l2
     {
-        apply_delta_disk(&ws, &objs, &invert(&admitted.node.delta))?;
+        apply_delta_disk(&ws, &objs, &tmp_dir, &invert(&admitted.node.delta))?;
         let _ = unlinkat(&store.fd, "WAL", AtFlags::empty());
         return Err(LenrekError::Tampered("post-commit world mismatch".into()));
     }
@@ -309,9 +314,9 @@ pub fn revert_head(
     confirm: impl FnOnce(&ProofNode) -> bool,
 ) -> Result<ProofNode> {
     let ws = SafeDir::open_root(ws_path)?;
-    let (store, objs, nodes_dir) = ensure_store_dirs(&ws)?;
+    let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
     let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, &ws, &store, &objs, &lock)?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
 
     let (_, live_u, live_law) = scan_workspace(ws_path)?;
     let chain = walk_chronological(&store, &nodes_dir)?;
@@ -373,7 +378,7 @@ pub fn revert_head(
         &serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?,
         0o600,
     )?;
-    apply_delta_disk(&ws, &objs, &inv)?;
+    apply_delta_disk(&ws, &objs, &tmp_dir, &inv)?;
     write_atomic_fsync(
         &store.fd,
         "HEAD",

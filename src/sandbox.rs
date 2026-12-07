@@ -7,7 +7,7 @@ use landlock::{
     RulesetCreated, RulesetCreatedAttr, RulesetStatus,
 };
 use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
-use rustix::process::{Signal, getgid, getuid, kill_process_group, setsid};
+use rustix::process::{getgid, getuid, setsid};
 use rustix::thread::{UnshareFlags, set_no_new_privs};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
@@ -231,8 +231,21 @@ fn apply_landlock(
     Ok(())
 }
 
-pub fn exec_child(args: &[String]) -> i32 {
-    let (mut prof, mut w_live, mut w_prime, mut run_tmp) = (None, None, None, None);
+struct ExecArgs<'a> {
+    prof: Profile,
+    w_live: PathBuf,
+    w_prime: Option<PathBuf>,
+    run_tmp: PathBuf,
+    timeout_secs: u64,
+    read_allow: Vec<String>,
+    rw_allow: Vec<String>,
+    prog: &'a String,
+    argv: &'a [String],
+}
+
+fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
+    let (mut prof, mut w_live, mut w_prime, mut run_tmp, mut timeout_secs) =
+        (None, None, None, None, 120u64);
     let (mut read_allow, mut rw_allow, mut i) = (Vec::new(), Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
@@ -251,6 +264,10 @@ pub fn exec_child(args: &[String]) -> i32 {
             "--run-tmp" => {
                 i += 1;
                 run_tmp = args.get(i).map(PathBuf::from);
+            }
+            "--timeout" => {
+                i += 1;
+                timeout_secs = args.get(i).and_then(|s| s.parse().ok()).unwrap_or(120);
             }
             "--read" => {
                 i += 1;
@@ -272,25 +289,39 @@ pub fn exec_child(args: &[String]) -> i32 {
         }
         i += 1;
     }
-    let (Some(prof), Some(w_live), Some(w_prime), Some(run_tmp), Some(prog)) =
-        (prof, w_live, w_prime, run_tmp, args.get(i))
-    else {
+    Some(ExecArgs {
+        prof: prof?,
+        w_live: w_live?,
+        w_prime,
+        run_tmp: run_tmp?,
+        timeout_secs,
+        read_allow,
+        rw_allow,
+        prog: args.get(i)?,
+        argv: &args[i + 1..],
+    })
+}
+
+pub fn exec_child(args: &[String]) -> i32 {
+    let Some(ea) = parse_exec_args(args) else {
         eprintln!("__exec: missing required arguments");
         return 2;
     };
-    let argv = &args[i + 1..];
+    let Some(w_prime) = ea.w_prime else {
+        eprintln!("__exec: missing --w-prime");
+        return 2;
+    };
 
-    let step = || -> std::io::Result<()> {
-        let w_live = fs::canonicalize(&w_live)?;
+    let step = || -> std::io::Result<i32> {
+        let w_live = fs::canonicalize(&ea.w_live)?;
         let w_prime = fs::canonicalize(&w_prime)?;
-        let run_tmp = fs::canonicalize(&run_tmp)?;
+        let run_tmp = fs::canonicalize(&ea.run_tmp)?;
         // Drop live W dentry ref before bind-mount!
         std::env::set_current_dir("/")?;
-        let _ = setsid();
         let (uid, gid) = (getuid().as_raw(), getgid().as_raw());
         let mut flags = UnshareFlags::NEWUSER | UnshareFlags::NEWNS;
-        if prof != Profile::ActorHost {
-            flags |= UnshareFlags::NEWNET;
+        if ea.prof != Profile::ActorHost {
+            flags |= UnshareFlags::NEWNET | UnshareFlags::NEWPID;
         }
         #[allow(deprecated)]
         rustix::thread::unshare(flags)?;
@@ -302,23 +333,75 @@ pub fn exec_child(args: &[String]) -> i32 {
             MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
         )?;
         mount_bind(&w_prime, &w_live)?;
-        // Re-resolve cwd onto w_prime BEFORE Landlock binds inode rules!
         std::env::set_current_dir(&w_live)?;
-        set_no_new_privs(true)?;
-        if prof != Profile::ActorHost {
-            apply_landlock(&w_live, &run_tmp, &read_allow, &rw_allow)?;
+
+        if ea.prof == Profile::ActorHost {
+            set_no_new_privs(true)?;
+            let err = Command::new(ea.prog)
+                .args(ea.argv)
+                .current_dir(&w_live)
+                .env("TMPDIR", &run_tmp)
+                .env("PWD", &w_live)
+                .exec();
+            return Err(err);
         }
-        let err = Command::new(prog)
-            .args(argv)
-            .current_dir(&w_live)
-            .env("TMPDIR", &run_tmp)
-            .env("PWD", &w_live)
+
+        // Spawn PID 1 inside the newly unshared PID namespace via /proc/self/exe (survives w_live eclipse).
+        let mut cmd = Command::new("/proc/self/exe");
+        cmd.arg("__exec-init")
+            .arg("--profile")
+            .arg(ea.prof.as_str())
+            .arg("--w-live")
+            .arg(&w_live)
+            .arg("--run-tmp")
+            .arg(&run_tmp);
+        for rp in &ea.read_allow {
+            cmd.arg("--read").arg(rp);
+        }
+        for rw in &ea.rw_allow {
+            cmd.arg("--rw").arg(rw);
+        }
+        cmd.arg("--").arg(ea.prog).args(ea.argv);
+        let mut pid1 = cmd.spawn()?;
+        let (st, timed_out) =
+            wait_with_timeout(&mut pid1, Duration::from_secs(ea.timeout_secs.max(1)))?;
+        if timed_out {
+            return Ok(124);
+        }
+        Ok(st.code().unwrap_or(1))
+    };
+
+    match step() {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("sandbox __exec error: {e}");
+            2
+        }
+    }
+}
+
+pub fn exec_init(args: &[String]) -> i32 {
+    let Some(ea) = parse_exec_args(args) else {
+        eprintln!("__exec-init: missing required arguments");
+        return 2;
+    };
+    let step = || -> std::io::Result<()> {
+        // New session/pgid inside the PID namespace detaches inherited host PGID so kill(0) cannot signal host processes.
+        let _ = setsid();
+        set_no_new_privs(true)?;
+        if ea.prof != Profile::ActorHost {
+            apply_landlock(&ea.w_live, &ea.run_tmp, &ea.read_allow, &ea.rw_allow)?;
+        }
+        let err = Command::new(ea.prog)
+            .args(ea.argv)
+            .current_dir(&ea.w_live)
+            .env("TMPDIR", &ea.run_tmp)
+            .env("PWD", &ea.w_live)
             .exec();
         Err(err)
     };
-
     if let Err(e) = step() {
-        eprintln!("sandbox __exec error: {e}");
+        eprintln!("sandbox __exec-init error: {e}");
         return 2;
     }
     127
@@ -343,7 +426,9 @@ fn build_confined(
         .arg("--w-prime")
         .arg(w_prime)
         .arg("--run-tmp")
-        .arg(run_tmp);
+        .arg(run_tmp)
+        .arg("--timeout")
+        .arg(law.timeout_secs.max(1).to_string());
     for rp in &law.read_allow {
         cmd.arg("--read").arg(rp);
     }
@@ -365,17 +450,14 @@ fn build_confined(
 fn wait_with_timeout(
     child: &mut std::process::Child,
     timeout: Duration,
-) -> Result<(ExitStatus, bool)> {
-    let pid = child.id();
+) -> std::io::Result<(ExitStatus, bool)> {
     let start = Instant::now();
     loop {
         if let Some(st) = child.try_wait()? {
             return Ok((st, false));
         }
         if start.elapsed() >= timeout {
-            if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
-                let _ = kill_process_group(p, Signal::KILL);
-            }
+            // Child is PID 1 in its CLONE_NEWPID namespace: killing PID 1 atomically SIGKILLs all descendants.
             let _ = child.kill();
             return Ok((child.wait()?, true));
         }
@@ -400,14 +482,8 @@ pub fn run_actor(
     } else {
         Profile::Actor
     };
-    let mut cmd = build_confined(&w_live, w_prime, &run_tmp.path, prof, law, argv, None)?;
-    let (st, timed_out) = if host_access {
-        (cmd.status()?, false)
-    } else {
-        let mut child = cmd.spawn()?;
-        wait_with_timeout(&mut child, Duration::from_secs(law.timeout_secs.max(1)))?
-    };
-    if timed_out {
+    let st = build_confined(&w_live, w_prime, &run_tmp.path, prof, law, argv, None)?.status()?;
+    if !host_access && st.code() == Some(124) {
         return Err(LenrekError::Rejected(format!("`{}` timed out", argv[0])));
     }
     if !st.success() {
@@ -453,7 +529,6 @@ pub fn run_probes(
 ) -> Result<ProbeReport> {
     let spec = auth.spec();
     let w_live = fs::canonicalize(ws_path)?;
-    let timeout = Duration::from_secs(spec.law.timeout_secs.max(1));
     let mut passed_set = BTreeSet::new();
     let mut outcomes = Vec::with_capacity(spec.invariant.len());
 
@@ -474,7 +549,9 @@ pub fn run_probes(
             .write(true)
             .mode(0o600)
             .open(&log_path)?;
-        let mut child = build_confined(
+        // Unlink before spawning: probe receives anonymous open fd and cannot replace path with FIFO/symlink.
+        fs::remove_file(&log_path)?;
+        let st = build_confined(
             &w_live,
             &shadow.path,
             &run_tmp.path,
@@ -483,13 +560,9 @@ pub fn run_probes(
             &inv.cmd,
             Some(&log_f),
         )?
-        .spawn()?;
-        drop(log_f);
-        let (st, timed_out) = wait_with_timeout(&mut child, timeout)?;
-        let tail = File::open(&log_path)
-            .map(read_file_tail)
-            .unwrap_or_default();
-        let ok = !timed_out && st.success();
+        .status()?;
+        let tail = read_file_tail(log_f);
+        let ok = st.success();
         if ok {
             passed_set.insert(inv.name.clone());
         }
@@ -497,11 +570,7 @@ pub fn run_probes(
             name: inv.name.clone(),
             weight: inv.weight,
             passed: ok,
-            exit_code: if timed_out {
-                124
-            } else {
-                st.code().unwrap_or(1)
-            },
+            exit_code: st.code().unwrap_or(1),
             tail,
         });
     }

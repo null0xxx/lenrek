@@ -1,4 +1,4 @@
-# The Four Laws of `lenrek` (v0.2)
+# The Four Laws of `lenrek` (v0.2.2)
 
 `lenrek` is defined backwards from the proof that holds at the end.
 This document sits **above** all implementations (`src/kernel.rs` and `verify.py`).
@@ -29,7 +29,7 @@ Given path $p = s_1 / s_2 / \dots / s_k$ (`p != "lenrek.toml"`):
   1. $s_1 = \texttt{".lenrek"}$ (unconditional axiom), OR
   2. $\exists\, i \in \{1..k\}: s_i \in L.\text{ignore\_names}$, OR
   3. $\exists\, q \in L.\text{ignore\_prefixes}: p = q \lor p \text{ starts with } q \texttt{"/"}$, OR
-  4. $\exists\, x \in L.\text{ignore\_suffixes}: s_k \text{ ends with } x$.
+  4. $\exists\, i \in \{1..k\},\, \exists\, x \in L.\text{ignore\_suffixes}: s_i \text{ ends with } x$.
 - Ignored subtrees are excluded during workspace scans and are absent from the clean baseline `U`.
 
 ### Pure Orthogonal Projections (`W ∩ P = ∅`)
@@ -104,7 +104,7 @@ Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.w
 
 - Observation (`status`) and execution (`run`, `amend`, `verify --replay`) NEVER mutate live $W$.
 - Each probe runs in a fresh disposable shadow `w_prime_i` + private `0700` `run_tmp_i` (`TMPDIR`) inside Linux namespaces:
-  - Detach live `W` dentry (`chdir("/")`), `CLONE_NEWUSER | CLONE_NEWNS | [CLONE_NEWNET]`, map `<uid> <uid> 1`, `mount --make-rprivate /`, `mount --bind w_prime w_live`, `chdir(w_live)`, `PR_SET_NO_NEW_PRIVS`, then Landlock ABI V3 (`HardRequirement`, `FullyEnforced`) with `w_live` + `run_tmp_i` (+ declared `rw_allow`) RW and OS runtime + `read_allow` RO (never blanket `/`). Environment uses a strict allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TZ`, `LC_*`, plus `[law].env_allow`).
+  - Detach live `W` dentry (`chdir("/")`), `CLONE_NEWUSER | CLONE_NEWNS | [CLONE_NEWNET | CLONE_NEWPID]`, map `<uid> <uid> 1`, `mount --make-rprivate /`, `mount --bind w_prime w_live`, `chdir(w_live)`, fork target as PID 1 + `setsid`, `PR_SET_NO_NEW_PRIVS`, then Landlock ABI V3 (`HardRequirement`, `FullyEnforced`) with `w_live` + `run_tmp_i` (+ declared `rw_allow`) RW and OS runtime + `read_allow` RO (never blanket `/`). Environment uses a strict allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TZ`, `LC_*`, plus `[law].env_allow`).
 - Default `Actor` (`lenrek run` / `lenrek amend`) uses the same hostile-actor confinement (RW on `w_live`). Explicit `--host-access` relaxes `CLONE_NEWNET` and Landlock for trusted human editors while STILL eclipsing live `W` and `.lenrek/` behind `mount_bind`.
 
 ---
@@ -113,6 +113,6 @@ Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.w
 
 - `delta` is strictly sorted by UTF-8 `path`, unique keys, `old != new`. `invert(D)` swaps `(old, new)`. `apply(U_1, D) = U_2` and `apply(U_2, invert(D)) = U_1`.
 - Store layout: `.lenrek/{HEAD, LOCK, WAL, objects/<sha256>, nodes/<node_hash>.json, tmp/}`.
-- Under `flock(LOCK_EX)`: rescan live disk, verify `verify_cas` before mutating disk, write verified blobs + node JSON, write `WAL` (`fsync`), run 2-phase disk apply (deletes deepest-first with ignored-file collision preflight, then creates/modifies shallowest-first), flip `HEAD` (`fsync`), unlink `WAL` (`fsync`). `Genesis` does not mutate disk, so it commits blobs + node + `HEAD` without a `WAL`.
+- Under `flock(LOCK_EX)`: rescan live disk, verify `verify_cas` before mutating disk, write verified blobs + node JSON, write `WAL` (`fsync`), run 2-phase disk apply (staging temp files/symlinks in `.lenrek/tmp/`, deletes deepest-first with ignored-file/ancestor collision preflight, then creates/modifies shallowest-first), flip `HEAD` (`fsync`), unlink `WAL` (`fsync`). `Genesis` does not mutate disk, so it commits blobs + node + `HEAD` without a `WAL`.
 - `lenrek revert` is a unitary stack pop (`HEAD -> HEAD.parent`) across both `WorldStep` and `LawStep` (refusing `Genesis` and refusing ignored-file collisions under `C_parent`).
 - Any independent program implementing this document (e.g., `verify.py`) verifies the full chain and live disk (`W_live, L_live`) without running `lenrek`.

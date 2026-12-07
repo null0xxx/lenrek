@@ -4,7 +4,8 @@ use lenrek::fs::{BlobSource, SafeDir, materialize_tree};
 use lenrek::kernel::{
     CONFIG_FILE, CollapseMode, Entry, LenrekError, ProofNode, Result, STORE_DIR, WorldOutcome,
     admit_genesis, admit_law_step, admit_world_step, authorize_law_amend, authorize_world_law,
-    check_law_orthogonality, check_world_orthogonality, diff, hash_law, hash_world, project,
+    check_law_orthogonality, check_world_orthogonality, diff, hash_blob, hash_law, hash_world,
+    project,
 };
 use lenrek::sandbox::{self, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
@@ -19,7 +20,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 const HELP: &str = "\
-lenrek — sovereign proof-carrying reality kernel (v0.2: W ⊥ L, openat2, bind-mount)
+lenrek — sovereign proof-carrying reality kernel (v0.2.2: W ⊥ L, openat2, bind-mount)
 
 USAGE:
   lenrek init [-m <msg>] [--collapse ask|never]
@@ -97,7 +98,15 @@ fn cmd_init(args: &[String]) -> Result<()> {
         }
     }
     let (ws_dir, u0, spec) = scan_workspace(&ws)?;
-    let raw_cfg = std::fs::read_to_string(ws.join(CONFIG_FILE))?;
+    let raw_bytes = ws_dir.read_file_bytes(CONFIG_FILE)?;
+    let raw_cfg = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 {CONFIG_FILE}")))?;
+    if !matches!(u0.get(CONFIG_FILE), Some(Entry::File { sha256, .. }) if *sha256 == hash_blob(&raw_bytes))
+    {
+        return Err(LenrekError::Invalid(format!(
+            "{CONFIG_FILE} modified during init"
+        )));
+    }
     eprintln!("=== {CONFIG_FILE} ===\n{raw_cfg}===================");
     let confirmed = confirm_tty("Execute genesis invariants under this Law?");
     let auth = authorize_law_amend(&spec, confirmed)?;
@@ -357,7 +366,25 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let spec2 = parse_law_toml(
         std::str::from_utf8(&cfg2_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
     )?;
-    let u2 = actor_dir.scan_tree(&spec2.law)?;
+    let mut u2 = actor_dir.scan_tree(&spec2.law)?;
+    if spec2.law != base.law.law {
+        let live_under_new = ws_dir.scan_tree(&spec2.law)?;
+        let mut newly_unignored = lenrek::kernel::Tree::new();
+        for (k, entry) in live_under_new {
+            if lenrek::kernel::is_ignored(&base.law.law, &k) {
+                if u2.contains_key(&k) {
+                    return Err(LenrekError::Rejected(format!(
+                        "newly un-ignored live path `{k}` collides with actor output"
+                    )));
+                }
+                newly_unignored.insert(k, entry);
+            }
+        }
+        if !newly_unignored.is_empty() {
+            materialize_tree(&BlobSource::Dir(&ws_dir), &newly_unignored, &actor_dir)?;
+            u2.extend(newly_unignored);
+        }
+    }
     let delta = diff(&base.tree, &u2);
 
     check_law_orthogonality(&delta, &base.law.law, &spec2.law)?;
@@ -514,12 +541,35 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     if replay {
         let store = ws_dir.open_subdir(STORE_DIR)?;
         let chain = walk_chronological(&store, &nodes_dir)?;
-        let target_hash =
-            resolve_node_hash(&nodes_dir, &base.head.node_hash, replay_id.as_deref())?;
+        let target_node = match replay_id.as_deref() {
+            None => chain.last(),
+            Some(p) => {
+                let low = p.to_ascii_lowercase();
+                if low.len() < 4 || !low.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(LenrekError::Usage(format!("invalid node prefix `{p}`")));
+                }
+                let hits: Vec<&ProofNode> = chain
+                    .iter()
+                    .filter(|n| n.node_hash.starts_with(&low))
+                    .collect();
+                match hits.as_slice() {
+                    [one] => Some(*one),
+                    [] => {
+                        return Err(LenrekError::Invalid(format!(
+                            "node `{p}` not found on active HEAD chain"
+                        )));
+                    }
+                    _ => {
+                        return Err(LenrekError::Invalid(format!("ambiguous node prefix `{p}`")));
+                    }
+                }
+            }
+        }
+        .ok_or_else(|| LenrekError::Tampered("empty proof chain".into()))?;
         let mut u = lenrek::kernel::Tree::new();
         for n in &chain {
             u = lenrek::kernel::apply(&u, &n.delta)?;
-            if n.node_hash == target_hash {
+            if n.node_hash == target_node.node_hash {
                 let Entry::File { sha256, .. } = u.get(CONFIG_FILE).unwrap() else {
                     unreachable!()
                 };
@@ -586,6 +636,9 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("__exec") {
         return ExitCode::from(sandbox::exec_child(&args[1..]) as u8);
+    }
+    if args.first().map(String::as_str) == Some("__exec-init") {
+        return ExitCode::from(sandbox::exec_init(&args[1..]) as u8);
     }
     let res = match args.first().map(String::as_str) {
         None | Some("-h" | "--help" | "help") => {

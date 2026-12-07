@@ -904,3 +904,284 @@ fn redteam_p2_actor_timeout_ulimit_260_depth_and_law_revert_clobber() {
         "modified-while-ignored\n"
     );
 }
+
+#[test]
+fn redteam_v022_all_10_findings_closed() {
+    // #1 + #2: CLONE_NEWPID + setsid blocks kill($PPID/0/-1/host_ppid/sibling), kills setsid grandchild, and .probe.log is unlinked before spawn (no FIFO deadlock)
+    let parent_pid = std::process::id();
+    let (_tmp, ws, cache, home) = setup_ws(&format!(
+        "[law]\ntimeout_secs = 2\n[[invariant]]\nname = \"probe_unlinked\"\ncmd = [\"sh\", \"-c\", \"test ! -e \\\"$TMPDIR/.probe.log\\\" && mkfifo \\\"$TMPDIR/.probe.log\\\" && kill -9 $PPID && kill -9 0 && ! kill -9 -1 && ! kill -9 {parent_pid}\"]\nweight = 10\n"
+    ));
+    let t0 = std::time::Instant::now();
+    let st = run_lenrek(&ws, &cache, &home, &["status"], None);
+    assert_eq!(
+        st.status.code(),
+        Some(0),
+        "probe_unlinked/NEWPID status failed: {}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+    assert!(t0.elapsed().as_secs_f64() < 3.0);
+
+    // Sibling host process cannot be killed from confined probe even with same UID
+    let mut sleeper = Command::new("sleep").arg("30").spawn().unwrap();
+    let sib_pid = sleeper.id();
+    let sib_ws = ws.join("sib_ws");
+    fs::create_dir_all(&sib_ws).unwrap();
+    fs::write(
+        sib_ws.join("lenrek.toml"),
+        format!("[law]\ntimeout_secs = 2\n[[invariant]]\nname = \"sib\"\ncmd = [\"sh\", \"-c\", \"! kill -9 {sib_pid}\"]\nweight = 10\n"),
+    )
+    .unwrap();
+    let sib_out = run_lenrek(&sib_ws, &cache, &home, &["status"], None);
+    let still_alive = sleeper.try_wait().unwrap().is_none();
+    let _ = sleeper.kill();
+    let _ = sleeper.wait();
+    assert_eq!(sib_out.status.code(), Some(0));
+    assert!(still_alive, "confined probe killed sibling host process!");
+
+    // #4: ignore_suffixes applies across all path segments (foo.d/bar.rs) across init -> amend -> revert clobber guard
+    let (_tmp4, ws4, c4, h4) = setup_ws(
+        "[law]\nignore_suffixes = [\".d\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n",
+    );
+    fs::create_dir_all(ws4.join("foo.d")).unwrap();
+    fs::write(ws4.join("foo.d/bar.rs"), "v1\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws4, &c4, &h4, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws4).status.code(), Some(0));
+    let amend_rem = run_lenrek(
+        &ws4,
+        &c4,
+        &h4,
+        &[
+            "amend",
+            "--",
+            "sh",
+            "-c",
+            "cat > lenrek.toml << 'EOF'\n[law]\nignore_suffixes = []\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\nEOF",
+        ],
+        Some("y\n"),
+    );
+    assert_eq!(
+        amend_rem.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&amend_rem.stderr)
+    );
+    assert_eq!(
+        run_lenrek(&ws4, &c4, &h4, &["verify"], None).status.code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws4).status.code(), Some(0));
+
+    let amend_readd = run_lenrek(
+        &ws4,
+        &c4,
+        &h4,
+        &[
+            "amend",
+            "--",
+            "sh",
+            "-c",
+            "cat > lenrek.toml << 'EOF'\n[law]\nignore_suffixes = [\".d\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\nEOF",
+        ],
+        Some("y\n"),
+    );
+    assert_eq!(amend_readd.status.code(), Some(0));
+    fs::create_dir_all(ws4.join("foo.d")).unwrap();
+    fs::write(ws4.join("foo.d/bar.rs"), "modified-while-ignored\n").unwrap();
+    let rev4 = run_lenrek(&ws4, &c4, &h4, &["revert"], Some("y\n"));
+    assert_eq!(rev4.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rev4.stderr).contains("would overwrite or expose"));
+
+    // #5 + #9 + #10: Differential validation parity (strings for lists, 2^63, version:true, smuggled JSON field, protect=.lenrek/HEAD, NUL cmd)
+    let bad_tomls = [
+        "[law]\nignore_names = \"abc\"\n[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=1\n",
+        "[law]\nignore_suffixes = \".tmp\"\n[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=1\n",
+        "[law]\nread_allow = \"/tmp\"\n[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=1\n",
+        "[law]\nrw_allow = \"/tmp\"\n[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=1\n",
+        "[law]\nenv_allow = \"FOO\"\n[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=1\n",
+        "[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=9223372036854775808\n",
+        "[law]\ntimeout_secs = 9223372036854775808\n[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=1\n",
+        "[law]\nprotect = [\".lenrek/HEAD\"]\n[[invariant]]\nname=\"x\"\ncmd=[\"true\"]\nweight=1\n",
+        "[[invariant]]\nname=\"x\"\ncmd=[\"true\\u0000\"]\nweight=1\n",
+    ];
+    for (idx, cfg) in bad_tomls.iter().enumerate() {
+        let d = ws.join(format!("bad_{idx}"));
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("lenrek.toml"), cfg).unwrap();
+        assert_eq!(
+            run_lenrek(&d, &cache, &home, &["status"], None)
+                .status
+                .code(),
+            Some(2)
+        );
+        let py_rc = Command::new("python3")
+            .arg("-c")
+            .arg(format!(
+                "import sys, tomllib; sys.path.insert(0, {:?}); import verify; verify.validate_law(tomllib.loads(open({:?}).read()))",
+                verify_py().parent().unwrap(),
+                d.join("lenrek.toml")
+            ))
+            .output()
+            .unwrap()
+            .status
+            .code();
+        assert_eq!(py_rc, Some(1), "verify.py failed to reject bad case #{idx}");
+    }
+
+    let head4 = fs::read_to_string(ws4.join(".lenrek/HEAD")).unwrap();
+    let node4_p = ws4.join(format!(".lenrek/nodes/{}.json", head4.trim()));
+    let orig4 = fs::read_to_string(&node4_p).unwrap();
+    fs::set_permissions(&node4_p, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(
+        &node4_p,
+        orig4.replace("\"version\": 1", "\"version\": true"),
+    )
+    .unwrap();
+    assert_eq!(
+        run_lenrek(&ws4, &c4, &h4, &["verify"], None).status.code(),
+        Some(1)
+    );
+    assert_eq!(run_verify_py(&ws4).status.code(), Some(1));
+    fs::write(
+        &node4_p,
+        orig4.replace("\"version\": 1", "\"version\": 1,\n  \"smuggled\": 1"),
+    )
+    .unwrap();
+    assert_eq!(
+        run_lenrek(&ws4, &c4, &h4, &["verify"], None).status.code(),
+        Some(1)
+    );
+    assert_eq!(run_verify_py(&ws4).status.code(), Some(1));
+    fs::write(&node4_p, orig4).unwrap();
+
+    // #6: verify --replay <reverted-orphan> MUST fail instead of exiting 0
+    let (_tmp6, ws6, c6, h6) = setup_ws(
+        "[law]\ncollapse = \"auto\"\n[[invariant]]\nname = \"ok\"\ncmd = [\"test\", \"-f\", \"ok.flag\"]\nweight = 10\n",
+    );
+    assert_eq!(
+        run_lenrek(&ws6, &c6, &h6, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws6,
+            &c6,
+            &h6,
+            &["run", "--", "sh", "-c", "touch ok.flag"],
+            None
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let orphan_id = fs::read_to_string(ws6.join(".lenrek/HEAD")).unwrap();
+    assert_eq!(
+        run_lenrek(&ws6, &c6, &h6, &["revert"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    let rep_orphan = run_lenrek(
+        &ws6,
+        &c6,
+        &h6,
+        &["verify", "--replay", &orphan_id.trim()[..12]],
+        None,
+    );
+    assert_eq!(rep_orphan.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&rep_orphan.stderr).contains("not found on active HEAD chain"));
+
+    // #7: Pre-existing poisoned blob in .lenrek/objects/<sha> blocks Genesis init!
+    let (_tmp7, ws7, c7, h7) =
+        setup_ws("[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n");
+    let payload = b"hello\n";
+    fs::write(ws7.join("a.txt"), payload).unwrap();
+    let bad_sha = hash_blob(payload);
+    fs::create_dir_all(ws7.join(".lenrek/objects")).unwrap();
+    fs::write(ws7.join(".lenrek/objects").join(bad_sha), "POISON").unwrap();
+    let init7 = run_lenrek(&ws7, &c7, &h7, &["init"], Some("y\n"));
+    assert_eq!(init7.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&init7.stderr).contains("TAMPERED:"));
+
+    // #8 + #3: Dir0555 -> File succeeds cleanly, FIFO -> DirTracked fails BEFORE WAL, and 260-deep empty Dir -> File passes under ulimit -n 256 (plus dead stage-* reaping)
+    let (_tmp8, ws8, c8, h8) = setup_ws(
+        "[law]\ncollapse = \"auto\"\n[[invariant]]\nname = \"ok\"\ncmd = [\"test\", \"-f\", \"ok.flag\"]\nweight = 10\n",
+    );
+    fs::create_dir_all(ws8.join("x")).unwrap();
+    fs::write(ws8.join("x/sub.txt"), "1\n").unwrap();
+    let mut deep8 = ws8.join("deep");
+    for _ in 0..259 {
+        deep8.push("d");
+    }
+    fs::create_dir_all(&deep8).unwrap();
+    fs::write(ws8.join("deep/keep.txt"), "k\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws8, &c8, &h8, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    fs::write(ws8.join(".lenrek/tmp/stage-99999999-1"), "dead-stage").unwrap();
+    fs::set_permissions(ws8.join("x"), fs::Permissions::from_mode(0o555)).unwrap();
+
+    // Test 0555 Dir -> File AND 260-deep empty dir -> File together under ulimit -n 256!
+    let r8 = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 256 && {} run -- sh -c 'rm -rf x deep && echo fx > x && echo fd > deep && touch ok.flag'",
+            bin().display()
+        ))
+        .current_dir(&ws8)
+        .env("XDG_RUNTIME_DIR", &c8)
+        .env("XDG_CACHE_HOME", &c8)
+        .env("HOME", &h8)
+        .output()
+        .unwrap();
+    assert_eq!(
+        r8.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&r8.stderr)
+    );
+    assert!(!ws8.join(".lenrek/WAL").exists());
+    assert!(!ws8.join(".lenrek/tmp/stage-99999999-1").exists());
+    assert_eq!(run_verify_py(&ws8).status.code(), Some(0));
+
+    // Revert back to Dir (leaving clean File -> Dir WAL check) and then test FIFO ancestor refusal before WAL
+    assert_eq!(
+        run_lenrek(&ws8, &c8, &h8, &["revert"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    Command::new("mkfifo")
+        .arg(ws8.join("fifo_dir"))
+        .status()
+        .unwrap();
+    let r_fifo = run_lenrek(
+        &ws8,
+        &c8,
+        &h8,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "mkdir fifo_dir && echo 1 > fifo_dir/c.txt && touch ok.flag",
+        ],
+        None,
+    );
+    assert_eq!(r_fifo.status.code(), Some(2));
+    assert!(
+        !ws8.join(".lenrek/WAL").exists(),
+        "FIFO ancestor wrote WAL!"
+    );
+    assert_eq!(run_verify_py(&ws8).status.code(), Some(0));
+}

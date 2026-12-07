@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent zero-dependency proof verifier for lenrek v0.2 (implements LAW.md)."""
+"""Independent zero-dependency proof verifier for lenrek v0.2.2 (implements LAW.md)."""
 
 import hashlib
 import json
@@ -16,7 +16,12 @@ LAW_KEYS = {
     "timeout_secs", "collapse", "protect", "ignore_names", "ignore_prefixes",
     "ignore_suffixes", "read_allow", "rw_allow", "env_allow",
 }
+NODE_REQ_KEYS = {
+    "version", "kind", "parent", "w1", "w2", "l1", "l2", "before", "after",
+    "confirmation", "delta", "node_hash",
+}
 BUF_SIZE = 65536
+MAX_TOML_INT = (1 << 63) - 1
 
 
 def fail(msg: str) -> None:
@@ -56,15 +61,16 @@ def enc_opt_e(e: dict | None) -> bytes:
         return b"\x00"
     if not isinstance(e, dict):
         fail(f"invalid entry `{e}`")
-    if e.get("type") == "file":
+    t = e.get("type")
+    if t == "file" and set(e.keys()) == {"type", "sha256", "exec"}:
         if type(e.get("exec")) is not bool:
             fail(f"non-bool exec flag `{e.get('exec')}`")
         return b"\x01" + raw32(e.get("sha256")) + (b"\x01" if e["exec"] else b"\x00")
-    if e.get("type") == "symlink":
-        t = e.get("target")
-        if not isinstance(t, str) or "\0" in t:
-            fail(f"invalid symlink target `{t}`")
-        return b"\x02" + enc_str(t)
+    if t == "symlink" and set(e.keys()) == {"type", "target"}:
+        tgt = e.get("target")
+        if not isinstance(tgt, str) or "\0" in tgt:
+            fail(f"invalid symlink target `{tgt}`")
+        return b"\x02" + enc_str(tgt)
     fail(f"unknown entry `{e}`")
     return b""
 
@@ -87,9 +93,13 @@ def hash_map(domain: bytes, m: dict[str, dict]) -> str:
 
 
 def hash_delta(delta: list[dict]) -> str:
+    if not isinstance(delta, list):
+        fail("delta must be list")
     prev = ""
     parts = [b"lenrek:delta:v1\0", struct.pack(">Q", len(delta))]
     for d in delta:
+        if not isinstance(d, dict) or set(d.keys()) != {"path", "old", "new"}:
+            fail(f"invalid delta entry fields `{d}`")
         p = norm_rel(d.get("path"))
         if d.get("old") == d.get("new") or (prev and prev >= p):
             fail(f"invalid delta entry `{p}`")
@@ -99,22 +109,33 @@ def hash_delta(delta: list[dict]) -> str:
 
 
 def enc_metrics(m: dict) -> bytes:
+    if not isinstance(m, dict) or set(m.keys()) != {"energy", "passed"}:
+        fail("invalid metrics fields")
     passed = m["passed"]
-    if not isinstance(passed, list) or passed != sorted(set(passed)):
+    if not isinstance(passed, list) or any(not isinstance(x, str) for x in passed) or passed != sorted(set(passed)):
         fail("unsorted/duplicate passed invariants")
-    if type(m.get("energy")) is not int:
+    if type(m.get("energy")) is not int or m["energy"] < 0 or m["energy"] >= 2**64:
         fail("invalid energy")
     return struct.pack(">QQ", m["energy"], len(passed)) + b"".join(enc_str(x) for x in passed)
 
 
 def node_canonical_hash(n: dict) -> str:
+    if not isinstance(n, dict) or not NODE_REQ_KEYS.issubset(n.keys()) or not set(n.keys()).issubset(NODE_REQ_KEYS | {"message"}):
+        fail("invalid ProofNode keys")
+    if type(n.get("version")) is not int or n["version"] != 1:
+        fail("invalid node version")
+    if n.get("kind") not in KIND_CODES or n.get("confirmation") not in CONFIRM_CODES:
+        fail("invalid node kind or confirmation")
+    msg = n.get("message")
+    if msg is not None and not isinstance(msg, str):
+        fail("invalid node message")
     parts = [
         b"lenrek:node:v1\0",
         struct.pack(">IB", n["version"], KIND_CODES[n["kind"]]),
-        b"\x00" if n.get("parent") is None else b"\x01" + raw32(n["parent"]),
-        b"\x00" if n.get("message") is None else b"\x01" + enc_str(n["message"]),
+        b"\x00" if n["parent"] is None else b"\x01" + raw32(n["parent"]),
+        b"\x00" if msg is None else b"\x01" + enc_str(msg),
         raw32(n["w1"]) + raw32(n["w2"]) + raw32(n["l1"]) + raw32(n["l2"]),
-        b"\x00" if n.get("before") is None else b"\x01" + enc_metrics(n["before"]),
+        b"\x00" if n["before"] is None else b"\x01" + enc_metrics(n["before"]),
         enc_metrics(n["after"]),
         bytes([CONFIRM_CODES[n["confirmation"]]]),
         raw32(hash_delta(n["delta"])),
@@ -125,35 +146,48 @@ def node_canonical_hash(n: dict) -> str:
 def validate_law(spec: object) -> dict:
     if not isinstance(spec, dict) or not set(spec.keys()).issubset({"law", "invariant"}):
         fail("invalid top-level lenrek.toml keys")
-    law = spec.get("law", {})
-    if not isinstance(law, dict) or not set(law.keys()).issubset(LAW_KEYS):
+    raw_law = spec.get("law", {})
+    if not isinstance(raw_law, dict) or not set(raw_law.keys()).issubset(LAW_KEYS):
         fail("unknown fields in [law]")
-    if law.get("collapse", "ask") not in ("ask", "auto", "never"):
+    collapse = raw_law.get("collapse", "ask")
+    if collapse not in ("ask", "auto", "never"):
         fail("invalid [law].collapse")
-    ts = law.get("timeout_secs", 120)
-    if type(ts) is not int or ts < 0 or ts >= 2**64:
+    ts = raw_law.get("timeout_secs", 120)
+    if type(ts) is not int or ts < 0 or ts > MAX_TOML_INT:
         fail("invalid [law].timeout_secs")
-    for k in ("protect", "ignore_prefixes"):
-        vals = law.get(k, [])
+    canon_law: dict[str, object] = {"timeout_secs": ts, "collapse": collapse}
+    for k in LAW_KEYS - {"timeout_secs", "collapse"}:
+        vals = raw_law.get(k, [])
         if not isinstance(vals, list):
             fail(f"invalid [law].{k}")
-        for x in vals:
-            p = norm_rel(x)
-            if p in (".lenrek", "lenrek.toml"):
-                fail(f"{k} cannot contain `{p}`")
-    for n in law.get("ignore_names", []):
-        if not isinstance(n, str) or not n or "/" in n or "\0" in n or n in (".", "..", "lenrek.toml"):
-            fail(f"invalid ignore_names `{n}`")
-    for s in law.get("ignore_suffixes", []):
-        if not isinstance(s, str) or not s or "/" in s or "\0" in s:
-            fail(f"invalid ignore_suffixes `{s}`")
-    for k in ("read_allow", "rw_allow"):
-        for p in law.get(k, []):
-            if not isinstance(p, str) or not p.strip() or "\0" in p:
-                fail(f"invalid {k} `{p}`")
-    for e in law.get("env_allow", []):
-        if not isinstance(e, str) or not e.strip() or "=" in e or "\0" in e:
-            fail(f"invalid env_allow `{e}`")
+        if k in ("protect", "ignore_prefixes"):
+            out = set()
+            for x in vals:
+                p = norm_rel(x)
+                if matches_prefix(p, ".lenrek") or p == "lenrek.toml":
+                    fail(f"{k} cannot contain `{p}`")
+                out.add(p)
+            canon_law[k] = sorted(out)
+        elif k == "ignore_names":
+            for n in vals:
+                if not isinstance(n, str) or not n or "/" in n or "\0" in n or n in (".", "..", "lenrek.toml"):
+                    fail(f"invalid ignore_names `{n}`")
+            canon_law[k] = sorted(set(vals))
+        elif k == "ignore_suffixes":
+            for s in vals:
+                if not isinstance(s, str) or not s or "/" in s or "\0" in s:
+                    fail(f"invalid ignore_suffixes `{s}`")
+            canon_law[k] = sorted(set(vals))
+        elif k in ("read_allow", "rw_allow"):
+            for p in vals:
+                if not isinstance(p, str) or not p.strip() or "\0" in p:
+                    fail(f"invalid {k} `{p}`")
+            canon_law[k] = list(vals)
+        elif k == "env_allow":
+            for e in vals:
+                if not isinstance(e, str) or not e.strip() or "=" in e or "\0" in e:
+                    fail(f"invalid env_allow `{e}`")
+            canon_law[k] = sorted(set(vals))
     invs = spec.get("invariant", [])
     if not isinstance(invs, list) or not invs:
         fail("at least one [[invariant]] is required")
@@ -162,17 +196,17 @@ def validate_law(spec: object) -> dict:
         if not isinstance(inv, dict) or set(inv.keys()) != {"name", "cmd", "weight"}:
             fail("invalid [[invariant]] fields")
         name, cmd, w = inv["name"], inv["cmd"], inv["weight"]
-        if not isinstance(name, str) or not name.strip() or name in seen:
+        if not isinstance(name, str) or not name.strip() or "\0" in name or name in seen:
             fail(f"invalid or duplicate invariant `{name}`")
         seen.add(name)
-        if not isinstance(cmd, list) or not cmd or any(not isinstance(c, str) for c in cmd) or not cmd[0].strip():
+        if not isinstance(cmd, list) or not cmd or any(not isinstance(c, str) or "\0" in c for c in cmd) or not cmd[0].strip():
             fail(f"invalid cmd for `{name}`")
         if type(w) is not int or w <= 0:
             fail(f"invalid weight for `{name}`")
         total_w += w
-        if total_w >= 2**64:
+        if total_w > MAX_TOML_INT:
             fail("invariant weight overflow")
-    return spec
+    return {"law": canon_law, "invariant": invs}
 
 
 def matches_prefix(path: str, prefix: str) -> bool:
@@ -187,7 +221,7 @@ def is_ignored(law: dict, path: str) -> bool:
         return True
     if any(matches_prefix(path, q) for q in law.get("ignore_prefixes", [])):
         return True
-    return any(segs[-1].endswith(x) for x in law.get("ignore_suffixes", []))
+    return any(s.endswith(x) for s in segs for x in law.get("ignore_suffixes", []))
 
 
 def is_protected(law: dict, path: str) -> bool:
@@ -282,7 +316,7 @@ def verify_workspace(ws: pathlib.Path) -> None:
         if np.is_symlink() or not np.is_file():
             fail(f"missing node {cur[:12]}")
         n = json.loads(np.read_text(encoding="utf-8"))
-        if n.get("node_hash") != cur or n.get("version") != 1 or node_canonical_hash(n) != cur:
+        if type(n.get("node_hash")) is not str or n.get("node_hash") != cur or node_canonical_hash(n) != cur:
             fail(f"node hash mismatch {cur[:12]}")
         chain.append(n)
         cur = n.get("parent")

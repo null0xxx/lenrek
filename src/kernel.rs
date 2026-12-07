@@ -164,7 +164,7 @@ fn norm_rules(raw: &[String], kind: &str) -> Result<Vec<String>> {
     let mut out = BTreeSet::new();
     for item in raw {
         let p = normalize_rel_path(item)?;
-        if p == STORE_DIR || p == CONFIG_FILE {
+        if matches_prefix(&p, STORE_DIR) || p == CONFIG_FILE {
             return Err(LenrekError::Invalid(format!("{kind} cannot contain `{p}`")));
         }
         out.insert(p);
@@ -173,6 +173,9 @@ fn norm_rules(raw: &[String], kind: &str) -> Result<Vec<String>> {
 }
 
 pub fn validate_law(mut spec: LawSpec) -> Result<LawSpec> {
+    if spec.law.timeout_secs > i64::MAX as u64 {
+        return Err(LenrekError::Invalid("timeout_secs exceeds i64::MAX".into()));
+    }
     spec.law.protect = norm_rules(&spec.law.protect, "protect")?;
     spec.law.ignore_prefixes = norm_rules(&spec.law.ignore_prefixes, "ignore_prefixes")?;
     let mut names = BTreeSet::new();
@@ -221,8 +224,10 @@ pub fn validate_law(mut spec: LawSpec) -> Result<LawSpec> {
     let mut total_w: u64 = 0;
     for inv in &spec.invariant {
         if inv.name.trim().is_empty()
+            || inv.name.contains('\0')
             || inv.cmd.is_empty()
             || inv.cmd[0].trim().is_empty()
+            || inv.cmd.iter().any(|c| c.contains('\0'))
             || inv.weight == 0
             || !inv_names.insert(&inv.name)
         {
@@ -233,6 +238,7 @@ pub fn validate_law(mut spec: LawSpec) -> Result<LawSpec> {
         }
         total_w = total_w
             .checked_add(inv.weight)
+            .filter(|&w| w <= i64::MAX as u64)
             .ok_or_else(|| LenrekError::Invalid("invariant weight overflow".into()))?;
     }
     let _ = total_w;
@@ -263,8 +269,8 @@ pub fn is_ignored(law: &LawConfig, path: &str) -> bool {
     if law.ignore_prefixes.iter().any(|q| matches_prefix(path, q)) {
         return true;
     }
-    let last = path.rsplit('/').next().unwrap_or(path);
-    law.ignore_suffixes.iter().any(|x| last.ends_with(x))
+    path.split('/')
+        .any(|s| law.ignore_suffixes.iter().any(|x| s.ends_with(x)))
 }
 
 pub fn is_protected(law: &LawConfig, path: &str) -> bool {
@@ -272,7 +278,7 @@ pub fn is_protected(law: &LawConfig, path: &str) -> bool {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "lowercase")]
+#[serde(tag = "type", rename_all = "lowercase", deny_unknown_fields)]
 pub enum Entry {
     File { sha256: String, exec: bool },
     Symlink { target: String },
@@ -388,6 +394,7 @@ pub fn hash_law(p: &Tree) -> Result<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DeltaEntry {
     pub path: String,
     pub old: Option<Entry>,
@@ -470,6 +477,7 @@ pub fn hash_delta(delta: &[DeltaEntry]) -> Result<String> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Metrics {
     pub energy: u64,
     pub passed: Vec<String>,
@@ -523,6 +531,7 @@ fn enc_metrics(buf: &mut Vec<u8>, m: &Metrics) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProofNode {
     pub version: u32,
     pub kind: StepKind,
@@ -1241,5 +1250,45 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(dry, WorldOutcome::DryRun { .. }));
+    }
+
+    #[test]
+    fn suffix_prefix_closure_validation_and_deny_unknown_fields() {
+        let mut spec = mk_law(&[], &[]);
+        spec.law.ignore_suffixes = vec![".d".into()];
+        let spec = validate_law(spec).unwrap();
+        assert!(is_ignored(&spec.law, "foo.d"));
+        assert!(is_ignored(&spec.law, "foo.d/bar.rs"));
+        assert!(!is_ignored(&spec.law, "lenrek.toml"));
+
+        let mut bad_p = spec.clone();
+        bad_p.law.protect = vec![".lenrek/HEAD".into()];
+        assert!(validate_law(bad_p).is_err());
+
+        let mut bad_nul = spec.clone();
+        bad_nul.invariant[0].cmd = vec!["true\0".into()];
+        assert!(validate_law(bad_nul).is_err());
+
+        let mut bad_w = spec.clone();
+        bad_w.invariant[0].weight = (i64::MAX as u64) + 1;
+        assert!(validate_law(bad_w).is_err());
+
+        let mut bad_ts = spec.clone();
+        bad_ts.law.timeout_secs = (i64::MAX as u64) + 1;
+        assert!(validate_law(bad_ts).is_err());
+
+        assert!(
+            serde_json::from_str::<Entry>(r#"{"type":"symlink","target":"a","smuggled":1}"#)
+                .is_err()
+        );
+        assert!(
+            serde_json::from_str::<Metrics>(r#"{"energy":0,"passed":[],"smuggled":1}"#).is_err()
+        );
+        assert!(
+            serde_json::from_str::<DeltaEntry>(
+                r#"{"path":"a","old":null,"new":null,"smuggled":1}"#
+            )
+            .is_err()
+        );
     }
 }
