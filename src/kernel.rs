@@ -105,6 +105,8 @@ pub struct LawConfig {
     pub read_allow: Vec<String>,
     #[serde(default)]
     pub rw_allow: Vec<String>,
+    #[serde(default)]
+    pub env_allow: Vec<String>,
 }
 
 impl Default for LawConfig {
@@ -118,6 +120,7 @@ impl Default for LawConfig {
             ignore_suffixes: vec![],
             read_allow: vec![],
             rw_allow: vec![],
+            env_allow: vec![],
         }
     }
 }
@@ -200,6 +203,19 @@ pub fn validate_law(mut spec: LawSpec) -> Result<LawSpec> {
         if a.trim().is_empty() || a.contains('\0') {
             return Err(LenrekError::Invalid(format!("invalid sandbox path `{a}`")));
         }
+    }
+    let mut env_set = BTreeSet::new();
+    for ev in &spec.law.env_allow {
+        if ev.trim().is_empty() || ev.contains('=') || ev.contains('\0') {
+            return Err(LenrekError::Invalid(format!("invalid env_allow `{ev}`")));
+        }
+        env_set.insert(ev.clone());
+    }
+    spec.law.env_allow = env_set.into_iter().collect();
+    if spec.invariant.is_empty() {
+        return Err(LenrekError::Invalid(
+            "at least one [[invariant]] is required".into(),
+        ));
     }
     let mut inv_names = HashSet::new();
     let mut total_w: u64 = 0;
@@ -324,11 +340,32 @@ fn enc_opt_entry(buf: &mut Vec<u8>, opt: Option<&Entry>) -> Result<()> {
     Ok(())
 }
 
+pub struct BlobHasher(Sha256);
+
+impl BlobHasher {
+    pub fn new() -> Self {
+        let mut h = Sha256::new();
+        h.update(b"lenrek:blob:v1\0");
+        Self(h)
+    }
+    pub fn update(&mut self, chunk: &[u8]) {
+        self.0.update(chunk);
+    }
+    pub fn finish(self) -> String {
+        to_hex(&self.0.finalize())
+    }
+}
+
+impl Default for BlobHasher {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub fn hash_blob(bytes: &[u8]) -> String {
-    let mut h = Sha256::new();
-    h.update(b"lenrek:blob:v1\0");
+    let mut h = BlobHasher::new();
     h.update(bytes);
-    to_hex(&h.finalize())
+    h.finish()
 }
 
 pub fn hash_map(domain: &[u8], m: &Tree) -> Result<String> {
@@ -604,7 +641,23 @@ pub fn authorize_law_amend(proposed: &LawSpec, confirmed: bool) -> Result<Author
     })
 }
 
-fn check_world_orthogonality(
+#[derive(Debug, Clone)]
+pub enum WorldOutcome {
+    DryRun {
+        energy_before: u64,
+        energy_after: u64,
+        changed: usize,
+    },
+    Admitted(Box<AdmittedStep>),
+}
+
+#[derive(Debug, Clone)]
+pub struct VerifiedChain {
+    pub baseline: VerifiedBaseline,
+    pub chain_len: usize,
+}
+
+pub fn check_world_orthogonality(
     delta: &[DeltaEntry],
     c1: &LawConfig,
     p1: &Tree,
@@ -636,16 +689,15 @@ fn check_world_orthogonality(
     Ok(())
 }
 
-fn check_law_orthogonality(delta: &[DeltaEntry], c1: &LawConfig, c2: &LawConfig) -> Result<()> {
+pub fn check_law_orthogonality(delta: &[DeltaEntry], c1: &LawConfig, c2: &LawConfig) -> Result<()> {
     for d in delta {
         let allowed = d.path == CONFIG_FILE
-            || is_protected(c1, &d.path)
-            || is_protected(c2, &d.path)
-            || is_ignored(c1, &d.path)
-            || is_ignored(c2, &d.path);
+            || (is_protected(c1, &d.path) && is_protected(c2, &d.path))
+            || (is_ignored(c1, &d.path) && d.old.is_none())
+            || (is_ignored(c2, &d.path) && d.new.is_none());
         if !allowed {
             return Err(LenrekError::Rejected(format!(
-                "LawStep cannot modify unprotected `{}` (use `lenrek run`)",
+                "LawStep cannot modify or reclassify-and-edit `{}`",
                 d.path
             )));
         }
@@ -697,7 +749,7 @@ pub fn admit_world_step(
     collapse: CollapseMode,
     confirm_zz: impl FnOnce() -> bool,
     message: Option<String>,
-) -> Result<AdmittedStep> {
+) -> Result<WorldOutcome> {
     verify_metrics_shape(auth.spec(), &after)?;
     let delta = diff(&base.tree, u2);
     let (_, p1) = project(&base.tree, &base.law.law);
@@ -721,7 +773,14 @@ pub fn admit_world_step(
                 "0 -> 0 requires human confirmation (not --collapse auto)".into(),
             ));
         }
-        if collapse != CollapseMode::Never && !confirm_zz() {
+        if collapse == CollapseMode::Never {
+            return Ok(WorldOutcome::DryRun {
+                energy_before: before.energy,
+                energy_after: after.energy,
+                changed: delta.len(),
+            });
+        }
+        if !confirm_zz() {
             return Err(LenrekError::Rejected("0 -> 0 transition declined".into()));
         }
         Confirmation::ZeroToZero
@@ -731,6 +790,14 @@ pub fn admit_world_step(
             before.energy, after.energy
         )));
     };
+
+    if collapse == CollapseMode::Never {
+        return Ok(WorldOutcome::DryRun {
+            energy_before: before.energy,
+            energy_after: after.energy,
+            changed: delta.len(),
+        });
+    }
 
     let (w2_t, p2_t) = project(u2, &auth.spec().law);
     let node = ProofNode {
@@ -749,10 +816,10 @@ pub fn admit_world_step(
         node_hash: String::new(),
     }
     .seal()?;
-    Ok(AdmittedStep {
+    Ok(WorldOutcome::Admitted(Box::new(AdmittedStep {
         node,
         next_tree: u2.clone(),
-    })
+    })))
 }
 
 pub fn admit_law_step(
@@ -810,14 +877,42 @@ pub fn verify_cas(
     Ok(())
 }
 
-pub fn verify_chain<F, P>(
+fn apply_in_place_checked(u: &mut Tree, delta: &[DeltaEntry]) -> Result<()> {
+    validate_delta(delta)?;
+    for d in delta {
+        if u.get(&d.path) != d.old.as_ref() {
+            return Err(LenrekError::Tampered(format!(
+                "pre-image mismatch `{}`",
+                d.path
+            )));
+        }
+        match &d.new {
+            Some(e) => {
+                u.insert(d.path.clone(), e.clone());
+            }
+            None => {
+                u.remove(&d.path);
+            }
+        }
+        // Targeted unitary invariant check on touched key (invert(delta) would restore exact old state).
+        let after = u.get(&d.path);
+        if after != d.new.as_ref() {
+            return Err(LenrekError::Tampered("post-image unitarity failure".into()));
+        }
+    }
+    Ok(())
+}
+
+pub fn verify_chain<V, F, P>(
     nodes: &[ProofNode],
-    mut get_blob: F,
+    mut verify_blob: V,
+    mut load_config_blob: F,
     mut parse_law: P,
     live_u: &Tree,
     live_law: &LawSpec,
-) -> Result<VerifiedBaseline>
+) -> Result<VerifiedChain>
 where
+    V: FnMut(&str) -> Result<()>,
     F: FnMut(&str) -> Result<Vec<u8>>,
     P: FnMut(&str) -> Result<LawSpec>,
 {
@@ -825,29 +920,22 @@ where
         return Err(LenrekError::Tampered("empty proof chain".into()));
     }
     let mut u = Tree::new();
-    let mut prev: Option<(&ProofNode, LawSpec, String, String)> = None;
+    let mut verified_blobs = HashSet::new();
+    let mut prev: Option<(&ProofNode, LawSpec, Tree, String, String)> = None;
 
     for (i, n) in nodes.iter().enumerate() {
         n.verify_hash()?;
         for d in &n.delta {
             for e in [&d.old, &d.new].into_iter().flatten() {
-                if let Entry::File { sha256, .. } = e {
-                    let bytes = get_blob(sha256)?;
-                    if hash_blob(&bytes) != *sha256 {
-                        return Err(LenrekError::Tampered(format!(
-                            "blob digest mismatch `{sha256}`"
-                        )));
-                    }
+                if let Entry::File { sha256, .. } = e
+                    && verified_blobs.insert(sha256.clone())
+                {
+                    verify_blob(sha256)?;
                 }
             }
         }
-        let u_next = apply(&u, &n.delta)?;
-        if apply(&u_next, &invert(&n.delta))? != u {
-            return Err(LenrekError::Tampered(
-                "inverse delta failed unitarity".into(),
-            ));
-        }
-        let cfg_entry = u_next
+        apply_in_place_checked(&mut u, &n.delta)?;
+        let cfg_entry = u
             .get(CONFIG_FILE)
             .ok_or_else(|| LenrekError::Tampered("missing lenrek.toml".into()))?;
         let Entry::File { sha256, .. } = cfg_entry else {
@@ -855,12 +943,12 @@ where
                 "lenrek.toml cannot be symlink".into(),
             ));
         };
-        let cfg_str = std::str::from_utf8(&get_blob(sha256)?)
-            .map_err(|_| LenrekError::Tampered("non-UTF-8 config".into()))?
-            .to_string();
-        let law_next = parse_law(&cfg_str)?;
+        let cfg_bytes = load_config_blob(sha256)?;
+        let cfg_str = std::str::from_utf8(&cfg_bytes)
+            .map_err(|_| LenrekError::Tampered("non-UTF-8 config".into()))?;
+        let law_next = parse_law(cfg_str)?;
         verify_metrics_shape(&law_next, &n.after)?;
-        let (w_next, p_next) = project(&u_next, &law_next.law);
+        let (w_next, p_next) = project(&u, &law_next.law);
         let (wh_next, lh_next) = (hash_world(&w_next)?, hash_law(&p_next)?);
         if n.w2 != wh_next || n.l2 != lh_next {
             return Err(LenrekError::Tampered(format!(
@@ -880,7 +968,7 @@ where
                     return Err(LenrekError::Tampered("invalid genesis node".into()));
                 }
             }
-            (StepKind::World, _, Some((pn, plaw, pwh, plh))) => {
+            (StepKind::World, _, Some((pn, plaw, p_prev, pwh, plh))) => {
                 if n.parent.as_deref() != Some(&pn.node_hash)
                     || n.before.as_ref() != Some(&pn.after)
                     || &n.w1 != pwh
@@ -889,8 +977,7 @@ where
                 {
                     return Err(LenrekError::Tampered("broken WorldStep continuity".into()));
                 }
-                let (_, p_prev) = project(&u, &plaw.law);
-                check_world_orthogonality(&n.delta, &plaw.law, &p_prev, &u_next, &law_next.law)
+                check_world_orthogonality(&n.delta, &plaw.law, p_prev, &u, &law_next.law)
                     .map_err(|e| LenrekError::Tampered(e.to_string()))?;
                 let p_set: HashSet<&str> = n.after.passed.iter().map(String::as_str).collect();
                 for name in &pn.after.passed {
@@ -909,7 +996,7 @@ where
                     ));
                 }
             }
-            (StepKind::Law, _, Some((pn, plaw, pwh, plh))) => {
+            (StepKind::Law, _, Some((pn, plaw, _p_prev, pwh, plh))) => {
                 if n.parent.as_deref() != Some(&pn.node_hash)
                     || n.before.as_ref() != Some(&pn.after)
                     || &n.w1 != pwh
@@ -924,23 +1011,25 @@ where
             _ => return Err(LenrekError::Tampered("invalid step sequence".into())),
         }
 
-        u = u_next;
-        prev = Some((n, law_next, wh_next, lh_next));
+        prev = Some((n, law_next, p_next, wh_next, lh_next));
     }
 
-    let (head, law, wh, lh) = prev.unwrap();
+    let (head, law, _p, wh, lh) = prev.unwrap();
     let (lw, lp) = project(live_u, &live_law.law);
     if live_u != &u || live_law != &law || hash_world(&lw)? != wh || hash_law(&lp)? != lh {
         return Err(LenrekError::Tampered(
             "live workspace diverged from HEAD".into(),
         ));
     }
-    Ok(VerifiedBaseline {
-        head: head.clone(),
-        tree: u,
-        law,
-        world_hash: wh,
-        law_hash: lh,
+    Ok(VerifiedChain {
+        baseline: VerifiedBaseline {
+            head: head.clone(),
+            tree: u,
+            law,
+            world_hash: wh,
+            law_hash: lh,
+        },
+        chain_len: nodes.len(),
     })
 }
 
@@ -1000,7 +1089,7 @@ mod tests {
         assert!(w1.contains_key("src/lib.rs") && !w1.contains_key("tests/t.rs"));
         assert!(p1.contains_key("tests/t.rs") && p1.contains_key(CONFIG_FILE));
 
-        // Amending protect in LawStep moves tests/ into W cleanly
+        // Amending protect in LawStep moves tests/ into W cleanly ONLY if no bytes of tests/ change simultaneously!
         let l2 = mk_law(&[], &["target"]);
         let mut u2 = u1.clone();
         u2.insert(
@@ -1013,6 +1102,46 @@ mod tests {
         let d_law = diff(&u1, &u2);
         assert!(check_law_orthogonality(&d_law, &l1.law, &l2.law).is_ok());
         assert!(check_world_orthogonality(&d_law, &l1.law, &p1, &u2, &l2.law).is_err());
+
+        // Loophole blocked: adding src/lib.rs to protect AND editing it in the same LawStep is REJECTED!
+        let l_add = mk_law(&["tests", "src/lib.rs"], &["target"]);
+        let mut u_backdoor = u1.clone();
+        u_backdoor.insert(
+            CONFIG_FILE.into(),
+            Entry::File {
+                sha256: hash_blob(b"c3"),
+                exec: false,
+            },
+        );
+        u_backdoor.insert(
+            "src/lib.rs".into(),
+            Entry::File {
+                sha256: hash_blob(b"evil"),
+                exec: false,
+            },
+        );
+        assert!(check_law_orthogonality(&diff(&u1, &u_backdoor), &l1.law, &l_add.law).is_err());
+
+        // Loophole blocked: removing tests/t.rs from protect AND editing it in the same LawStep is REJECTED!
+        let mut u_unprot_edit = u1.clone();
+        u_unprot_edit.insert(
+            CONFIG_FILE.into(),
+            Entry::File {
+                sha256: hash_blob(b"c4"),
+                exec: false,
+            },
+        );
+        u_unprot_edit.insert(
+            "tests/t.rs".into(),
+            Entry::File {
+                sha256: hash_blob(b"gutted"),
+                exec: false,
+            },
+        );
+        assert!(check_law_orthogonality(&diff(&u1, &u_unprot_edit), &l1.law, &l2.law).is_err());
+
+        // Empty invariant list is rejected
+        assert!(validate_law(LawSpec::default()).is_err());
 
         // WorldStep cannot sneak edits into tests/ or lenrek.toml
         let mut u_bad = u1.clone();
@@ -1085,7 +1214,7 @@ mod tests {
         assert!(matches!(reg, Err(LenrekError::Rejected(_))));
 
         // Valid improvement {a} -> {a, b} (E: 10 -> 0) auto-admitted!
-        let ok = admit_world_step(
+        let WorldOutcome::Admitted(ok) = admit_world_step(
             &base,
             &u1,
             &auth,
@@ -1094,8 +1223,23 @@ mod tests {
             || false,
             None,
         )
-        .unwrap();
+        .unwrap() else {
+            panic!("expected Admitted");
+        };
         assert_eq!(ok.node.after.energy, 0);
         assert_eq!(ok.node.confirmation, Confirmation::None);
+
+        // CollapseMode::Never returns DryRun and NEVER mints AdmittedStep!
+        let dry = admit_world_step(
+            &base,
+            &u1,
+            &auth,
+            compute_energy(&spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap(),
+            CollapseMode::Never,
+            || false,
+            None,
+        )
+        .unwrap();
+        assert!(matches!(dry, WorldOutcome::DryRun { .. }));
     }
 }

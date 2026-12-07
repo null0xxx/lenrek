@@ -12,6 +12,11 @@ import tomllib
 
 KIND_CODES = {"genesis": 0, "world": 1, "law": 2}
 CONFIRM_CODES = {"none": 0, "zero_to_zero": 1, "law_amend": 2}
+LAW_KEYS = {
+    "timeout_secs", "collapse", "protect", "ignore_names", "ignore_prefixes",
+    "ignore_suffixes", "read_allow", "rw_allow", "env_allow",
+}
+BUF_SIZE = 65536
 
 
 def fail(msg: str) -> None:
@@ -27,38 +32,53 @@ def is_hex64(s: object) -> bool:
     return isinstance(s, str) and len(s) == 64 and all(c in "0123456789abcdef" for c in s)
 
 
-def raw32(s: str) -> bytes:
+def raw32(s: object) -> bytes:
     if not is_hex64(s):
         fail(f"invalid sha256 `{s}`")
-    return bytes.fromhex(s)
+    return bytes.fromhex(s)  # type: ignore[arg-type]
 
 
-def norm_rel(raw: str) -> str:
-    if not raw or raw.startswith("/") or raw.endswith("/") or "\0" in raw or "\n" in raw or "\\" in raw:
+def norm_rel(raw: object) -> str:
+    if not isinstance(raw, str) or not raw or raw.startswith("/") or raw.endswith("/") or "\0" in raw or "\n" in raw or "\\" in raw:
         fail(f"invalid path `{raw}`")
-    if any(seg in ("", ".", "..") for seg in raw.split("/")):
+    if any(seg in ("", ".", "..") for seg in raw.split("/")):  # type: ignore[union-attr]
         fail(f"invalid path segment `{raw}`")
-    return raw
+    return raw  # type: ignore[return-value]
 
 
 def enc_str(s: str) -> bytes:
-    b = s.encode("utf-8")
+    b = s.encode("utf-8", "strict")
     return struct.pack(">Q", len(b)) + b
 
 
 def enc_opt_e(e: dict | None) -> bytes:
     if e is None:
         return b"\x00"
+    if not isinstance(e, dict):
+        fail(f"invalid entry `{e}`")
     if e.get("type") == "file":
-        return b"\x01" + raw32(e["sha256"]) + (b"\x01" if e["exec"] else b"\x00")
+        if type(e.get("exec")) is not bool:
+            fail(f"non-bool exec flag `{e.get('exec')}`")
+        return b"\x01" + raw32(e.get("sha256")) + (b"\x01" if e["exec"] else b"\x00")
     if e.get("type") == "symlink":
-        return b"\x02" + enc_str(e["target"])
+        t = e.get("target")
+        if not isinstance(t, str) or "\0" in t:
+            fail(f"invalid symlink target `{t}`")
+        return b"\x02" + enc_str(t)
     fail(f"unknown entry `{e}`")
     return b""
 
 
 def hash_blob(data: bytes) -> str:
     return h256(b"lenrek:blob:v1\0" + data)
+
+
+def hash_blob_file(path: pathlib.Path) -> str:
+    h = hashlib.sha256(b"lenrek:blob:v1\0")
+    with open(path, "rb") as f:
+        while chunk := f.read(BUF_SIZE):
+            h.update(chunk)
+    return h.hexdigest()
 
 
 def hash_map(domain: bytes, m: dict[str, dict]) -> str:
@@ -70,7 +90,7 @@ def hash_delta(delta: list[dict]) -> str:
     prev = ""
     parts = [b"lenrek:delta:v1\0", struct.pack(">Q", len(delta))]
     for d in delta:
-        p = norm_rel(d["path"])
+        p = norm_rel(d.get("path"))
         if d.get("old") == d.get("new") or (prev and prev >= p):
             fail(f"invalid delta entry `{p}`")
         prev = p
@@ -80,8 +100,10 @@ def hash_delta(delta: list[dict]) -> str:
 
 def enc_metrics(m: dict) -> bytes:
     passed = m["passed"]
-    if passed != sorted(set(passed)):
+    if not isinstance(passed, list) or passed != sorted(set(passed)):
         fail("unsorted/duplicate passed invariants")
+    if type(m.get("energy")) is not int:
+        fail("invalid energy")
     return struct.pack(">QQ", m["energy"], len(passed)) + b"".join(enc_str(x) for x in passed)
 
 
@@ -100,12 +122,61 @@ def node_canonical_hash(n: dict) -> str:
     return h256(b"".join(parts))
 
 
+def validate_law(spec: object) -> dict:
+    if not isinstance(spec, dict) or not set(spec.keys()).issubset({"law", "invariant"}):
+        fail("invalid top-level lenrek.toml keys")
+    law = spec.get("law", {})
+    if not isinstance(law, dict) or not set(law.keys()).issubset(LAW_KEYS):
+        fail("unknown fields in [law]")
+    if law.get("collapse", "ask") not in ("ask", "auto", "never"):
+        fail("invalid [law].collapse")
+    ts = law.get("timeout_secs", 120)
+    if type(ts) is not int or ts < 0 or ts >= 2**64:
+        fail("invalid [law].timeout_secs")
+    for k in ("protect", "ignore_prefixes"):
+        vals = law.get(k, [])
+        if not isinstance(vals, list):
+            fail(f"invalid [law].{k}")
+        for x in vals:
+            p = norm_rel(x)
+            if p in (".lenrek", "lenrek.toml"):
+                fail(f"{k} cannot contain `{p}`")
+    for n in law.get("ignore_names", []):
+        if not isinstance(n, str) or not n or "/" in n or "\0" in n or n in (".", "..", "lenrek.toml"):
+            fail(f"invalid ignore_names `{n}`")
+    for s in law.get("ignore_suffixes", []):
+        if not isinstance(s, str) or not s or "/" in s or "\0" in s:
+            fail(f"invalid ignore_suffixes `{s}`")
+    for k in ("read_allow", "rw_allow"):
+        for p in law.get(k, []):
+            if not isinstance(p, str) or not p.strip() or "\0" in p:
+                fail(f"invalid {k} `{p}`")
+    for e in law.get("env_allow", []):
+        if not isinstance(e, str) or not e.strip() or "=" in e or "\0" in e:
+            fail(f"invalid env_allow `{e}`")
+    invs = spec.get("invariant", [])
+    if not isinstance(invs, list) or not invs:
+        fail("at least one [[invariant]] is required")
+    seen, total_w = set(), 0
+    for inv in invs:
+        if not isinstance(inv, dict) or set(inv.keys()) != {"name", "cmd", "weight"}:
+            fail("invalid [[invariant]] fields")
+        name, cmd, w = inv["name"], inv["cmd"], inv["weight"]
+        if not isinstance(name, str) or not name.strip() or name in seen:
+            fail(f"invalid or duplicate invariant `{name}`")
+        seen.add(name)
+        if not isinstance(cmd, list) or not cmd or any(not isinstance(c, str) for c in cmd) or not cmd[0].strip():
+            fail(f"invalid cmd for `{name}`")
+        if type(w) is not int or w <= 0:
+            fail(f"invalid weight for `{name}`")
+        total_w += w
+        if total_w >= 2**64:
+            fail("invariant weight overflow")
+    return spec
+
+
 def matches_prefix(path: str, prefix: str) -> bool:
     return path == prefix or path.startswith(prefix + "/")
-
-
-def norm_rule_set(items: list[str]) -> list[str]:
-    return sorted({norm_rel(x) for x in items})
 
 
 def is_ignored(law: dict, path: str) -> bool:
@@ -114,13 +185,13 @@ def is_ignored(law: dict, path: str) -> bool:
     segs = path.split("/")
     if segs[0] == ".lenrek" or any(s in law.get("ignore_names", []) for s in segs):
         return True
-    if any(matches_prefix(path, norm_rel(q)) for q in law.get("ignore_prefixes", [])):
+    if any(matches_prefix(path, q) for q in law.get("ignore_prefixes", [])):
         return True
     return any(segs[-1].endswith(x) for x in law.get("ignore_suffixes", []))
 
 
 def is_protected(law: dict, path: str) -> bool:
-    return path == "lenrek.toml" or any(matches_prefix(path, norm_rel(q)) for q in law.get("protect", []))
+    return path == "lenrek.toml" or any(matches_prefix(path, q) for q in law.get("protect", []))
 
 
 def project(u: dict[str, dict], law: dict) -> tuple[dict[str, dict], dict[str, dict]]:
@@ -130,21 +201,21 @@ def project(u: dict[str, dict], law: dict) -> tuple[dict[str, dict], dict[str, d
     return w, p
 
 
-def apply_delta(u: dict[str, dict], delta: list[dict], invert: bool = False) -> dict[str, dict]:
-    nxt = dict(u)
+def apply_delta_in_place(u: dict[str, dict], delta: list[dict]) -> None:
     for d in delta:
-        old, new = (d.get("new"), d.get("old")) if invert else (d.get("old"), d.get("new"))
-        if nxt.get(d["path"]) != old:
-            fail(f"pre-image mismatch `{d['path']}`")
+        k, old, new = d["path"], d.get("old"), d.get("new")
+        if u.get(k) != old:
+            fail(f"pre-image mismatch `{k}`")
         if new is None:
-            nxt.pop(d["path"], None)
+            u.pop(k, None)
         else:
-            nxt[d["path"]] = new
-    return nxt
+            u[k] = new
+        if u.get(k) != new:
+            fail(f"post-image unitarity mismatch `{k}`")
 
 
 def verify_energy(spec: dict, m: dict) -> None:
-    invs = {i["name"]: i["weight"] for i in spec.get("invariant", [])}
+    invs = {i["name"]: i["weight"] for i in spec["invariant"]}
     passed = set(m["passed"])
     if not passed.issubset(invs.keys()):
         fail("unknown passed invariant")
@@ -156,34 +227,44 @@ def verify_energy(spec: dict, m: dict) -> None:
 def scan_live_disk(ws: pathlib.Path, law: dict) -> dict[str, dict]:
     root_dev = os.lstat(ws).st_dev
     out: dict[str, dict] = {}
-
-    def walk(dir_path: pathlib.Path, prefix: str) -> None:
+    stack = [""]
+    while stack:
+        prefix = stack.pop()
+        dir_path = ws if not prefix else ws / prefix
+        subdirs = []
         with os.scandir(dir_path) as it:
             for entry in it:
+                try:
+                    entry.name.encode("utf-8", "strict")
+                except UnicodeEncodeError:
+                    fail(f"non-UTF-8 filename in `{prefix or '.'}`")
                 rel = entry.name if not prefix else f"{prefix}/{entry.name}"
-                norm_rel(rel)
                 if is_ignored(law, rel):
                     continue
+                norm_rel(rel)
                 st = os.lstat(entry.path)
                 if stat.S_ISLNK(st.st_mode):
                     if rel == "lenrek.toml":
                         fail("live lenrek.toml cannot be symlink")
-                    out[rel] = {"type": "symlink", "target": os.readlink(entry.path)}
+                    tgt = os.readlink(entry.path)
+                    try:
+                        tgt.encode("utf-8", "strict")
+                    except UnicodeEncodeError:
+                        fail(f"non-UTF-8 symlink target `{rel}`")
+                    out[rel] = {"type": "symlink", "target": tgt}
                 elif stat.S_ISDIR(st.st_mode):
                     if st.st_dev != root_dev:
                         fail(f"cross-device dir `{rel}`")
-                    walk(pathlib.Path(entry.path), rel)
+                    subdirs.append(rel)
                 elif stat.S_ISREG(st.st_mode):
-                    data = pathlib.Path(entry.path).read_bytes()
-                    out[rel] = {"type": "file", "sha256": hash_blob(data), "exec": bool(st.st_mode & 0o111)}
-
-    walk(ws, "")
+                    out[rel] = {"type": "file", "sha256": hash_blob_file(pathlib.Path(entry.path)), "exec": bool(st.st_mode & 0o111)}
+        stack.extend(reversed(subdirs))
     return out
 
 
 def verify_workspace(ws: pathlib.Path) -> None:
     store = ws / ".lenrek"
-    if (store / "WAL").exists():
+    if os.path.lexists(store / "WAL"):
         fail("unresolved .lenrek/WAL")
     head_p = store / "HEAD"
     if head_p.is_symlink() or not head_p.is_file():
@@ -207,14 +288,17 @@ def verify_workspace(ws: pathlib.Path) -> None:
         cur = n.get("parent")
     chain.reverse()
 
-    def load_blob(sha: str) -> bytes:
+    verified_blobs: set[str] = set()
+
+    def check_blob(sha: str) -> pathlib.Path:
         bp = store / "objects" / raw32(sha).hex()
         if bp.is_symlink() or not bp.is_file():
             fail(f"missing blob {sha[:12]}")
-        raw = bp.read_bytes()
-        if hash_blob(raw) != sha:
-            fail(f"corrupt blob {sha[:12]}")
-        return raw
+        if sha not in verified_blobs:
+            if hash_blob_file(bp) != sha:
+                fail(f"corrupt blob {sha[:12]}")
+            verified_blobs.add(sha)
+        return bp
 
     u: dict[str, dict] = {}
     prev: tuple[dict, dict, str, str] | None = None
@@ -225,17 +309,15 @@ def verify_workspace(ws: pathlib.Path) -> None:
         for d in n["delta"]:
             for st in (d.get("old"), d.get("new")):
                 if st and st.get("type") == "file":
-                    load_blob(st["sha256"])
-        u_next = apply_delta(u, n["delta"])
-        if apply_delta(u_next, n["delta"], invert=True) != u:
-            fail("inverse delta failed unitarity")
-        cfg_e = u_next.get("lenrek.toml")
+                    check_blob(st["sha256"])
+        apply_delta_in_place(u, n["delta"])
+        cfg_e = u.get("lenrek.toml")
         if not cfg_e or cfg_e.get("type") != "file":
             fail("missing regular lenrek.toml")
-        spec = tomllib.loads(load_blob(cfg_e["sha256"]).decode("utf-8"))
+        spec = validate_law(tomllib.loads(check_blob(cfg_e["sha256"]).read_text(encoding="utf-8")))
         law_next = spec.get("law", {})
         verify_energy(spec, n["after"])
-        w_next, p_next = project(u_next, law_next)
+        w_next, p_next = project(u, law_next)
         wh_next, lh_next = hash_map(b"lenrek:world:v1\0", w_next), hash_map(b"lenrek:law:v1\0", p_next)
         if n["w2"] != wh_next or n["l2"] != lh_next:
             fail(f"post-state hash mismatch at {n['node_hash'][:12]}")
@@ -267,17 +349,23 @@ def verify_workspace(ws: pathlib.Path) -> None:
                     fail("LawStep missing law_amend confirmation")
                 for d in n["delta"]:
                     k = d["path"]
-                    if not (k == "lenrek.toml" or is_protected(law_prev, k) or is_protected(law_next, k) or is_ignored(law_prev, k) or is_ignored(law_next, k)):
-                        fail(f"LawStep touched unprotected `{k}`")
+                    ok = (
+                        k == "lenrek.toml"
+                        or (is_protected(law_prev, k) and is_protected(law_next, k))
+                        or (is_ignored(law_prev, k) and d.get("old") is None)
+                        or (is_ignored(law_next, k) and d.get("new") is None)
+                    )
+                    if not ok:
+                        fail(f"LawStep cannot modify or reclassify-and-edit `{k}`")
             else:
                 fail(f"unknown step kind `{n['kind']}`")
-        u, prev = u_next, (n, spec, wh_next, lh_next)
+        prev = (n, spec, wh_next, lh_next)
 
     head, head_spec, head_w, head_l = prev  # type: ignore[misc]
     cfg_live_p = ws / "lenrek.toml"
     if cfg_live_p.is_symlink() or not cfg_live_p.is_file():
         fail("live lenrek.toml missing or symlink")
-    live_spec = tomllib.loads(cfg_live_p.read_text(encoding="utf-8"))
+    live_spec = validate_law(tomllib.loads(cfg_live_p.read_text(encoding="utf-8")))
     live_law = live_spec.get("law", {})
     live_u = scan_live_disk(ws, live_law)
     lw, lp = project(live_u, live_law)
@@ -287,4 +375,9 @@ def verify_workspace(ws: pathlib.Path) -> None:
 
 
 if __name__ == "__main__":
-    verify_workspace(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve())
+    try:
+        verify_workspace(pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else ".").resolve())
+    except SystemExit:
+        raise
+    except Exception as exc:
+        fail(f"{type(exc).__name__}: {exc}")

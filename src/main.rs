@@ -2,9 +2,9 @@
 
 use lenrek::fs::{BlobSource, SafeDir, materialize_tree};
 use lenrek::kernel::{
-    CONFIG_FILE, CollapseMode, Entry, LenrekError, ProofNode, Result, STORE_DIR, admit_genesis,
-    admit_law_step, admit_world_step, authorize_law_amend, authorize_world_law, diff, hash_law,
-    hash_world, is_ignored, is_protected, project,
+    CONFIG_FILE, CollapseMode, Entry, LenrekError, ProofNode, Result, STORE_DIR, WorldOutcome,
+    admit_genesis, admit_law_step, admit_world_step, authorize_law_amend, authorize_world_law,
+    check_law_orthogonality, check_world_orthogonality, diff, hash_law, hash_world, project,
 };
 use lenrek::sandbox::{self, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
@@ -204,7 +204,8 @@ fn cmd_run(args: &[String]) -> Result<()> {
     if has_store(&ws) {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
-    let (_ws_dir, objs, _nodes, base) = load_verified_baseline(&ws)?;
+    let (_ws_dir, objs, _nodes, verified) = load_verified_baseline(&ws)?;
+    let base = verified.baseline;
     let (_, _, live_law) = scan_workspace(&ws)?;
     let auth = authorize_world_law(&base.law, &live_law)?;
 
@@ -229,29 +230,15 @@ fn cmd_run(args: &[String]) -> Result<()> {
     let law_a = parse_law_toml(
         std::str::from_utf8(&cfg_a_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
     )?;
-    if law_a != base.law {
-        return Err(LenrekError::Rejected(
-            "WorldStep cannot modify lenrek.toml (use `lenrek amend`)".into(),
-        ));
-    }
     let d_pre = diff(&base.tree, &u2);
-    if d_pre.is_empty() {
-        return Err(LenrekError::Rejected("no changes produced".into()));
-    }
-    for d in &d_pre {
-        if is_protected(&base.law.law, &d.path) {
-            return Err(LenrekError::Rejected(format!(
-                "WorldStep cannot touch protected `{}` (use `lenrek amend`)",
-                d.path
-            )));
-        }
-    }
+    let (_, p1) = project(&base.tree, &base.law.law);
+    check_world_orthogonality(&d_pre, &base.law.law, &p1, &u2, &law_a.law)?;
 
     let rep2 = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, true)?;
     let col = col_ov.unwrap_or(base.law.law.collapse);
     let e_before = base.head.after.energy;
     let e_after = rep2.metrics.energy;
-    let admitted = admit_world_step(
+    let outcome = admit_world_step(
         &base,
         &u2,
         &auth,
@@ -266,15 +253,17 @@ fn cmd_run(args: &[String]) -> Result<()> {
         msg,
     )?;
 
-    if col == CollapseMode::Never {
-        println!(
-            "DRY-RUN ADMISSIBLE: E {} -> {}, {} files",
-            e_before,
-            e_after,
-            admitted.node.delta.len()
-        );
-        return Ok(());
-    }
+    let admitted = match outcome {
+        WorldOutcome::DryRun {
+            energy_before,
+            energy_after,
+            changed,
+        } => {
+            println!("DRY-RUN ADMISSIBLE: E {energy_before} -> {energy_after}, {changed} files");
+            return Ok(());
+        }
+        WorldOutcome::Admitted(a) => *a,
+    };
     commit_admitted(
         &ws,
         &actor_dir,
@@ -330,7 +319,8 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     if has_store(&ws) {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
-    let (ws_dir, objs, _nodes, base) = load_verified_baseline(&ws)?;
+    let (ws_dir, objs, _nodes, verified) = load_verified_baseline(&ws)?;
+    let base = verified.baseline;
 
     if reprobe {
         let confirmed = confirm_tty("Re-probe existing workspace baseline to re-anchor energy?");
@@ -370,20 +360,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let u2 = actor_dir.scan_tree(&spec2.law)?;
     let delta = diff(&base.tree, &u2);
 
-    // Pre-check orthogonality and print full Law/Protect/Ignore diff BEFORE asking human to execute new Law!
-    for d in &delta {
-        let allowed = d.path == CONFIG_FILE
-            || is_protected(&base.law.law, &d.path)
-            || is_protected(&spec2.law, &d.path)
-            || is_ignored(&base.law.law, &d.path)
-            || is_ignored(&spec2.law, &d.path);
-        if !allowed {
-            return Err(LenrekError::Rejected(format!(
-                "LawStep cannot modify unprotected `{}`",
-                d.path
-            )));
-        }
-    }
+    check_law_orthogonality(&delta, &base.law.law, &spec2.law)?;
     if base.tree.get(CONFIG_FILE) != u2.get(CONFIG_FILE) {
         let old_cfg = String::from_utf8_lossy(&ws_dir.read_file_bytes(CONFIG_FILE)?).into_owned();
         let new_cfg = String::from_utf8_lossy(&cfg2_bytes).into_owned();
@@ -532,12 +509,11 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         }
     }
     let ws = PathBuf::from(".");
-    let (_ws_dir, objs, nodes_dir, base) = load_verified_baseline(&ws)?;
-    let chain = walk_chronological(
-        &SafeDir::open_root(&ws)?.open_subdir(STORE_DIR)?,
-        &nodes_dir,
-    )?;
+    let (ws_dir, objs, nodes_dir, verified) = load_verified_baseline(&ws)?;
+    let base = verified.baseline;
     if replay {
+        let store = ws_dir.open_subdir(STORE_DIR)?;
+        let chain = walk_chronological(&store, &nodes_dir)?;
         let target_hash =
             resolve_node_hash(&nodes_dir, &base.head.node_hash, replay_id.as_deref())?;
         let mut u = lenrek::kernel::Tree::new();
@@ -565,7 +541,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     }
     println!(
         "VERIFIED {} nodes HEAD={} W={} L={}",
-        chain.len(),
+        verified.chain_len,
         &base.head.node_hash[..12],
         &base.world_hash[..12],
         &base.law_hash[..12]

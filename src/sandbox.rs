@@ -1,19 +1,21 @@
 use crate::fs::{BlobSource, SafeDir, materialize_tree};
-use crate::kernel::{AuthorizedLaw, LenrekError, Metrics, Result, STORE_DIR, Tree, compute_energy};
+use crate::kernel::{
+    AuthorizedLaw, LawConfig, LenrekError, Metrics, Result, STORE_DIR, Tree, compute_energy,
+};
 use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
-    RulesetCreatedAttr, RulesetStatus,
+    RulesetCreated, RulesetCreatedAttr, RulesetStatus,
 };
 use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
 use rustix::process::{Signal, getgid, getuid, kill_process_group, setsid};
 use rustix::thread::{UnshareFlags, set_no_new_privs};
-use std::collections::{BTreeSet, VecDeque};
-use std::fs;
-use std::io::{ErrorKind, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+use std::collections::BTreeSet;
+use std::fs::{self, File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -120,21 +122,14 @@ pub fn new_run_tmp(ws: &Path) -> Result<TempDirGuard> {
     })
 }
 
-fn is_sensitive_env(key: &str) -> bool {
-    let k = key.to_ascii_uppercase();
-    k == "DATABASE_URL"
-        || k.contains("CREDENTIAL")
-        || ["_KEY", "_SECRET", "_TOKEN", "_PASSWORD"]
-            .iter()
-            .any(|s| k.ends_with(s))
-        || ["AWS_", "GITHUB_", "GH_", "ANTHROPIC_", "OPENAI_", "GEMINI_"]
-            .iter()
-            .any(|p| k.starts_with(p))
-}
-
-fn scrubbed_env() -> Vec<(String, String)> {
+fn scrubbed_env(law: &LawConfig) -> Vec<(String, String)> {
+    const SAFE_VARS: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ"];
     std::env::vars()
-        .filter(|(k, _)| !is_sensitive_env(k) && k != "TMPDIR")
+        .filter(|(k, _)| {
+            SAFE_VARS.contains(&k.as_str())
+                || k.starts_with("LC_")
+                || law.env_allow.iter().any(|a| a == k)
+        })
         .collect()
 }
 
@@ -147,6 +142,21 @@ fn expand_tilde(raw: &str) -> PathBuf {
     PathBuf::from(raw)
 }
 
+fn add_landlock_opt(
+    rs: RulesetCreated,
+    p: &Path,
+    dir_acc: landlock::BitFlags<AccessFs>,
+    file_acc: landlock::BitFlags<AccessFs>,
+) -> std::io::Result<RulesetCreated> {
+    if let (Ok(meta), Ok(fd)) = (fs::metadata(p), PathFd::new(p)) {
+        let acc = if meta.is_dir() { dir_acc } else { file_acc };
+        return rs
+            .add_rule(PathBeneath::new(fd, acc))
+            .map_err(std::io::Error::other);
+    }
+    Ok(rs)
+}
+
 fn apply_landlock(
     w_live: &Path,
     run_tmp: &Path,
@@ -154,11 +164,13 @@ fn apply_landlock(
     rw_allow: &[String],
 ) -> std::io::Result<()> {
     let abi = ABI::V3;
-    let ro = AccessFs::from_read(abi);
-    let rw = AccessFs::from_all(abi);
+    let ro_dir = AccessFs::from_read(abi);
+    let ro_file = AccessFs::ReadFile | AccessFs::Execute;
+    let rw_dir = AccessFs::from_all(abi);
+    let rw_file = AccessFs::ReadFile | AccessFs::WriteFile | AccessFs::Truncate | AccessFs::Execute;
     let mut rs = Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
-        .handle_access(rw)
+        .handle_access(rw_dir)
         .map_err(std::io::Error::other)?
         .create()
         .map_err(std::io::Error::other)?;
@@ -190,31 +202,18 @@ fn apply_landlock(
         .map(PathBuf::from)
         .chain(read_allow.iter().map(|s| expand_tilde(s)))
     {
-        if let (Ok(meta), Ok(fd)) = (fs::metadata(&p), PathFd::new(&p)) {
-            let acc = if meta.is_dir() {
-                ro
-            } else {
-                AccessFs::ReadFile | AccessFs::Execute
-            };
-            rs = rs
-                .add_rule(PathBeneath::new(fd, acc))
-                .map_err(std::io::Error::other)?;
-        }
+        rs = add_landlock_opt(rs, &p, ro_dir, ro_file)?;
     }
     for p in rw_allow.iter().map(|s| expand_tilde(s)) {
-        if let Ok(fd) = PathFd::new(&p) {
-            rs = rs
-                .add_rule(PathBeneath::new(fd, rw))
-                .map_err(std::io::Error::other)?;
-        }
+        rs = add_landlock_opt(rs, &p, rw_dir, rw_file)?;
     }
     for (p, acc) in [
         (
             Path::new("/dev/null"),
             AccessFs::ReadFile | AccessFs::WriteFile,
         ),
-        (w_live, rw),
-        (run_tmp, rw),
+        (w_live, rw_dir),
+        (run_tmp, rw_dir),
     ] {
         let fd = PathFd::new(p).map_err(std::io::Error::other)?;
         rs = rs
@@ -325,14 +324,14 @@ pub fn exec_child(args: &[String]) -> i32 {
     127
 }
 
-fn spawn_confined(
+fn build_confined(
     w_live: &Path,
     w_prime: &Path,
     run_tmp: &Path,
     prof: Profile,
-    law: &crate::kernel::LawConfig,
+    law: &LawConfig,
     argv: &[String],
-    inherit_io: bool,
+    probe_log: Option<&File>,
 ) -> Result<Command> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
@@ -353,20 +352,41 @@ fn spawn_confined(
     }
     cmd.arg("--").args(argv);
     if prof != Profile::ActorHost {
-        cmd.env_clear().envs(scrubbed_env());
+        cmd.env_clear().envs(scrubbed_env(law));
     }
-    if !inherit_io {
+    if let Some(f) = probe_log {
         cmd.stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stdout(Stdio::from(f.try_clone()?))
+            .stderr(Stdio::from(f.try_clone()?));
     }
     Ok(cmd)
+}
+
+fn wait_with_timeout(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> Result<(ExitStatus, bool)> {
+    let pid = child.id();
+    let start = Instant::now();
+    loop {
+        if let Some(st) = child.try_wait()? {
+            return Ok((st, false));
+        }
+        if start.elapsed() >= timeout {
+            if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
+                let _ = kill_process_group(p, Signal::KILL);
+            }
+            let _ = child.kill();
+            return Ok((child.wait()?, true));
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
 }
 
 pub fn run_actor(
     ws_path: &Path,
     w_prime: &Path,
-    law: &crate::kernel::LawConfig,
+    law: &LawConfig,
     host_access: bool,
     argv: &[String],
 ) -> Result<()> {
@@ -380,7 +400,16 @@ pub fn run_actor(
     } else {
         Profile::Actor
     };
-    let st = spawn_confined(&w_live, w_prime, &run_tmp.path, prof, law, argv, true)?.status()?;
+    let mut cmd = build_confined(&w_live, w_prime, &run_tmp.path, prof, law, argv, None)?;
+    let (st, timed_out) = if host_access {
+        (cmd.status()?, false)
+    } else {
+        let mut child = cmd.spawn()?;
+        wait_with_timeout(&mut child, Duration::from_secs(law.timeout_secs.max(1)))?
+    };
+    if timed_out {
+        return Err(LenrekError::Rejected(format!("`{}` timed out", argv[0])));
+    }
     if !st.success() {
         return Err(LenrekError::Rejected(format!(
             "`{}` exited with {}",
@@ -391,24 +420,13 @@ pub fn run_actor(
     Ok(())
 }
 
-fn read_tail(mut r: impl Read) -> String {
-    let (mut ring, mut buf) = (VecDeque::with_capacity(MAX_TAIL_BYTES), [0u8; 2048]);
-    loop {
-        match r.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                for &b in &buf[..n] {
-                    if ring.len() == MAX_TAIL_BYTES {
-                        ring.pop_front();
-                    }
-                    ring.push_back(b);
-                }
-            }
-            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    String::from_utf8_lossy(&ring.into_iter().collect::<Vec<_>>()).into_owned()
+fn read_file_tail(mut f: File) -> String {
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    let skip = len.saturating_sub(MAX_TAIL_BYTES as u64);
+    let _ = f.seek(SeekFrom::Start(skip));
+    let mut buf = Vec::with_capacity(MAX_TAIL_BYTES);
+    let _ = f.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
 }
 
 #[derive(Debug, Clone)]
@@ -440,7 +458,6 @@ pub fn run_probes(
     let mut outcomes = Vec::with_capacity(spec.invariant.len());
 
     for inv in &spec.invariant {
-        // Fresh isolated shadow per invariant prevents inter-invariant side-effect contamination.
         let shadow = new_work_shadow(ws_path, has_store)?;
         let shadow_dir = SafeDir::open_root(&shadow.path)?;
         materialize_tree(src, tree, &shadow_dir)?;
@@ -450,48 +467,28 @@ pub fn run_probes(
             ));
         }
         let run_tmp = new_run_tmp(ws_path)?;
-        let mut child = spawn_confined(
+        let log_path = run_tmp.path.join(".probe.log");
+        let log_f = OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .mode(0o600)
+            .open(&log_path)?;
+        let mut child = build_confined(
             &w_live,
             &shadow.path,
             &run_tmp.path,
             Profile::Probe,
             &spec.law,
             &inv.cmd,
-            false,
+            Some(&log_f),
         )?
         .spawn()?;
-        let pid = child.id();
-        let out_h = child
-            .stdout
-            .take()
-            .map(|s| std::thread::spawn(move || read_tail(s)));
-        let err_h = child
-            .stderr
-            .take()
-            .map(|s| std::thread::spawn(move || read_tail(s)));
-        let start = Instant::now();
-        let mut timed_out = false;
-        let st = loop {
-            if let Some(s) = child.try_wait()? {
-                break s;
-            }
-            if start.elapsed() >= timeout {
-                timed_out = true;
-                if let Some(p) = rustix::process::Pid::from_raw(pid as i32) {
-                    let _ = kill_process_group(p, Signal::KILL);
-                }
-                let _ = child.kill();
-                break child.wait()?;
-            }
-            std::thread::sleep(Duration::from_millis(15));
-        };
-        let out_s = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
-        let err_s = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
-        let tail = [out_s, err_s]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n");
+        drop(log_f);
+        let (st, timed_out) = wait_with_timeout(&mut child, timeout)?;
+        let tail = File::open(&log_path)
+            .map(read_file_tail)
+            .unwrap_or_default();
         let ok = !timed_out && st.success();
         if ok {
             passed_set.insert(inv.name.clone());

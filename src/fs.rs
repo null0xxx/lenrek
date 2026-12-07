@@ -1,5 +1,5 @@
 use crate::kernel::{
-    CONFIG_FILE, DeltaEntry, Entry, LawConfig, LenrekError, Result, Tree, hash_blob, is_ignored,
+    BlobHasher, CONFIG_FILE, DeltaEntry, Entry, LawConfig, LenrekError, Result, Tree, is_ignored,
     normalize_rel_path,
 };
 use rustix::fd::{AsFd, OwnedFd};
@@ -168,6 +168,9 @@ impl SafeDir {
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         ) {
             Err(Errno::NOENT) => Ok(None),
+            Err(Errno::LOOP) => Err(LenrekError::Tampered(format!(
+                "symlink refused at `{norm}`"
+            ))),
             Err(e) => Err(io_err(e)),
             Ok(fd) => {
                 let st = fstat(&fd).map_err(io_err)?;
@@ -179,88 +182,181 @@ impl SafeDir {
         }
     }
 
-    pub fn scan_tree(&self, law: &LawConfig) -> Result<Tree> {
-        let mut tree = Tree::new();
-        self.scan_dir_rec(&self.fd, "", law, &mut tree)?;
-        Ok(tree)
-    }
-
-    fn scan_dir_rec(
-        &self,
-        dir_fd: &OwnedFd,
-        prefix: &str,
-        law: &LawConfig,
-        out: &mut Tree,
-    ) -> Result<()> {
-        let names = read_dir_names(dir_fd)?;
-        for name in names {
-            let rel = if prefix.is_empty() {
-                name.clone()
-            } else {
-                format!("{prefix}/{name}")
-            };
-            if is_ignored(law, &rel) {
-                continue;
-            }
-            let st = statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
-            let ft = FileType::from_raw_mode(st.st_mode as _);
-            match ft {
-                FileType::Symlink => {
-                    if rel == CONFIG_FILE {
-                        return Err(LenrekError::Invalid(
-                            "lenrek.toml cannot be a symlink".into(),
-                        ));
-                    }
-                    let raw = readlinkat(dir_fd, &name, Vec::new()).map_err(io_err)?;
-                    let target = String::from_utf8(raw.into_bytes())
-                        .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 symlink `{rel}`")))?;
-                    out.insert(rel, Entry::Symlink { target });
-                }
-                FileType::Directory => {
-                    let sub = openat(
-                        dir_fd,
-                        &name,
-                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .map_err(io_err)?;
-                    if fstat(&sub).map_err(io_err)?.st_dev != self.root_dev {
-                        return Err(LenrekError::Invalid(format!(
-                            "mount point `{rel}` disallowed"
-                        )));
-                    }
-                    self.scan_dir_rec(&sub, &rel, law, out)?;
-                }
-                FileType::RegularFile => {
-                    let fd = openat(
-                        dir_fd,
-                        &name,
-                        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
-                        Mode::empty(),
-                    )
-                    .map_err(io_err)?;
-                    let fst = fstat(&fd).map_err(io_err)?;
-                    if FileType::from_raw_mode(fst.st_mode as _) != FileType::RegularFile
-                        || fst.st_dev != self.root_dev
-                    {
-                        return Err(LenrekError::Invalid(format!(
-                            "file changed during scan `{rel}`"
-                        )));
-                    }
-                    let bytes = read_all_fd(&fd, fst.st_size as usize)?;
-                    out.insert(
-                        rel,
-                        Entry::File {
-                            sha256: hash_blob(&bytes),
-                            exec: (fst.st_mode & 0o111) != 0,
-                        },
-                    );
-                }
-                _ => {} // Special files (FIFOs/sockets/devices) are never opened.
-            }
+    pub fn verify_blob_file(&self, expected_sha: &str) -> Result<()> {
+        let (fd, _) = self.open_file_ro(expected_sha).map_err(|_| {
+            LenrekError::Tampered(format!(
+                "missing blob `{}`",
+                &expected_sha[..12.min(expected_sha.len())]
+            ))
+        })?;
+        let actual = hash_blob_fd(&fd)?;
+        if actual != expected_sha {
+            return Err(LenrekError::Tampered(format!(
+                "blob digest mismatch `{expected_sha}`"
+            )));
         }
         Ok(())
     }
+
+    pub fn scan_tree(&self, law: &LawConfig) -> Result<Tree> {
+        let mut tree = Tree::new();
+        let mut stack = vec![String::new()];
+        while let Some(prefix) = stack.pop() {
+            let dir_fd = if prefix.is_empty() {
+                self.dup_fd()?
+            } else {
+                let fd = openat2(
+                    &self.fd,
+                    &prefix,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                )
+                .map_err(io_err)?;
+                if fstat(&fd).map_err(io_err)?.st_dev != self.root_dev {
+                    return Err(LenrekError::Invalid(format!(
+                        "mount point `{prefix}` disallowed"
+                    )));
+                }
+                fd
+            };
+            for name in read_dir_names(&dir_fd)? {
+                let rel = if prefix.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{prefix}/{name}")
+                };
+                if is_ignored(law, &rel) {
+                    continue;
+                }
+                let rel = normalize_rel_path(&rel)?;
+                let st = statat(&dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW).map_err(io_err)?;
+                match FileType::from_raw_mode(st.st_mode as _) {
+                    FileType::Symlink => {
+                        if rel == CONFIG_FILE {
+                            return Err(LenrekError::Invalid(
+                                "lenrek.toml cannot be a symlink".into(),
+                            ));
+                        }
+                        let raw = readlinkat(&dir_fd, &name, Vec::new()).map_err(io_err)?;
+                        let target = String::from_utf8(raw.into_bytes()).map_err(|_| {
+                            LenrekError::Invalid(format!("non-UTF-8 symlink `{rel}`"))
+                        })?;
+                        tree.insert(rel, Entry::Symlink { target });
+                    }
+                    FileType::Directory => {
+                        if st.st_dev != self.root_dev {
+                            return Err(LenrekError::Invalid(format!(
+                                "mount point `{rel}` disallowed"
+                            )));
+                        }
+                        stack.push(rel);
+                    }
+                    FileType::RegularFile => {
+                        let fd = openat(
+                            &dir_fd,
+                            &name,
+                            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                            Mode::empty(),
+                        )
+                        .map_err(io_err)?;
+                        let fst = fstat(&fd).map_err(io_err)?;
+                        if FileType::from_raw_mode(fst.st_mode as _) != FileType::RegularFile
+                            || fst.st_dev != self.root_dev
+                        {
+                            return Err(LenrekError::Invalid(format!(
+                                "file changed during scan `{rel}`"
+                            )));
+                        }
+                        tree.insert(
+                            rel,
+                            Entry::File {
+                                sha256: hash_blob_fd(&fd)?,
+                                exec: (fst.st_mode & 0o111) != 0,
+                            },
+                        );
+                    }
+                    _ => {} // Special files (FIFOs/sockets/devices) are never opened.
+                }
+            }
+        }
+        Ok(tree)
+    }
+}
+
+pub fn hash_blob_fd(fd: &impl AsFd) -> Result<String> {
+    let mut hasher = BlobHasher::new();
+    let mut chunk = [0u8; 65536];
+    loop {
+        match rustix::io::read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(&chunk[..n]),
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Ok(hasher.finish())
+}
+
+pub fn store_blob_streaming(
+    objs: &SafeDir,
+    src: &SafeDir,
+    rel: &str,
+    expected_sha: &str,
+) -> Result<()> {
+    if let Ok(st) = statat(&objs.fd, expected_sha, AtFlags::SYMLINK_NOFOLLOW) {
+        if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
+            return Ok(());
+        }
+        return Err(LenrekError::Tampered(format!(
+            "non-regular object `{}`",
+            &expected_sha[..12]
+        )));
+    }
+    let (sfd, _) = src.open_file_ro(rel)?;
+    let tmp = format!(
+        ".lenrek.tmp.{}.{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    );
+    let dfd = openat(
+        &objs.fd,
+        &tmp,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(0o444),
+    )
+    .map_err(io_err)?;
+    let mut hasher = BlobHasher::new();
+    let mut buf = [0u8; 65536];
+    let res: Result<()> = (|| {
+        loop {
+            match rustix::io::read(&sfd, &mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    hasher.update(&buf[..n]);
+                    write_all_fd(&dfd, &buf[..n])?;
+                }
+                Err(Errno::INTR | Errno::AGAIN) => continue,
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        if hasher.finish() != expected_sha {
+            return Err(LenrekError::Tampered(format!(
+                "blob hash mismatch for `{rel}`"
+            )));
+        }
+        fchmod(&dfd, Mode::from_bits_truncate(0o444)).map_err(io_err)?;
+        fsync(&dfd).map_err(io_err)?;
+        Ok(())
+    })();
+    drop(dfd);
+    if let Err(e) = res {
+        let _ = unlinkat(&objs.fd, &tmp, AtFlags::empty());
+        return Err(e);
+    }
+    renameat_with(&objs.fd, &tmp, &objs.fd, expected_sha, RenameFlags::empty()).map_err(io_err)?;
+    let _ = fsync(&objs.fd);
+    Ok(())
 }
 
 pub fn read_dir_names(dir_fd: &impl AsFd) -> Result<Vec<String>> {
@@ -485,7 +581,7 @@ pub fn apply_delta_disk(ws: &SafeDir, cas: &SafeDir, delta: &[DeltaEntry]) -> Re
     for d in del_list {
         if let Ok((pfd, leaf)) = ws.open_parent(&d.path) {
             match unlinkat(&pfd, &leaf, AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT) => {}
+                Ok(()) | Err(Errno::NOENT | Errno::ISDIR) => {}
                 Err(e) => return Err(io_err(e)),
             }
             let _ = fsync(&pfd);

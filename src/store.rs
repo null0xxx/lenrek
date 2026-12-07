@@ -1,12 +1,13 @@
 use crate::fs::{
     SafeDir, apply_delta_disk, lock_exclusive, preflight_delta_disk, read_dir_names,
-    write_atomic_fsync,
+    store_blob_streaming, write_atomic_fsync,
 };
 use crate::kernel::{
     AdmittedStep, CONFIG_FILE, Delta, Entry, LawSpec, LenrekError, ProofNode, Result, STORE_DIR,
-    StepKind, Tree, VerifiedBaseline, hash_blob, invert, is_ignored, is_valid_hex64, project,
+    StepKind, Tree, VerifiedChain, hash_blob, invert, is_ignored, is_valid_hex64, project,
     validate_law, verify_cas, verify_chain,
 };
+use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -141,12 +142,12 @@ pub fn walk_chronological(store: &SafeDir, nodes: &SafeDir) -> Result<Vec<ProofN
 
 pub fn load_verified_baseline(
     ws_path: &Path,
-) -> Result<(SafeDir, SafeDir, SafeDir, VerifiedBaseline)> {
+) -> Result<(SafeDir, SafeDir, SafeDir, VerifiedChain)> {
     let (ws, live_u, live_law) = scan_workspace(ws_path)?;
     let store = ws
         .open_subdir(STORE_DIR)
         .map_err(|_| LenrekError::Invalid("missing .lenrek/ store (run `lenrek init`)".into()))?;
-    if store.read_file_bytes_opt("WAL")?.is_some() {
+    if rustix::fs::statat(&store.fd, "WAL", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(LenrekError::Tampered(
             "unresolved .lenrek/WAL present".into(),
         ));
@@ -154,35 +155,46 @@ pub fn load_verified_baseline(
     let objs = store.open_subdir("objects")?;
     let nodes_dir = store.open_subdir("nodes")?;
     let chain = walk_chronological(&store, &nodes_dir)?;
-    let base = verify_chain(
+    let verified = verify_chain(
         &chain,
+        |sha| objs.verify_blob_file(sha),
         |sha| objs.read_file_bytes(sha),
         parse_law_toml,
         &live_u,
         &live_law,
     )?;
-    Ok((ws, objs, nodes_dir, base))
+    Ok((ws, objs, nodes_dir, verified))
 }
 
-pub fn recover_wal_if_present(ws_path: &Path, ws: &SafeDir) -> Result<bool> {
-    let (store, objs, _) = ensure_store_dirs(ws)?;
-    let _lock = lock_exclusive(&store.fd, "LOCK")?;
+fn recover_wal_locked(
+    ws_path: &Path,
+    ws: &SafeDir,
+    store: &SafeDir,
+    objs: &SafeDir,
+    _lock: &OwnedFd,
+) -> Result<bool> {
     reap_dead_tmp_dirs(ws_path);
     let Some(bytes) = store.read_file_bytes_opt("WAL")? else {
         return Ok(false);
     };
     let wal: WalEntry = serde_json::from_slice(&bytes)
         .map_err(|e| LenrekError::Tampered(format!("corrupt WAL: {e}")))?;
-    let head = read_head_from_store(&store)?;
+    let head = read_head_from_store(store)?;
     if head == wal.target_head {
-        apply_delta_disk(ws, &objs, &wal.delta)?;
+        apply_delta_disk(ws, objs, &wal.delta)?;
     } else {
-        apply_delta_disk(ws, &objs, &invert(&wal.delta))?;
+        apply_delta_disk(ws, objs, &invert(&wal.delta))?;
     }
     unlinkat(&store.fd, "WAL", AtFlags::empty())
         .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
     let _ = rustix::fs::fsync(&store.fd);
     Ok(true)
+}
+
+pub fn recover_wal_if_present(ws_path: &Path, ws: &SafeDir) -> Result<bool> {
+    let (store, objs, _) = ensure_store_dirs(ws)?;
+    let lock = lock_exclusive(&store.fd, "LOCK")?;
+    recover_wal_locked(ws_path, ws, &store, &objs, &lock)
 }
 
 fn reap_dead_tmp_dirs(ws_path: &Path) {
@@ -206,37 +218,35 @@ pub fn commit_admitted(
     expected_cas: Option<(&str, &str, &str)>,
 ) -> Result<()> {
     let ws = SafeDir::open_root(ws_path)?;
-    recover_wal_if_present(ws_path, &ws)?;
     let (store, objs, nodes_dir) = ensure_store_dirs(&ws)?;
-    let _lock = lock_exclusive(&store.fd, "LOCK")?;
+    let lock = lock_exclusive(&store.fd, "LOCK")?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &lock)?;
 
     let (_, live_u, live_law) = scan_workspace(ws_path)?;
     let live_head = read_head_from_store(&store)?;
     match expected_cas {
         None => {
-            if live_head.is_some() {
+            if live_head.is_some() || admitted.node.kind != StepKind::Genesis {
                 return Err(LenrekError::Invalid(
-                    "repository already initialized".into(),
+                    "repository already initialized or non-genesis commit".into(),
                 ));
             }
         }
         Some((ew, el, eh)) => verify_cas(ew, el, eh, &live_u, &live_law, live_head.as_deref())?,
     }
 
-    preflight_delta_disk(&ws, &admitted.node.delta)?;
-
-    // Archive all referenced blobs in objects/<sha256> before touching disk.
+    // Stream all referenced blobs into objects/<sha256> before writing metadata.
     for (rel, entry) in &admitted.next_tree {
         if let Entry::File { sha256, .. } = entry {
-            store_blob_from(&objs, src_tree_dir, rel, sha256)?;
+            store_blob_streaming(&objs, src_tree_dir, rel, sha256)?;
         }
     }
     for d in &admitted.node.delta {
         if let Some(Entry::File { sha256, .. }) = &d.old {
-            store_blob_from(&objs, &ws, &d.path, sha256)?;
+            store_blob_streaming(&objs, &ws, &d.path, sha256)?;
         }
         if let Some(Entry::File { sha256, .. }) = &d.new {
-            store_blob_from(&objs, src_tree_dir, &d.path, sha256)?;
+            store_blob_streaming(&objs, src_tree_dir, &d.path, sha256)?;
         }
     }
 
@@ -249,6 +259,19 @@ pub fn commit_admitted(
         0o444,
     )?;
 
+    if expected_cas.is_none() {
+        // Genesis does not mutate disk (`U_0` is already on disk); zero WAL or disk rewrite needed.
+        write_atomic_fsync(
+            &store.fd,
+            "HEAD",
+            format!("{}\n", admitted.node.node_hash).as_bytes(),
+            0o644,
+        )?;
+        let _ = rustix::fs::fsync(&store.fd);
+        return Ok(());
+    }
+
+    preflight_delta_disk(&ws, &admitted.node.delta)?;
     let wal = WalEntry {
         target_head: Some(admitted.node.node_hash.clone()),
         delta: admitted.node.delta.clone(),
@@ -280,39 +303,27 @@ pub fn commit_admitted(
     Ok(())
 }
 
-fn store_blob_from(objs: &SafeDir, src: &SafeDir, rel: &str, expected_sha: &str) -> Result<()> {
-    if objs.read_file_bytes_opt(expected_sha)?.is_some() {
-        return Ok(());
-    }
-    let bytes = src.read_file_bytes(rel)?;
-    if hash_blob(&bytes) != expected_sha {
-        return Err(LenrekError::Tampered(format!(
-            "blob hash mismatch for `{rel}`"
-        )));
-    }
-    write_atomic_fsync(&objs.fd, expected_sha, &bytes, 0o444)
-}
-
 pub fn revert_head(
     ws_path: &Path,
     dry_run: bool,
     confirm: impl FnOnce(&ProofNode) -> bool,
 ) -> Result<ProofNode> {
     let ws = SafeDir::open_root(ws_path)?;
-    recover_wal_if_present(ws_path, &ws)?;
     let (store, objs, nodes_dir) = ensure_store_dirs(&ws)?;
-    let _lock = lock_exclusive(&store.fd, "LOCK")?;
+    let lock = lock_exclusive(&store.fd, "LOCK")?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &lock)?;
 
     let (_, live_u, live_law) = scan_workspace(ws_path)?;
     let chain = walk_chronological(&store, &nodes_dir)?;
-    let base = verify_chain(
+    let verified = verify_chain(
         &chain,
+        |s| objs.verify_blob_file(s),
         |s| objs.read_file_bytes(s),
         parse_law_toml,
         &live_u,
         &live_law,
     )?;
-    let head = base.head;
+    let head = verified.baseline.head;
     if head.kind == StepKind::Genesis {
         return Err(LenrekError::Rejected("cannot revert Genesis node".into()));
     }
@@ -322,7 +333,7 @@ pub fn revert_head(
         .ok_or_else(|| LenrekError::Tampered("missing parent".into()))?;
     let prev_tree = crate::kernel::apply(&live_u, &invert(&head.delta))?;
 
-    // Guard untracked-file collision on LawStep revert: check no ignored file on live disk becomes tracked under C_parent.
+    // Guard ignored-file collision on LawStep revert: refuse if any file modified or left while ignored differs from prev_tree.
     if head.kind == StepKind::Law {
         let cfg_b = match prev_tree.get(CONFIG_FILE) {
             Some(Entry::File { sha256, .. }) => parse_law_toml(
@@ -333,14 +344,10 @@ pub fn revert_head(
         };
         if cfg_b.law != live_law.law {
             let under_parent = ws.scan_tree(&cfg_b.law)?;
-            let expected_ignored_ok: Tree = prev_tree
-                .iter()
-                .map(|(k, v)| (k.clone(), v.clone()))
-                .collect();
-            for k in under_parent.keys() {
-                if !expected_ignored_ok.contains_key(k) && is_ignored(&live_law.law, k) {
+            for (k, v) in &under_parent {
+                if prev_tree.get(k) != Some(v) && is_ignored(&live_law.law, k) {
                     return Err(LenrekError::Rejected(format!(
-                        "reverting LawStep would expose currently-ignored file `{k}` under parent ignore rules"
+                        "reverting LawStep would overwrite or expose currently-ignored file `{k}` under parent ignore rules"
                     )));
                 }
             }

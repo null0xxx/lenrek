@@ -90,12 +90,12 @@ Every edge in the proof graph moves along either the $W$-axis or the $L$-axis �
 For every config $C$, invariants specify `name`, `cmd = [...]` (direct argv), and `weight >= 1` (`checked_sum`).
 Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.weight for inv in C.invariant if inv.name ∉ passed)`.
 
-1. **Genesis (`lenrek init`):** `version = 1`, `kind = genesis`, `parent = None`, `w1 = H_map("lenrek:world:v1\0", ∅)`, `l1 = H_map("lenrek:law:v1\0", ∅)`, `before = None`, `confirmation = law_amend` (human-confirmed before executing probes), `delta = ∅ → U_0`.
+1. **Genesis (`lenrek init`):** `version = 1`, `kind = genesis`, `parent = None`, `w1 = H_map("lenrek:world:v1\0", ∅)`, `l1 = H_map("lenrek:law:v1\0", ∅)`, `before = None`, `confirmation = law_amend` (human-confirmed before executing probes), `delta = ∅ → U_0`, `len(C.invariant) >= 1`.
 2. **WorldStep (`lenrek run`):** `kind = world`, `before == parent.after`, `l1 == l2` ($C_1 = C_2 \land P(U_1) = P(U_2)$), `delta ≠ ∅`, every `k ∈ dom(delta)` is tracked-and-unprotected under $C_1$, `before.passed ⊆ after.passed`, and either:
    - `after.energy < before.energy` (`confirmation = none`, auto-admissible), OR
    - `before.energy == 0 && after.energy == 0` (`confirmation = zero_to_zero`, explicit human confirmation).
-3. **LawStep (`lenrek amend`):** `kind = law`, `before == parent.after`, `confirmation = law_amend` (human-confirmed **before** running probes, regardless of `--collapse`), and no `k ∈ dom(delta)` is tracked-and-unprotected in both $C_1$ and $C_2$ — i.e. for every `k ∈ dom(delta)`, at least one holds:
-   `k == "lenrek.toml"` OR `is_protected(C1, k)` OR `is_protected(C2, k)` OR `is_ignored(C1, k)` OR `is_ignored(C2, k)`.
+3. **LawStep (`lenrek amend`):** `kind = law`, `before == parent.after`, `confirmation = law_amend` (human-confirmed **before** running probes, regardless of `--collapse`), and for every `k ∈ dom(delta)` at least one holds:
+   `k == "lenrek.toml"` OR `(is_protected(C1, k) && is_protected(C2, k))` OR `(is_ignored(C1, k) && old == None)` OR `(is_ignored(C2, k) && new == None)`.
    (`delta = ∅` is permitted for `--reprobe` host re-anchoring.)
 
 ---
@@ -104,7 +104,7 @@ Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.w
 
 - Observation (`status`) and execution (`run`, `amend`, `verify --replay`) NEVER mutate live $W$.
 - Each probe runs in a fresh disposable shadow `w_prime_i` + private `0700` `run_tmp_i` (`TMPDIR`) inside Linux namespaces:
-  - Detach live `W` dentry (`chdir("/")`), `CLONE_NEWUSER | CLONE_NEWNS | [CLONE_NEWNET]`, map `<uid> <uid> 1`, `mount --make-rprivate /`, `mount --bind w_prime w_live`, `chdir(w_live)`, `PR_SET_NO_NEW_PRIVS`, then Landlock ABI V3 (`HardRequirement`, `FullyEnforced`) with `w_live` + `run_tmp_i` (+ declared `rw_allow`) RW and OS runtime + `read_allow` RO (never blanket `/`).
+  - Detach live `W` dentry (`chdir("/")`), `CLONE_NEWUSER | CLONE_NEWNS | [CLONE_NEWNET]`, map `<uid> <uid> 1`, `mount --make-rprivate /`, `mount --bind w_prime w_live`, `chdir(w_live)`, `PR_SET_NO_NEW_PRIVS`, then Landlock ABI V3 (`HardRequirement`, `FullyEnforced`) with `w_live` + `run_tmp_i` (+ declared `rw_allow`) RW and OS runtime + `read_allow` RO (never blanket `/`). Environment uses a strict allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TZ`, `LC_*`, plus `[law].env_allow`).
 - Default `Actor` (`lenrek run` / `lenrek amend`) uses the same hostile-actor confinement (RW on `w_live`). Explicit `--host-access` relaxes `CLONE_NEWNET` and Landlock for trusted human editors while STILL eclipsing live `W` and `.lenrek/` behind `mount_bind`.
 
 ---
@@ -113,6 +113,6 @@ Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.w
 
 - `delta` is strictly sorted by UTF-8 `path`, unique keys, `old != new`. `invert(D)` swaps `(old, new)`. `apply(U_1, D) = U_2` and `apply(U_2, invert(D)) = U_1`.
 - Store layout: `.lenrek/{HEAD, LOCK, WAL, objects/<sha256>, nodes/<node_hash>.json, tmp/}`.
-- Under `flock(LOCK_EX)`: rescan live disk, verify `verify_cas` before mutating disk, write verified blobs + node JSON, write `WAL` (`fsync`), run 2-phase disk apply (deletes deepest-first with ignored-file collision preflight, then creates/modifies shallowest-first), flip `HEAD` (`fsync`), unlink `WAL` (`fsync`).
+- Under `flock(LOCK_EX)`: rescan live disk, verify `verify_cas` before mutating disk, write verified blobs + node JSON, write `WAL` (`fsync`), run 2-phase disk apply (deletes deepest-first with ignored-file collision preflight, then creates/modifies shallowest-first), flip `HEAD` (`fsync`), unlink `WAL` (`fsync`). `Genesis` does not mutate disk, so it commits blobs + node + `HEAD` without a `WAL`.
 - `lenrek revert` is a unitary stack pop (`HEAD -> HEAD.parent`) across both `WorldStep` and `LawStep` (refusing `Genesis` and refusing ignored-file collisions under `C_parent`).
 - Any independent program implementing this document (e.g., `verify.py`) verifies the full chain and live disk (`W_live, L_live`) without running `lenrek`.

@@ -580,3 +580,327 @@ weight = 10
     assert_eq!(fs::read_to_string(ws.join("foo")).unwrap(), "plain-file\n");
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
+
+#[test]
+fn redteam_p0_genesis_file_dir_crash5_law_loophole_and_setsid_timeout() {
+    let cfg = r#"
+[law]
+timeout_secs = 1
+collapse = "ask"
+protect = ["tests"]
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 10
+"#;
+    let (_tmp, ws, cache, home) = setup_ws(cfg);
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::write(ws.join("src/secret.rs"), "pub fn s() -> i32 { 1 }\n").unwrap();
+    fs::write(ws.join("tests/a.rs"), "assert!(true);\n").unwrap();
+    fs::write(ws.join("foo"), "plain\n").unwrap();
+
+    // #1: Genesis does not touch WAL and preserves every file cleanly.
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert!(!ws.join(".lenrek/WAL").exists());
+    assert_eq!(fs::read_to_string(ws.join("foo")).unwrap(), "plain\n");
+
+    // #3: Loophole blocked: LawStep adding src/secret.rs to protect AND modifying src/secret.rs in one step fails!
+    let add_prot_and_edit = concat!(
+        "cat > lenrek.toml << 'EOF'\n[law]\ntimeout_secs = 1\ncollapse = \"ask\"\nprotect = [\"tests\", \"src/secret.rs\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\nEOF\n",
+        "echo 'pub fn s() -> i32 { 999 }' > src/secret.rs"
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", add_prot_and_edit],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    // Pure boundary move works cleanly:
+    let pure_prot = "cat > lenrek.toml << 'EOF'\n[law]\ntimeout_secs = 1\ncollapse = \"ask\"\nprotect = [\"tests\", \"src/secret.rs\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\nEOF";
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", pure_prot],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    // Loophole blocked: unprotecting tests/a.rs AND editing tests/a.rs in one step fails!
+    let unprot_and_edit = concat!(
+        "cat > lenrek.toml << 'EOF'\n[law]\ntimeout_secs = 1\ncollapse = \"ask\"\nprotect = [\"src/secret.rs\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\nEOF\n",
+        "echo 'gutted' > tests/a.rs"
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", unprot_and_edit],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+
+    // #2: File -> Dir Crash Point 5 (HEAD already updated while WAL still exists with delete "foo" + create "foo/bar")
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "-m",
+                "flip",
+                "--",
+                "sh",
+                "-c",
+                "rm foo && mkdir foo && echo bar > foo/bar"
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let head_id = fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap();
+    let head_json: serde_json::Value = serde_json::from_str(
+        &fs::read_to_string(ws.join(format!(".lenrek/nodes/{}.json", head_id.trim()))).unwrap(),
+    )
+    .unwrap();
+    let wal_crash5 = WalEntry {
+        target_head: Some(head_id.trim().to_string()),
+        delta: serde_json::from_value(head_json["delta"].clone()).unwrap(),
+    };
+    let ws_dir = SafeDir::open_root(&ws).unwrap();
+    let store_dir = ws_dir.open_subdir(".lenrek").unwrap();
+    write_atomic_fsync(
+        &store_dir.fd,
+        "WAL",
+        &serde_json::to_vec(&wal_crash5).unwrap(),
+        0o600,
+    )
+    .unwrap();
+    assert!(
+        recover_wal_if_present(&ws, &ws_dir).unwrap(),
+        "Crash Point 5 recovery must not fail with EISDIR!"
+    );
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+    // #4: Probe spawning setsid orphan holding stdout/stderr finishes fast at timeout_secs = 1
+    let hang_cfg = r#"
+[law]
+timeout_secs = 1
+[[invariant]]
+name = "hang"
+cmd = ["sh", "-c", "setsid sleep 25 >/dev/stdout 2>&1 & exec sleep 25"]
+weight = 10
+"#;
+    fs::write(ws.join("lenrek.toml"), hang_cfg).unwrap();
+    let t0 = std::time::Instant::now();
+    let st_hang = run_lenrek(&ws, &cache, &home, &["status"], None);
+    let elapsed = t0.elapsed();
+    assert_eq!(st_hang.status.code(), Some(1));
+    assert!(
+        elapsed.as_secs_f64() < 4.0,
+        "timeout hung for {elapsed:?} waiting on setsid pipe!"
+    );
+}
+
+#[test]
+fn redteam_p1_differential_env_allowlist_and_landlock_rw_file() {
+    let (_tmp, ws, cache, home) =
+        setup_ws("[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n");
+    let rw_file = home.join("allowed_rw.txt");
+    fs::write(&rw_file, "init\n").unwrap();
+    let bad_ignored = ws.join("bad\\nl.tmp");
+    let _ = fs::write(&bad_ignored, "ignored-weird-name");
+
+    let cfg = format!(
+        "[law]\ntimeout_secs = 5\nignore_suffixes = [\".tmp\"]\nrw_allow = [\"{}\"]\nenv_allow = [\"CUSTOM_ALLOW\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"sh\", \"-c\", \"echo ok > {} && test \\\"$CUSTOM_ALLOW\\\" = yes && test -z \\\"$LD_PRELOAD\\\" && test -z \\\"$PGPASSWORD\\\" && test -z \\\"$SSH_AUTH_SOCK\\\" && test -z \\\"$SECRET_FOO\\\" && test -z \\\"$API_KEY_1\\\" && test -z \\\"$KUBECONFIG\\\"\"]\nweight = 10\n",
+        rw_file.display(),
+        rw_file.display()
+    );
+    fs::write(ws.join("lenrek.toml"), &cfg).unwrap();
+
+    // #6 & #7: strict env allowlist + regular file in rw_allow under Landlock ABI V3!
+    let mut cmd = Command::new(bin());
+    cmd.arg("status")
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &cache)
+        .env("HOME", &home)
+        .env("CUSTOM_ALLOW", "yes")
+        .env("LD_PRELOAD", "/nonexistent.so")
+        .env("PGPASSWORD", "dbpass")
+        .env("SSH_AUTH_SOCK", "/tmp/sock")
+        .env("SECRET_FOO", "leak1")
+        .env("API_KEY_1", "leak2")
+        .env("KUBECONFIG", "/tmp/kube");
+    let out = cmd.output().unwrap();
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(fs::read_to_string(&rw_file).unwrap(), "ok\n");
+
+    // Seal Genesis with ignored bad\nl.tmp present -> BOTH lenrek verify AND verify.py agree!
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+    // #5.1: Dangling symlink WAL rejected by BOTH Rust and verify.py
+    std::os::unix::fs::symlink("/nonexistent_wal_target", ws.join(".lenrek/WAL")).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(1));
+    fs::remove_file(ws.join(".lenrek/WAL")).unwrap();
+
+    // #5.2 & corrupt JSON: both caught cleanly by verify.py with exit 1 (no traceback)
+    let head_id = fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap();
+    let node_p = ws.join(format!(".lenrek/nodes/{}.json", head_id.trim()));
+    let orig_node = fs::read_to_string(&node_p).unwrap();
+    fs::set_permissions(&node_p, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&node_p, orig_node.replace("\"exec\": false", "\"exec\": 0")).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(1)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(1));
+    fs::write(&node_p, "{corrupt json").unwrap();
+    let py_bad = run_verify_py(&ws);
+    assert_eq!(py_bad.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&py_bad.stderr).contains("TAMPERED:"));
+    assert!(!String::from_utf8_lossy(&py_bad.stderr).contains("Traceback"));
+    fs::write(&node_p, orig_node).unwrap();
+
+    // #8: Empty invariant = [] rejected by Rust
+    let empty_inv = ws.join("empty_inv");
+    fs::create_dir_all(&empty_inv).unwrap();
+    fs::write(empty_inv.join("lenrek.toml"), "[law]\ninvariant = []\n").unwrap();
+    assert_eq!(
+        run_lenrek(&empty_inv, &cache, &home, &["status"], None)
+            .status
+            .code(),
+        Some(2)
+    );
+}
+
+#[test]
+fn redteam_p2_actor_timeout_ulimit_260_depth_and_law_revert_clobber() {
+    let no_ing =
+        "[law]\ntimeout_secs = 1\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+    let with_ing = "[law]\ntimeout_secs = 1\nignore_suffixes = [\".tmp\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+    let (_tmp, ws, cache, home) = setup_ws(no_ing);
+    fs::write(ws.join("keep.tmp"), "tracked-v1\n").unwrap();
+
+    // Create 260-level nested directory tree to verify O(1) FD traversal under ulimit -n 256!
+    let mut deep = ws.clone();
+    for i in 0..260 {
+        deep.push(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    fs::write(deep.join("leaf.txt"), "deep-ok\n").unwrap();
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Verify both lenrek verify and verify.py under ulimit -n 256!
+    let ul = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 256 && {} verify && python3 {} .",
+            bin().display(),
+            verify_py().display()
+        ))
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &cache)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        ul.status.code(),
+        Some(0),
+        "ulimit -n 256 failed: {}",
+        String::from_utf8_lossy(&ul.stderr)
+    );
+
+    // #11: Default confined Actor honors timeout_secs = 1
+    let t0 = std::time::Instant::now();
+    let act_to = run_lenrek(&ws, &cache, &home, &["run", "--", "sleep", "20"], None);
+    assert_eq!(act_to.status.code(), Some(1));
+    assert!(t0.elapsed().as_secs_f64() < 4.0);
+
+    // #12: LawStep adds ignore rule (keep.tmp leaves U), user creates modified keep.tmp while ignored, revert to C1 MUST refuse!
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "amend",
+                "--",
+                "sh",
+                "-c",
+                &format!("cat > lenrek.toml << 'EOF'\n{with_ing}EOF")
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    fs::write(ws.join("keep.tmp"), "modified-while-ignored\n").unwrap();
+    let rev = run_lenrek(&ws, &cache, &home, &["revert"], Some("y\n"));
+    assert_eq!(rev.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rev.stderr).contains("would overwrite or expose"));
+    assert_eq!(
+        fs::read_to_string(ws.join("keep.tmp")).unwrap(),
+        "modified-while-ignored\n"
+    );
+}
