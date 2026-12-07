@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent zero-dependency proof verifier for lenrek v0.2.3 (implements LAW.md)."""
+"""Independent zero-dependency proof verifier for lenrek (implements LAW.md Schema v1)."""
 
 import hashlib
 import json

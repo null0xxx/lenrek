@@ -40,3 +40,7 @@ Five canonical triage roles (`needs-triage`, `needs-info`, `ready-for-agent`, `r
 ### Domain docs
 
 Single-context layout (`GLOSSARY.md` + `docs/adr/` at repo root, created lazily). See `docs/agents/domain.md`.
+
+### Releases
+
+Routine commits to `main` never bump versions or tag; read `docs/agents/release.md` only when cutting a versioned release.

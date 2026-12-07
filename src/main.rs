@@ -19,19 +19,20 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::str::FromStr;
 
-const HELP: &str = "\
-lenrek — sovereign proof-carrying reality kernel (v0.2.3: W ⊥ L, openat2, bind-mount)
-
-USAGE:
-  lenrek init [-m <msg>] [--collapse ask|never]
-  lenrek status [--json]
-  lenrek run [-m <msg>] [--collapse ask|auto|never] [--host-access] [--verify-baseline] -- <cmd...>
-  lenrek amend [-m <msg>] [--reprobe] [--host-access] [--collapse ask|never] [-- <cmd...>]
-  lenrek log [--limit <N>] [--json]
-  lenrek show [id] [--json]
-  lenrek verify [--replay [id]]
-  lenrek revert [--collapse ask|never]
-";
+const HELP: &str = concat!(
+    "lenrek — sovereign proof-carrying reality kernel (v",
+    env!("CARGO_PKG_VERSION"),
+    ": W ⊥ L, openat2, bind-mount)\n\n",
+    "USAGE:\n",
+    "  lenrek init [-m <msg>] [--collapse ask|never]\n",
+    "  lenrek status [--json]\n",
+    "  lenrek run [-m <msg>] [--collapse ask|auto|never] [--host-access] [--verify-baseline] -- <cmd...>\n",
+    "  lenrek amend [-m <msg>] [--reprobe] [--host-access] [--collapse ask|never] [-- <cmd...>]\n",
+    "  lenrek log [--limit <N>] [--json]\n",
+    "  lenrek show [id] [--json]\n",
+    "  lenrek verify [--replay [id]]\n",
+    "  lenrek revert [--collapse ask|never]\n",
+);
 
 const STARTER_CONFIG: &str = "\
 [law]

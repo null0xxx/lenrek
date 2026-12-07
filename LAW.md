@@ -1,4 +1,4 @@
-# The Four Laws of `lenrek` (v0.2.3)
+# The Four Laws of `lenrek` (Schema v1)
 
 `lenrek` is defined backwards from the proof that holds at the end.
 This document sits **above** all implementations (`src/kernel.rs` and `verify.py`).

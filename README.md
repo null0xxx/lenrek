@@ -1,4 +1,4 @@
-# lenrek (v0.2.3)
+# lenrek
 
 > **`kernel` reversed** — a sovereign, proof-carrying reality kernel for workspaces built backwards from 4 orthogonal mathematical laws.
 
