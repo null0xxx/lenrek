@@ -1,6 +1,6 @@
 use crate::fs::{
-    SafeDir, apply_delta_disk, fsync_dir_fd, lock_exclusive, preflight_delta_disk, read_dir_names,
-    store_blob_streaming, write_atomic_fsync,
+    SafeDir, apply_delta_disk, fsync_dir_fd, lock_exclusive, lock_shared_existing,
+    preflight_delta_disk, read_dir_names, store_blob_streaming, write_atomic_fsync,
 };
 use crate::kernel::{
     AdmittedStep, CONFIG_FILE, Delta, DeltaEntry, Entry, LawConfig, LawSpec, LenrekError,
@@ -58,8 +58,7 @@ pub fn parse_law_toml(raw: &str) -> Result<LawSpec> {
     validate_law(spec)
 }
 
-pub fn scan_workspace(ws_path: &Path) -> Result<(SafeDir, Tree, LawSpec)> {
-    let dir = SafeDir::open_root(ws_path)?;
+fn scan_workspace_dir(dir: &SafeDir) -> Result<(Tree, LawSpec)> {
     let cfg_bytes = dir
         .read_file_bytes(CONFIG_FILE)
         .map_err(|e| LenrekError::Invalid(format!("reading {CONFIG_FILE}: {e}")))?;
@@ -78,6 +77,12 @@ pub fn scan_workspace(ws_path: &Path) -> Result<(SafeDir, Tree, LawSpec)> {
             "missing {CONFIG_FILE} in scan"
         )));
     }
+    Ok((tree, spec))
+}
+
+pub fn scan_workspace(ws_path: &Path) -> Result<(SafeDir, Tree, LawSpec)> {
+    let dir = SafeDir::open_root(ws_path)?;
+    let (tree, spec) = scan_workspace_dir(&dir)?;
     Ok((dir, tree, spec))
 }
 
@@ -302,13 +307,15 @@ pub fn walk_chronological(store: &SafeDir, nodes: &SafeDir) -> Result<Vec<ProofN
     Ok(rev)
 }
 
-pub fn load_verified_baseline(
+pub fn load_verified_snapshot(
     ws_path: &Path,
-) -> Result<(SafeDir, SafeDir, SafeDir, VerifiedChain)> {
-    let (ws, live_u, live_law) = scan_workspace(ws_path)?;
+) -> Result<(SafeDir, SafeDir, SafeDir, Vec<ProofNode>, VerifiedChain)> {
+    let ws = SafeDir::open_root(ws_path)?;
     let store = ws
         .open_subdir(STORE_DIR)
         .map_err(|_| LenrekError::Invalid("missing .lenrek/ store (run `lenrek init`)".into()))?;
+    // Hold LOCK_SH on existing LOCK (O_RDONLY, no-create) across the entire snapshot.
+    let _shared_lock = lock_shared_existing(&store, "LOCK")?;
     if rustix::fs::statat(&store.fd, "WAL", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(LenrekError::Tampered(
             "unresolved .lenrek/WAL present".into(),
@@ -316,6 +323,7 @@ pub fn load_verified_baseline(
     }
     let objs = store.open_subdir("objects")?;
     let nodes_dir = store.open_subdir("nodes")?;
+    let (live_u, live_law) = scan_workspace_dir(&ws)?;
     let chain = walk_chronological(&store, &nodes_dir)?;
     let verified = verify_chain(
         &chain,
@@ -325,6 +333,13 @@ pub fn load_verified_baseline(
         &live_u,
         &live_law,
     )?;
+    Ok((ws, objs, nodes_dir, chain, verified))
+}
+
+pub fn load_verified_baseline(
+    ws_path: &Path,
+) -> Result<(SafeDir, SafeDir, SafeDir, VerifiedChain)> {
+    let (ws, objs, nodes_dir, _, verified) = load_verified_snapshot(ws_path)?;
     Ok((ws, objs, nodes_dir, verified))
 }
 
@@ -729,6 +744,9 @@ mod tests {
             let target = dst.join(entry.file_name());
             if ty.is_dir() {
                 copy_tree_raw(&entry.path(), &target);
+            } else if ty.is_symlink() {
+                let link_target = fs::read_link(entry.path()).unwrap();
+                std::os::unix::fs::symlink(link_target, &target).unwrap();
             } else {
                 if let Ok(m) = fs::symlink_metadata(&target) {
                     let mut p = m.permissions();
@@ -1122,65 +1140,119 @@ mod tests {
     #[test]
     fn t3_stage_name_collision_picks_free_name_and_preserves_existing() {
         let (tmp, ws, head_v1) = init_ws_genesis();
-        let cand = tmp.path().join("cand");
-        copy_tree_raw(&ws, &cand);
-        let _ = fs::remove_dir_all(cand.join(".lenrek"));
-        fs::write(cand.join("bin.sh"), "#!/bin/sh\necho ok\n").unwrap();
-        fs::set_permissions(cand.join("bin.sh"), fs::Permissions::from_mode(0o755)).unwrap();
-        std::os::unix::fs::symlink("a.txt", cand.join("link_a")).unwrap();
+        let pid = std::process::id();
+        let tmp_root = ws.join(".lenrek/tmp");
+        let occupy_range = |start: u64, count: u64| {
+            for s in start..(start + count) {
+                let p = tmp_root.join(format!("stage-{pid}-{s}"));
+                match s % 4 {
+                    0 => fs::write(&p, "preexisting-file").unwrap(),
+                    1 => std::os::unix::fs::symlink("a.txt", &p).unwrap(),
+                    2 => std::os::unix::fs::symlink("/nonexistent/preexisting", &p).unwrap(),
+                    _ => {
+                        fs::create_dir(&p).unwrap();
+                        fs::write(p.join("sentinel.txt"), "keep-dir").unwrap();
+                    }
+                }
+            }
+        };
+        let assert_range_intact = |start: u64, count: u64| {
+            for s in start..(start + count) {
+                let p = tmp_root.join(format!("stage-{pid}-{s}"));
+                let meta = fs::symlink_metadata(&p).unwrap();
+                match s % 4 {
+                    0 => {
+                        assert!(meta.file_type().is_file());
+                        assert_eq!(fs::read_to_string(&p).unwrap(), "preexisting-file");
+                    }
+                    1 => {
+                        assert!(meta.file_type().is_symlink());
+                        assert_eq!(fs::read_link(&p).unwrap(), Path::new("a.txt"));
+                    }
+                    2 => {
+                        assert!(meta.file_type().is_symlink());
+                        assert_eq!(
+                            fs::read_link(&p).unwrap(),
+                            Path::new("/nonexistent/preexisting")
+                        );
+                    }
+                    _ => {
+                        assert!(meta.file_type().is_dir());
+                        assert_eq!(
+                            fs::read_to_string(p.join("sentinel.txt")).unwrap(),
+                            "keep-dir"
+                        );
+                    }
+                }
+            }
+        };
+        let assert_wal_order = |log: &[String]| {
+            let pos_wal = log
+                .iter()
+                .position(|x| x == "write_atomic:WAL")
+                .expect("missing WAL write");
+            let pos_rename = log
+                .iter()
+                .position(|x| x == "apply_delta:rename")
+                .expect("missing apply_delta:rename");
+            let pos_head = log
+                .iter()
+                .position(|x| x == "write_atomic:HEAD")
+                .expect("missing HEAD write");
+            let pos_unlink = log
+                .iter()
+                .position(|x| x == "commit_wal:unlink")
+                .expect("missing commit_wal:unlink");
+            assert!(pos_wal < pos_rename && pos_rename < pos_head && pos_head < pos_unlink);
+        };
 
-        let (_, _, _, verified) = load_verified_baseline(&ws).unwrap();
-        let (_, u2, law2) = scan_workspace(&cand).unwrap();
-        let auth = authorize_world_law(&verified.baseline.law, &law2).unwrap();
+        // Phase 1: Regular-file-only commit colliding on stage-* entries.
+        let cand_file = tmp.path().join("cand_file");
+        copy_tree_raw(&ws, &cand_file);
+        let _ = fs::remove_dir_all(cand_file.join(".lenrek"));
+        fs::write(cand_file.join("bin.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::set_permissions(cand_file.join("bin.sh"), fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (_, _, _, verified_v1) = load_verified_baseline(&ws).unwrap();
+        let (_, u2, law2) = scan_workspace(&cand_file).unwrap();
+        let auth2 = authorize_world_law(&verified_v1.baseline.law, &law2).unwrap();
         let admitted_v2 = match admit_world_step(
-            &verified.baseline,
+            &verified_v1.baseline,
             &u2,
-            &auth,
+            &auth2,
             test_metrics(),
             CollapseMode::Ask,
             || true,
-            Some("stage_collision".to_string()),
+            Some("stage_file_collision".to_string()),
         )
         .unwrap()
         {
             WorldOutcome::Admitted(step) => *step,
             other => panic!("expected Admitted, got {other:?}"),
         };
+        assert_eq!(admitted_v2.node.delta.len(), 1);
         let head_v2 = admitted_v2.node.node_hash.clone();
-        let cand_safe = SafeDir::open_root(&cand).unwrap();
+        let cand_file_safe = SafeDir::open_root(&cand_file).unwrap();
 
-        let seq_start = crate::fs::peek_tmp_seq();
-        let pid = std::process::id();
-        let tmp_root = ws.join(".lenrek/tmp");
-        for s in seq_start..(seq_start + 256) {
-            let p = tmp_root.join(format!("stage-{pid}-{s}"));
-            match s % 4 {
-                0 => fs::write(&p, "preexisting-file").unwrap(),
-                1 => std::os::unix::fs::symlink("a.txt", &p).unwrap(),
-                2 => std::os::unix::fs::symlink("/nonexistent/preexisting", &p).unwrap(),
-                _ => {
-                    fs::create_dir(&p).unwrap();
-                    fs::write(p.join("sentinel.txt"), "keep-dir").unwrap();
-                }
-            }
-        }
+        let seq_file_start = crate::fs::peek_tmp_seq();
+        occupy_range(seq_file_start, 256);
 
-        let guard = fsync_fault::arm("__none__", 0);
+        let guard1 = fsync_fault::arm("__none__", 0);
         commit_admitted(
             &ws,
-            &cand_safe,
+            &cand_file_safe,
             &admitted_v2,
             Some((
-                &verified.baseline.world_hash,
-                &verified.baseline.law_hash,
+                &verified_v1.baseline.world_hash,
+                &verified_v1.baseline.law_hash,
                 &head_v1,
             )),
         )
         .unwrap();
-        let log = fsync_fault::take_log();
-        drop(guard);
+        let log1 = fsync_fault::take_log();
+        drop(guard1);
 
-        assert!(crate::fs::peek_tmp_seq() >= seq_start + 256 + 2);
+        assert!(crate::fs::peek_tmp_seq() > seq_file_start + 256);
         assert!(!ws.join(".lenrek/WAL").exists());
         assert_eq!(
             fs::read_to_string(ws.join("bin.sh")).unwrap(),
@@ -1194,13 +1266,9 @@ mod tests {
                 & 0o777,
             0o755
         );
-        let link_meta = fs::symlink_metadata(ws.join("link_a")).unwrap();
-        assert!(link_meta.file_type().is_symlink());
-        assert_eq!(
-            fs::read_link(ws.join("link_a")).unwrap(),
-            Path::new("a.txt")
-        );
-        assert_eq!(fs::read_to_string(ws.join("ign.txt")).unwrap(), "keep\n");
+        assert_eq!(fs::read_dir(&tmp_root).unwrap().count(), 256);
+        assert_range_intact(seq_file_start, 256);
+        assert_wal_order(&log1);
         assert_eq!(
             load_verified_baseline(&ws)
                 .unwrap()
@@ -1211,53 +1279,76 @@ mod tests {
             head_v2
         );
 
-        let entries: Vec<_> = fs::read_dir(&tmp_root).unwrap().collect();
-        assert_eq!(entries.len(), 256);
-        for s in seq_start..(seq_start + 256) {
-            let p = tmp_root.join(format!("stage-{pid}-{s}"));
-            let meta = fs::symlink_metadata(&p).unwrap();
-            match s % 4 {
-                0 => {
-                    assert!(meta.file_type().is_file());
-                    assert_eq!(fs::read_to_string(&p).unwrap(), "preexisting-file");
-                }
-                1 => {
-                    assert!(meta.file_type().is_symlink());
-                    assert_eq!(fs::read_link(&p).unwrap(), Path::new("a.txt"));
-                }
-                2 => {
-                    assert!(meta.file_type().is_symlink());
-                    assert_eq!(
-                        fs::read_link(&p).unwrap(),
-                        Path::new("/nonexistent/preexisting")
-                    );
-                }
-                _ => {
-                    assert!(meta.file_type().is_dir());
-                    assert_eq!(
-                        fs::read_to_string(p.join("sentinel.txt")).unwrap(),
-                        "keep-dir"
-                    );
-                }
-            }
-        }
+        // Phase 2: Symlink-only commit directly colliding on a fresh stage-* block.
+        let cand_sym = tmp.path().join("cand_sym");
+        copy_tree_raw(&ws, &cand_sym);
+        let _ = fs::remove_dir_all(cand_sym.join(".lenrek"));
+        std::os::unix::fs::symlink("a.txt", cand_sym.join("link_a")).unwrap();
 
-        let pos_wal = log
-            .iter()
-            .position(|x| x == "write_atomic:WAL")
-            .expect("missing WAL write");
-        let pos_rename = log
-            .iter()
-            .position(|x| x == "apply_delta:rename")
-            .expect("missing apply_delta:rename");
-        let pos_head = log
-            .iter()
-            .position(|x| x == "write_atomic:HEAD")
-            .expect("missing HEAD write");
-        let pos_unlink = log
-            .iter()
-            .position(|x| x == "commit_wal:unlink")
-            .expect("missing commit_wal:unlink");
-        assert!(pos_wal < pos_rename && pos_rename < pos_head && pos_head < pos_unlink);
+        let (_, _, _, verified_v2) = load_verified_baseline(&ws).unwrap();
+        let (_, u3, law3) = scan_workspace(&cand_sym).unwrap();
+        let auth3 = authorize_world_law(&verified_v2.baseline.law, &law3).unwrap();
+        let admitted_v3 = match admit_world_step(
+            &verified_v2.baseline,
+            &u3,
+            &auth3,
+            test_metrics(),
+            CollapseMode::Ask,
+            || true,
+            Some("stage_symlink_collision".to_string()),
+        )
+        .unwrap()
+        {
+            WorldOutcome::Admitted(step) => *step,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        assert_eq!(admitted_v3.node.delta.len(), 1);
+        assert!(matches!(
+            admitted_v3.node.delta[0].new,
+            Some(Entry::Symlink { .. })
+        ));
+        let head_v3 = admitted_v3.node.node_hash.clone();
+        let cand_sym_safe = SafeDir::open_root(&cand_sym).unwrap();
+
+        let seq_sym_start = crate::fs::peek_tmp_seq();
+        occupy_range(seq_sym_start, 256);
+
+        let guard2 = fsync_fault::arm("__none__", 0);
+        commit_admitted(
+            &ws,
+            &cand_sym_safe,
+            &admitted_v3,
+            Some((
+                &verified_v2.baseline.world_hash,
+                &verified_v2.baseline.law_hash,
+                &head_v2,
+            )),
+        )
+        .unwrap();
+        let log2 = fsync_fault::take_log();
+        drop(guard2);
+
+        assert!(crate::fs::peek_tmp_seq() > seq_sym_start + 256);
+        assert!(!ws.join(".lenrek/WAL").exists());
+        let link_meta = fs::symlink_metadata(ws.join("link_a")).unwrap();
+        assert!(link_meta.file_type().is_symlink());
+        assert_eq!(
+            fs::read_link(ws.join("link_a")).unwrap(),
+            Path::new("a.txt")
+        );
+        assert_eq!(fs::read_to_string(ws.join("ign.txt")).unwrap(), "keep\n");
+        assert_eq!(fs::read_dir(&tmp_root).unwrap().count(), 512);
+        assert_range_intact(seq_file_start, 256);
+        assert_range_intact(seq_sym_start, 256);
+        assert_wal_order(&log2);
+        assert_eq!(
+            load_verified_baseline(&ws)
+                .unwrap()
+                .3
+                .baseline
+                .head
+                .node_hash,
+            head_v3
+        );
     }
 }

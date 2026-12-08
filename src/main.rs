@@ -9,9 +9,9 @@ use lenrek::kernel::{
 };
 use lenrek::sandbox::{self, ProbeOutcome, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
-    commit_admitted, has_store, load_node, load_verified_baseline, parse_law_toml,
-    read_head_from_store, recover_wal_if_present, resolve_node_hash, revert_head, scan_workspace,
-    walk_chronological,
+    commit_admitted, has_store, load_node, load_verified_baseline, load_verified_snapshot,
+    parse_law_toml, read_head_from_store, recover_wal_if_present, resolve_node_hash, revert_head,
+    scan_workspace, walk_chronological,
 };
 use serde_json::json;
 use std::io::{self, Write};
@@ -925,11 +925,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
         }
     }
     let ws = PathBuf::from(".");
-    let (ws_dir, objs, nodes_dir, verified) = load_verified_baseline(&ws)?;
+    // LOCK_SH is held inside load_verified_snapshot and released before any replay probes run.
+    let (_ws_dir, objs, _nodes_dir, chain, verified) = load_verified_snapshot(&ws)?;
     let base = verified.baseline;
     if replay {
-        let store = ws_dir.open_subdir(STORE_DIR)?;
-        let chain = walk_chronological(&store, &nodes_dir)?;
         let target_node = match replay_id.as_deref() {
             None => chain.last(),
             Some(p) => {

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use lenrek::fs::{SafeDir, write_atomic_fsync};
+use lenrek::fs::{SafeDir, lock_exclusive, lock_shared_existing, write_atomic_fsync};
 use lenrek::kernel::{
     CollapseMode, Confirmation, DeltaEntry, Entry, LawConfig, LenrekError, Metrics, ProofNode,
     SCHEMA_VERSION, StepKind, Tree, WorldOutcome, admit_genesis, admit_world_step,
@@ -3355,5 +3355,302 @@ fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
             Some(0)
         );
         assert_eq!(run_verify_py(&cws_f4).status.code(), Some(0));
+    }
+}
+
+#[test]
+fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
+    let base_toml = "[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+
+    // 1. Writer LOCK_EX blocks both `lenrek verify` and `verify.py` before their first scan (no torn read),
+    //    and reader LOCK_SH blocks a concurrent `lenrek run` writer until released.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let store = SafeDir::open_root(&ws)
+            .unwrap()
+            .open_subdir(".lenrek")
+            .unwrap();
+        let writer_lock = lock_exclusive(&store.fd, "LOCK").unwrap();
+
+        // Simulate mid-transaction torn state while LOCK_EX is held.
+        fs::write(ws.join(".lenrek/WAL"), "{\"torn\":true}").unwrap();
+        fs::write(ws.join("a.txt"), "torn_mid_write\n").unwrap();
+
+        let mut rust_reader = Command::new(bin())
+            .args(["verify"])
+            .current_dir(&ws)
+            .env("XDG_RUNTIME_DIR", &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn rust verify");
+        let mut py_reader = Command::new("python3")
+            .arg(verify_py())
+            .arg(&ws)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn verify.py");
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            rust_reader.try_wait().unwrap().is_none(),
+            "lenrek verify must block on LOCK_SH while writer holds LOCK_EX"
+        );
+        assert!(
+            py_reader.try_wait().unwrap().is_none(),
+            "verify.py must block on LOCK_SH while writer holds LOCK_EX"
+        );
+
+        // Finish write cleanly and release LOCK_EX -> both readers observe clean snapshot.
+        fs::remove_file(ws.join(".lenrek/WAL")).unwrap();
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        drop(writer_lock);
+
+        let r_out = rust_reader.wait_with_output().unwrap();
+        let p_out = py_reader.wait_with_output().unwrap();
+        assert_eq!(
+            r_out.status.code(),
+            Some(0),
+            "rust verify failed: {}",
+            String::from_utf8_lossy(&r_out.stderr)
+        );
+        assert_eq!(
+            p_out.status.code(),
+            Some(0),
+            "verify.py failed: {}",
+            String::from_utf8_lossy(&p_out.stderr)
+        );
+        let expected_banner = format!("VERIFIED 1 nodes HEAD={}", &head_v1[..12]);
+        assert!(String::from_utf8_lossy(&r_out.stdout).contains(&expected_banner));
+        assert!(String::from_utf8_lossy(&p_out.stdout).contains(&expected_banner));
+
+        // Reverse direction: reader holding LOCK_SH blocks concurrent writer (`lenrek run`) until released.
+        let reader_lock = lock_shared_existing(&store, "LOCK")
+            .unwrap()
+            .expect("LOCK must exist");
+        let mut writer_child = Command::new(bin())
+            .args(["run", "--", "sh", "-c", "printf 'after_reader\\n' > a.txt"])
+            .current_dir(&ws)
+            .env("XDG_RUNTIME_DIR", &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn lenrek run");
+        writer_child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(b"y\n")
+            .unwrap();
+
+        std::thread::sleep(std::time::Duration::from_millis(80));
+        assert!(
+            writer_child.try_wait().unwrap().is_none(),
+            "writer must wait while reader holds LOCK_SH"
+        );
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v1\n");
+
+        drop(reader_lock);
+        let w_out = writer_child.wait_with_output().unwrap();
+        assert_eq!(
+            w_out.status.code(),
+            Some(0),
+            "writer failed after LOCK_SH release: {}",
+            String::from_utf8_lossy(&w_out.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("a.txt")).unwrap(),
+            "after_reader\n"
+        );
+    }
+
+    // 2. `verify --replay` uses the single verified chain and releases LOCK_SH before running probes.
+    {
+        let ipc_tmp = TempDir::new().unwrap();
+        let ipc = ipc_tmp.path();
+        let hold_f = ipc.join("hold_probe");
+        let started_f = ipc.join("probe_started");
+        let release_f = ipc.join("release_probe");
+        let probe_sh = format!(
+            "if [ -f '{}' ]; then : > '{}'; while [ ! -f '{}' ]; do sleep 0.02; done; fi",
+            hold_f.display(),
+            started_f.display(),
+            release_f.display()
+        );
+        let replay_toml = format!(
+            "[law]\nrw_allow = [\"{}\"]\n[[invariant]]\nname = \"gate\"\ncmd = [\"sh\", \"-c\", \"{}\"]\nweight = 1\n",
+            ipc.display(),
+            probe_sh
+        );
+        let (_tmp, ws, cache, home) = setup_ws(&replay_toml);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Arm the probe gate and spawn `lenrek verify --replay`.
+        fs::write(&hold_f, "1").unwrap();
+        let replay_child = Command::new(bin())
+            .args(["verify", "--replay"])
+            .current_dir(&ws)
+            .env("XDG_RUNTIME_DIR", &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn verify --replay");
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !started_f.exists() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for replay probe to start"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        // Disarm gate for the concurrent writer, then commit v2 WHILE verify --replay is inside probes!
+        fs::remove_file(&hold_f).unwrap();
+        let run_out = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--", "sh", "-c", "printf 'v2\\n' > a.txt"],
+            Some("y\n"),
+        );
+        assert_eq!(
+            run_out.status.code(),
+            Some(0),
+            "concurrent writer must NOT be blocked by verify --replay probes: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(head_v1, head_v2);
+
+        // Release replay probe and verify it completed against the verified v1 snapshot.
+        fs::write(&release_f, "1").unwrap();
+        let replay_out = replay_child.wait_with_output().unwrap();
+        assert_eq!(
+            replay_out.status.code(),
+            Some(0),
+            "verify --replay failed: {}",
+            String::from_utf8_lossy(&replay_out.stderr)
+        );
+        let replay_stdout = String::from_utf8_lossy(&replay_out.stdout);
+        assert!(
+            replay_stdout.contains(&format!("VERIFIED 1 nodes HEAD={}", &head_v1[..12])),
+            "expected v1 snapshot banner, got: {replay_stdout}"
+        );
+    }
+
+    // 3. Zero-write on read-only `.lenrek` (with 0400 LOCK and without LOCK) + symlink LOCK rejection.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+
+        let store_p = ws.join(".lenrek");
+        let lock_p = store_p.join("LOCK");
+        let nodes_p = store_p.join("nodes");
+        let objs_p = store_p.join("objects");
+
+        // 3a: Read-only store (0500) + read-only LOCK (0400).
+        fs::set_permissions(&lock_p, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&nodes_p, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&objs_p, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&store_p, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let r1 = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        let p1 = run_verify_py(&ws);
+
+        fs::set_permissions(&store_p, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&nodes_p, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&objs_p, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&lock_p, fs::Permissions::from_mode(0o600)).unwrap();
+
+        assert_eq!(
+            r1.status.code(),
+            Some(0),
+            "lenrek verify failed on ro store with 0400 LOCK: {}",
+            String::from_utf8_lossy(&r1.stderr)
+        );
+        assert_eq!(
+            p1.status.code(),
+            Some(0),
+            "verify.py failed on ro store with 0400 LOCK: {}",
+            String::from_utf8_lossy(&p1.stderr)
+        );
+
+        // 3b: Read-only store (0500) WITHOUT LOCK -> zero-write, succeeds without creating LOCK.
+        fs::remove_file(&lock_p).unwrap();
+        fs::set_permissions(&store_p, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let r2 = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        let p2 = run_verify_py(&ws);
+        let lock_created = lock_p.exists();
+
+        fs::set_permissions(&store_p, fs::Permissions::from_mode(0o700)).unwrap();
+
+        assert_eq!(
+            r2.status.code(),
+            Some(0),
+            "lenrek verify failed on ro store without LOCK: {}",
+            String::from_utf8_lossy(&r2.stderr)
+        );
+        assert_eq!(
+            p2.status.code(),
+            Some(0),
+            "verify.py failed on ro store without LOCK: {}",
+            String::from_utf8_lossy(&p2.stderr)
+        );
+        assert!(!lock_created, "readers must never create missing LOCK");
+
+        // 3c: Hostile symlinked LOCK rejected by both Rust verify and verify.py.
+        std::os::unix::fs::symlink("HEAD", &lock_p).unwrap();
+        assert_ne!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_ne!(run_verify_py(&ws).status.code(), Some(0));
+        fs::remove_file(&lock_p).unwrap();
     }
 }

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Independent zero-dependency proof verifier for lenrek (implements LAW.md Schema v1)."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -344,10 +345,43 @@ def check_store_dir(path: pathlib.Path, root_dev: int, label: str) -> None:
         fail(f"cross-device {label}")
 
 
+def acquire_shared_lock_existing(store: pathlib.Path, root_dev: int) -> int | None:
+    lock_p = store / "LOCK"
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    for opt in ("O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, opt, 0)
+    try:
+        fd = os.open(lock_p, flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        fail(f"invalid .lenrek/LOCK: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail("non-regular .lenrek/LOCK")
+        if st.st_dev != root_dev:
+            fail("cross-device .lenrek/LOCK")
+        fcntl.flock(fd, fcntl.LOCK_SH)
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
 def verify_workspace(ws: pathlib.Path) -> None:
     root_dev = os.lstat(ws).st_dev
     store = ws / ".lenrek"
     check_store_dir(store, root_dev, ".lenrek/")
+    lock_fd = acquire_shared_lock_existing(store, root_dev)
+    try:
+        _verify_workspace_locked(ws, store, root_dev)
+    finally:
+        if lock_fd is not None:
+            os.close(lock_fd)
+
+
+def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: int) -> None:
     if os.path.lexists(store / "WAL"):
         fail("unresolved .lenrek/WAL")
     head_p = store / "HEAD"

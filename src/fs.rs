@@ -515,6 +515,37 @@ pub fn lock_exclusive(dir_fd: &impl AsFd, leaf: &str) -> Result<OwnedFd> {
     Ok(fd)
 }
 
+pub fn lock_shared_existing(store: &SafeDir, leaf: &str) -> Result<Option<OwnedFd>> {
+    match openat2(
+        &store.fd,
+        leaf,
+        OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => {
+            let st = fstat(&fd).map_err(io_err)?;
+            if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile {
+                return Err(LenrekError::Tampered(format!(
+                    "non-regular lock file `{leaf}`"
+                )));
+            }
+            if st.st_dev != store.root_dev {
+                return Err(LenrekError::Tampered(format!(
+                    "cross-device lock file `{leaf}`"
+                )));
+            }
+            flock(&fd, FlockOperation::LockShared).map_err(io_err)?;
+            Ok(Some(fd))
+        }
+        Err(Errno::NOENT) => Ok(None),
+        Err(Errno::LOOP) => Err(LenrekError::Tampered(format!(
+            "symlinked lock file `{leaf}`"
+        ))),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
 pub enum BlobSource<'a> {
     Dir(&'a SafeDir),
     Cas(&'a SafeDir),
