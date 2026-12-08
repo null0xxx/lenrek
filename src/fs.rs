@@ -701,6 +701,49 @@ fn remove_empty_dir_tree(ws: &SafeDir, root_rel: &str) -> Result<()> {
     Ok(())
 }
 
+const MAX_STAGE_ATTEMPTS: usize = 1024;
+
+fn next_stage_name() -> String {
+    format!(
+        "stage-{}-{}",
+        std::process::id(),
+        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
+fn stage_create_file(tmp_dir: &SafeDir, mode: u32) -> Result<(String, OwnedFd)> {
+    for _ in 0..MAX_STAGE_ATTEMPTS {
+        let name = next_stage_name();
+        match openat(
+            &tmp_dir.fd,
+            &name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(mode),
+        ) {
+            Ok(fd) => return Ok((name, fd)),
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Err(LenrekError::Io(
+        "exhausted stage-* candidate names in .lenrek/tmp".into(),
+    ))
+}
+
+fn stage_create_symlink(tmp_dir: &SafeDir, target: &str) -> Result<String> {
+    for _ in 0..MAX_STAGE_ATTEMPTS {
+        let name = next_stage_name();
+        match symlinkat(target, &tmp_dir.fd, &name) {
+            Ok(()) => return Ok(name),
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Err(LenrekError::Io(
+        "exhausted stage-* candidate names in .lenrek/tmp".into(),
+    ))
+}
+
 pub fn apply_delta_disk(
     ws: &SafeDir,
     cas: &SafeDir,
@@ -772,26 +815,11 @@ pub fn apply_delta_disk(
         {
             remove_empty_dir_tree(ws, &d.path)?;
         }
-        let tmp = format!(
-            "stage-{}-{}",
-            std::process::id(),
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        match d.new.as_ref().unwrap() {
+        let tmp = match d.new.as_ref().unwrap() {
             Entry::File { sha256, exec } => {
                 let (sfd, _) = cas.open_file_ro(sha256)?;
                 let mode = if *exec { 0o755 } else { 0o644 };
-                let dfd = openat(
-                    &tmp_dir.fd,
-                    &tmp,
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_bits_truncate(mode),
-                )
-                .map_err(io_err)?;
+                let (name, dfd) = stage_create_file(tmp_dir, mode)?;
                 let prep = (|| {
                     copy_fd(&sfd, &dfd)?;
                     fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
@@ -799,14 +827,13 @@ pub fn apply_delta_disk(
                 })();
                 drop(dfd);
                 if let Err(e) = prep {
-                    let _ = unlinkat(&tmp_dir.fd, &tmp, AtFlags::empty());
+                    let _ = unlinkat(&tmp_dir.fd, &name, AtFlags::empty());
                     return Err(e);
                 }
+                name
             }
-            Entry::Symlink { target } => {
-                symlinkat(target, &tmp_dir.fd, &tmp).map_err(io_err)?;
-            }
-        }
+            Entry::Symlink { target } => stage_create_symlink(tmp_dir, target)?,
+        };
         if let Err(e) = renameat_with(&tmp_dir.fd, &tmp, &pfd, &leaf, RenameFlags::empty()) {
             let _ = unlinkat(&tmp_dir.fd, &tmp, AtFlags::empty());
             return Err(io_err(e));
@@ -814,6 +841,11 @@ pub fn apply_delta_disk(
         fsync_dir_fd(&pfd, "apply_delta:rename")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) fn peek_tmp_seq() -> u64 {
+    TMP_SEQ.load(Ordering::Relaxed)
 }
 
 #[cfg(test)]
