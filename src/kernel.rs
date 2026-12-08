@@ -889,6 +889,29 @@ pub fn admit_law_step(
     })
 }
 
+pub fn verify_genesis_cas(
+    admitted: &AdmittedStep,
+    live_u: &Tree,
+    live_law: &LawSpec,
+    live_head: Option<&str>,
+) -> Result<()> {
+    if live_head.is_some() || admitted.node.kind != StepKind::Genesis {
+        return Err(LenrekError::Invalid(
+            "repository already initialized or non-genesis commit".into(),
+        ));
+    }
+    let (w_t, p_t) = project(live_u, &live_law.law);
+    if live_u != &admitted.next_tree
+        || hash_world(&w_t)? != admitted.node.w2
+        || hash_law(&p_t)? != admitted.node.l2
+    {
+        return Err(LenrekError::Tampered(
+            "live workspace modified concurrently before genesis commit".into(),
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify_cas(
     expected_w: &str,
     expected_l: &str,

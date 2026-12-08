@@ -2,12 +2,12 @@
 
 use lenrek::fs::{SafeDir, write_atomic_fsync};
 use lenrek::kernel::{
-    Confirmation, DeltaEntry, Entry, LawConfig, Metrics, ProofNode, SCHEMA_VERSION, StepKind, Tree,
-    hash_blob, hash_law, hash_world, project,
+    Confirmation, DeltaEntry, Entry, LawConfig, LenrekError, Metrics, ProofNode, SCHEMA_VERSION,
+    StepKind, Tree, admit_genesis, authorize_law_amend, hash_blob, hash_law, hash_world, project,
 };
-use lenrek::store::{WalEntry, recover_wal_if_present};
+use lenrek::store::{WalEntry, commit_admitted, recover_wal_if_present, scan_workspace};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -2462,4 +2462,112 @@ fn t1b_tier1_strict_intersection_parity_rust_and_verify_py() {
         Some(0)
     );
     assert_eq!(run_verify_py(&ws_ok).status.code(), Some(0));
+}
+
+#[test]
+fn t3_genesis_cas_rejects_concurrent_mutations_without_writing_head() {
+    let base_toml = "[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+
+    // 1. API-level deterministic Genesis CAS rejections across 4 post-admit mutations:
+    // added file, exec-bit flip, symlink retarget, and lenrek.toml edit.
+    for mutation in ["add_file", "chmod_exec", "retarget_symlink", "edit_toml"] {
+        let (_tmp, ws, _cache, _home) = setup_ws(base_toml);
+        fs::write(ws.join("a.txt"), "alpha\n").unwrap();
+        fs::write(ws.join("b.txt"), "beta\n").unwrap();
+        std::os::unix::fs::symlink("a.txt", ws.join("link.txt")).unwrap();
+
+        let (ws_dir, u0, spec) = scan_workspace(&ws).unwrap();
+        let auth = authorize_law_amend(&spec, true).unwrap();
+        let metrics = Metrics {
+            energy: 0,
+            passed: vec!["ok".to_string()],
+        };
+        let admitted = admit_genesis(&u0, &auth, metrics, None).unwrap();
+
+        match mutation {
+            "add_file" => fs::write(ws.join("extra.txt"), "race\n").unwrap(),
+            "chmod_exec" => {
+                fs::set_permissions(ws.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap()
+            }
+            "retarget_symlink" => {
+                fs::remove_file(ws.join("link.txt")).unwrap();
+                std::os::unix::fs::symlink("b.txt", ws.join("link.txt")).unwrap();
+            }
+            "edit_toml" => fs::write(
+                ws.join("lenrek.toml"),
+                "[law]\ntimeout_secs = 60\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n",
+            )
+            .unwrap(),
+            _ => unreachable!(),
+        }
+
+        let err = commit_admitted(&ws, &ws_dir, &admitted, None)
+            .expect_err(&format!("Genesis CAS must reject {mutation}"));
+        assert!(
+            matches!(err, LenrekError::Tampered(_)),
+            "[{mutation}] expected Tampered, got {err:?}"
+        );
+        assert!(
+            !ws.join(".lenrek/HEAD").exists(),
+            "[{mutation}] HEAD must remain absent"
+        );
+        assert!(
+            !ws.join(".lenrek/WAL").exists(),
+            "[{mutation}] Genesis must not create WAL"
+        );
+    }
+
+    // 2. Deterministic CLI test: wait for confirmation prompt on stderr (zero sleep), mutate ws, confirm.
+    let (_tmp, ws, cache, home) = setup_ws(base_toml);
+    fs::write(ws.join("a.txt"), "hi\n").unwrap();
+
+    let mut child = Command::new(bin())
+        .arg("init")
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &cache)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("HOME", &home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let needle = b"Execute genesis invariants under this Law? [y/N]: ";
+    let mut err_buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !err_buf.windows(needle.len()).any(|w| w == needle) {
+        let n = stderr_pipe.read(&mut chunk).unwrap();
+        assert!(n > 0, "init exited before confirmation prompt");
+        err_buf.extend_from_slice(&chunk[..n]);
+    }
+
+    // Mutate live workspace synchronously while init waits at the prompt, then confirm.
+    fs::write(ws.join("extra.txt"), "concurrent\n").unwrap();
+    fs::set_permissions(ws.join("a.txt"), fs::Permissions::from_mode(0o755)).unwrap();
+    {
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(b"y\n").unwrap();
+    }
+    let st = child.wait().unwrap();
+    stderr_pipe.read_to_end(&mut err_buf).unwrap();
+    let err_str = String::from_utf8_lossy(&err_buf);
+    assert_eq!(st.code(), Some(1), "expected exit 1, stderr={err_str}");
+    assert!(err_str.contains("TAMPERED:"), "stderr={err_str}");
+    assert!(!ws.join(".lenrek/HEAD").exists());
+    assert!(!ws.join(".lenrek/WAL").exists());
+
+    // 3. Subsequent clean `lenrek init` on untouched workspace succeeds without WAL and passes both verifiers.
+    let ok_init = run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"));
+    assert_eq!(ok_init.status.code(), Some(0));
+    assert!(ws.join(".lenrek/HEAD").exists());
+    assert!(!ws.join(".lenrek/WAL").exists());
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }

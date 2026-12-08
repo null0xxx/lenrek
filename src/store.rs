@@ -5,7 +5,7 @@ use crate::fs::{
 use crate::kernel::{
     AdmittedStep, CONFIG_FILE, Delta, DeltaEntry, Entry, LawConfig, LawSpec, LenrekError,
     ProofNode, Result, STORE_DIR, StepKind, Tree, VerifiedChain, hash_blob, invert, is_ignored,
-    is_valid_hex64, project, validate_law, verify_cas, verify_chain,
+    is_valid_hex64, project, validate_law, verify_cas, verify_chain, verify_genesis_cas,
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, unlinkat};
@@ -416,13 +416,7 @@ pub fn commit_admitted(
     let (_, live_u, live_law) = scan_workspace(ws_path)?;
     let live_head = read_head_from_store(&store)?;
     match expected_cas {
-        None => {
-            if live_head.is_some() || admitted.node.kind != StepKind::Genesis {
-                return Err(LenrekError::Invalid(
-                    "repository already initialized or non-genesis commit".into(),
-                ));
-            }
-        }
+        None => verify_genesis_cas(admitted, &live_u, &live_law, live_head.as_deref())?,
         Some((ew, el, eh)) => verify_cas(ew, el, eh, &live_u, &live_law, live_head.as_deref())?,
     }
 
@@ -446,6 +440,9 @@ pub fn commit_admitted(
     )?;
 
     if expected_cas.is_none() {
+        let (_, check_u, check_law) = scan_workspace(ws_path)?;
+        let check_head = read_head_from_store(&store)?;
+        verify_genesis_cas(admitted, &check_u, &check_law, check_head.as_deref())?;
         // Genesis does not mutate disk (`U_0` is already on disk); zero WAL or disk rewrite needed.
         write_atomic_fsync(
             &store.fd,
