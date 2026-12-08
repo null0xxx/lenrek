@@ -1855,3 +1855,41 @@ fn diag_verify_live_drift_lists_changed_paths() {
     assert!(err.contains("- b.py"), "{err}");
     assert!(err.contains("+ extra.py"), "{err}");
 }
+
+#[test]
+fn redteam_ticket6_orthogonal_law_first_drift_cannot_be_masked() {
+    let (_tmp, ws, cache, home) = setup_ws(
+        "[law]\nprotect = [\"tests\"]\n\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n",
+    );
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::write(ws.join("tests/spec.rs"), "ok\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Flood 25 early-alphabet World files while tampering 1 protected file + lenrek.toml
+    for i in 0..25 {
+        fs::write(ws.join(format!("aaa_{i:02}.py")), "noise\n").unwrap();
+    }
+    fs::write(ws.join("tests/poison.rs"), "bad\n").unwrap();
+    let orig_cfg = fs::read_to_string(ws.join("lenrek.toml")).unwrap();
+    fs::write(ws.join("lenrek.toml"), format!("{orig_cfg}# edited\n")).unwrap();
+
+    let v = run_lenrek(&ws, &cache, &home, &["verify"], None);
+    assert_eq!(v.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&v.stderr);
+    assert!(err.contains("(L: 2, W: 25)"), "{err}");
+    assert!(err.contains("[L] ~ lenrek.toml"), "{err}");
+    assert!(err.contains("[L] + tests/poison.rs"), "{err}");
+    assert!(err.contains("... (5 more [W])"), "{err}");
+
+    let p_cfg = err.find("[L] ~ lenrek.toml").unwrap();
+    let p_law = err.find("[L] + tests/poison.rs").unwrap();
+    let p_world = err.find("[W] + aaa_00.py").unwrap();
+    assert!(p_cfg < p_law && p_law < p_world, "ordering wrong: {err}");
+
+    assert_eq!(run_verify_py(&ws).status.code(), Some(1));
+}

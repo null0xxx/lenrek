@@ -12,6 +12,7 @@ pub const SCHEMA_VERSION: u32 = 1;
 pub enum LenrekError {
     Rejected(String),
     Tampered(String),
+    LiveDiverged { law: Delta, world: Delta },
     Usage(String),
     Invalid(String),
     Io(String),
@@ -20,7 +21,7 @@ pub enum LenrekError {
 impl LenrekError {
     pub fn exit_code(&self) -> i32 {
         match self {
-            Self::Rejected(_) | Self::Tampered(_) => 1,
+            Self::Rejected(_) | Self::Tampered(_) | Self::LiveDiverged { .. } => 1,
             Self::Usage(_) | Self::Invalid(_) | Self::Io(_) => 2,
         }
     }
@@ -31,6 +32,12 @@ impl fmt::Display for LenrekError {
         match self {
             Self::Rejected(m) => write!(f, "REJECTED: {m}"),
             Self::Tampered(m) => write!(f, "TAMPERED: {m}"),
+            Self::LiveDiverged { law, world } => write!(
+                f,
+                "TAMPERED: live workspace diverged from HEAD (L: {}, W: {})",
+                law.len(),
+                world.len()
+            ),
             Self::Usage(m) => write!(f, "usage error: {m}"),
             Self::Invalid(m) => write!(f, "{m}"),
             Self::Io(m) => write!(f, "I/O error: {m}"),
@@ -1026,33 +1033,23 @@ where
     let (head, law, _p, wh, lh) = prev.unwrap();
     let (lw, lp) = project(live_u, &live_law.law);
     if live_u != &u || live_law != &law || hash_world(&lw)? != wh || hash_law(&lp)? != lh {
-        let d = diff(&u, live_u);
-        let mut msg = format!("live workspace diverged from HEAD ({} path(s))", d.len());
-        for de in d.iter().take(20) {
-            let tag = match (&de.old, &de.new) {
-                (None, Some(_)) => "+",
-                (Some(_), None) => "-",
-                _ => "~",
-            };
-            let mut safe_p = String::with_capacity(de.path.len());
-            for c in de.path.chars() {
-                if c.is_control() && c != '\t' {
-                    let code = u32::from(c);
-                    if code <= 0xff {
-                        safe_p.push_str(&format!("\\x{code:02x}"));
-                    } else {
-                        safe_p.push_str(&format!("\\u{{{code:04x}}}"));
-                    }
-                } else {
-                    safe_p.push(c);
-                }
+        let mut law_d = Vec::new();
+        let mut world_d = Vec::new();
+        for de in diff(&u, live_u) {
+            if is_protected(&law.law, &de.path) || is_protected(&live_law.law, &de.path) {
+                law_d.push(de);
+            } else {
+                world_d.push(de);
             }
-            msg.push_str(&format!("\n  {tag} {safe_p}"));
         }
-        if d.len() > 20 {
-            msg.push_str(&format!("\n  ... ({} more)", d.len() - 20));
+        if let Some(pos) = law_d.iter().position(|de| de.path == CONFIG_FILE) {
+            let cfg_de = law_d.remove(pos);
+            law_d.insert(0, cfg_de);
         }
-        return Err(LenrekError::Tampered(msg));
+        return Err(LenrekError::LiveDiverged {
+            law: law_d,
+            world: world_d,
+        });
     }
     Ok(VerifiedChain {
         baseline: VerifiedBaseline {

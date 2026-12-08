@@ -836,6 +836,27 @@ fn cmd_revert(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn print_live_diverged(law: &[DeltaEntry], world: &[DeltaEntry]) {
+    eprintln!(
+        "TAMPERED: live workspace diverged from HEAD (L: {}, W: {})",
+        law.len(),
+        world.len()
+    );
+    for (axis, entries) in [("L", law), ("W", world)] {
+        for de in entries.iter().take(20) {
+            let tag = match (&de.old, &de.new) {
+                (None, Some(_)) => "+",
+                (Some(_), None) => "-",
+                _ => "~",
+            };
+            eprintln!("  [{axis}] {tag} {}", sanitize_terminal_line(&de.path));
+        }
+        if entries.len() > 20 {
+            eprintln!("  ... ({} more [{axis}])", entries.len() - 20);
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(String::as_str) == Some("__exec") {
@@ -866,7 +887,10 @@ fn main() -> ExitCode {
     match res {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
-            eprintln!("{e}");
+            match &e {
+                LenrekError::LiveDiverged { law, world } => print_live_diverged(law, world),
+                _ => eprintln!("{e}"),
+            }
             ExitCode::from(e.exit_code() as u8)
         }
     }
