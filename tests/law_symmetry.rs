@@ -1592,3 +1592,189 @@ fn redteam_ticket3_ansi_safe_confirmation_previews() {
         "raw C1 CSI leaked: {init_err}"
     );
 }
+
+struct ReadOnlyStoreGuard {
+    dirs: Vec<PathBuf>,
+}
+
+impl ReadOnlyStoreGuard {
+    fn lock(store: &Path) -> Self {
+        let dirs = vec![
+            store.to_path_buf(),
+            store.join("tmp"),
+            store.join("objects"),
+            store.join("nodes"),
+        ];
+        for d in dirs.iter().rev() {
+            if d.exists() {
+                fs::set_permissions(d, fs::Permissions::from_mode(0o555)).unwrap();
+            }
+        }
+        Self { dirs }
+    }
+}
+
+impl Drop for ReadOnlyStoreGuard {
+    fn drop(&mut self) {
+        for d in &self.dirs {
+            if d.exists() {
+                let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+}
+
+#[test]
+fn redteam_ticket4_zero_write_readonly_store_and_wal_refusal() {
+    // 4A: OS-enforced read-only (0555) .lenrek/ across all non-mutating and --collapse never flows
+    let (_tmp, ws, cache, home) = setup_ws(
+        "[law]\ncollapse = \"auto\"\n\n[[invariant]]\nname = \"ok\"\ncmd = [\"test\", \"-f\", \"ok.flag\"]\nweight = 10\n",
+    );
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["run", "--", "touch", "ok.flag"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    let store = ws.join(".lenrek");
+    {
+        let _ro = ReadOnlyStoreGuard::lock(&store);
+
+        let r_replay = run_lenrek(&ws, &cache, &home, &["verify", "--replay"], None);
+        assert_eq!(
+            r_replay.status.code(),
+            Some(0),
+            "verify --replay wrote to 0555 .lenrek: {}",
+            String::from_utf8_lossy(&r_replay.stderr)
+        );
+
+        let r_run = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--collapse",
+                "never",
+                "--",
+                "sh",
+                "-c",
+                "echo x > scratch.txt",
+            ],
+            None,
+        );
+        assert_eq!(
+            r_run.status.code(),
+            Some(0),
+            "run --collapse never wrote to 0555 .lenrek: {}",
+            String::from_utf8_lossy(&r_run.stderr)
+        );
+        assert!(!ws.join("scratch.txt").exists());
+
+        let r_amend = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "amend",
+                "--collapse",
+                "never",
+                "--",
+                "sh",
+                "-c",
+                "printf '# comment\\n' >> lenrek.toml",
+            ],
+            Some("y\n"),
+        );
+        assert_eq!(
+            r_amend.status.code(),
+            Some(0),
+            "amend --collapse never wrote to 0555 .lenrek: {}",
+            String::from_utf8_lossy(&r_amend.stderr)
+        );
+        assert!(
+            !fs::read_to_string(ws.join("lenrek.toml"))
+                .unwrap()
+                .contains("# comment")
+        );
+
+        let r_rev = run_lenrek(&ws, &cache, &home, &["revert", "--collapse", "never"], None);
+        assert_eq!(
+            r_rev.status.code(),
+            Some(0),
+            "revert --collapse never wrote to 0555 .lenrek: {}",
+            String::from_utf8_lossy(&r_rev.stderr)
+        );
+        assert!(ws.join("ok.flag").exists());
+    }
+
+    // 4B: config-level `collapse = "never"` in lenrek.toml without CLI flag under 0555 store
+    let (_tmp_cfg, ws_cfg, cache_cfg, home_cfg) = setup_ws(
+        "[law]\ncollapse = \"never\"\n\n[[invariant]]\nname = \"ok\"\ncmd = [\"test\", \"-f\", \"ok.flag\"]\nweight = 10\n",
+    );
+    assert_eq!(
+        run_lenrek(&ws_cfg, &cache_cfg, &home_cfg, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    {
+        let _ro_cfg = ReadOnlyStoreGuard::lock(&ws_cfg.join(".lenrek"));
+        let r_cfg_run = run_lenrek(
+            &ws_cfg,
+            &cache_cfg,
+            &home_cfg,
+            &["run", "--", "touch", "ok.flag"],
+            None,
+        );
+        assert_eq!(
+            r_cfg_run.status.code(),
+            Some(0),
+            "config collapse=never wrote to 0555 .lenrek: {}",
+            String::from_utf8_lossy(&r_cfg_run.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&r_cfg_run.stdout).contains("DRY-RUN ADMISSIBLE"),
+            "{}",
+            String::from_utf8_lossy(&r_cfg_run.stdout)
+        );
+        assert!(!ws_cfg.join("ok.flag").exists());
+    }
+
+    // 4C: Unresolved .lenrek/WAL refuses dry-runs and verify --replay without mutating WAL or live disk
+    let wal_path = store.join("WAL");
+    let wal_body = "{\"target_head\":null,\"delta\":[]}";
+    fs::write(&wal_path, wal_body).unwrap();
+    for args in [
+        &["run", "--collapse", "never", "--", "touch", "z"][..],
+        &["amend", "--collapse", "never", "--", "true"][..],
+        &["revert", "--collapse", "never"][..],
+        &["verify", "--replay"][..],
+    ] {
+        let out = run_lenrek(&ws, &cache, &home, args, Some("y\n"));
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "command {:?} bypassed unresolved WAL!",
+            args
+        );
+        assert_eq!(fs::read_to_string(&wal_path).unwrap(), wal_body);
+    }
+    assert!(!ws.join("z").exists());
+    fs::remove_file(&wal_path).unwrap();
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}

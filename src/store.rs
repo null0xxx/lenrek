@@ -337,27 +337,13 @@ pub fn commit_admitted(
     Ok(())
 }
 
-pub fn revert_head(
-    ws_path: &Path,
-    dry_run: bool,
-    confirm: impl FnOnce(&ProofNode) -> bool,
-) -> Result<ProofNode> {
-    let ws = SafeDir::open_root(ws_path)?;
-    let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
-    let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
-
-    let (_, live_u, live_law) = scan_workspace(ws_path)?;
-    let chain = walk_chronological(&store, &nodes_dir)?;
-    let verified = verify_chain(
-        &chain,
-        |s| objs.verify_blob_file(s),
-        |s| objs.read_file_bytes(s),
-        parse_law_toml,
-        &live_u,
-        &live_law,
-    )?;
-    let head = verified.baseline.head;
+fn validate_revert_plan(
+    ws: &SafeDir,
+    objs: &SafeDir,
+    live_u: &Tree,
+    live_law: &LawSpec,
+    head: &ProofNode,
+) -> Result<(String, Delta, Option<LawConfig>)> {
     if head.kind == StepKind::Genesis {
         return Err(LenrekError::Rejected("cannot revert Genesis node".into()));
     }
@@ -365,7 +351,7 @@ pub fn revert_head(
         .parent
         .as_deref()
         .ok_or_else(|| LenrekError::Tampered("missing parent".into()))?;
-    let prev_tree = crate::kernel::apply(&live_u, &invert(&head.delta))?;
+    let prev_tree = crate::kernel::apply(live_u, &invert(&head.delta))?;
 
     // Guard ignored-file collision on LawStep revert: refuse if any file modified or left while ignored differs from prev_tree.
     if head.kind == StepKind::Law {
@@ -389,17 +375,51 @@ pub fn revert_head(
     }
 
     let inv = invert(&head.delta);
-    let target_law = derive_target_law(&objs, &inv)?;
-    preflight_delta_disk(&ws, &inv, target_law.as_ref())?;
+    let target_law = derive_target_law(objs, &inv)?;
+    preflight_delta_disk(ws, &inv, target_law.as_ref())?;
+    Ok((parent_id.to_string(), inv, target_law))
+}
+
+pub fn revert_head(
+    ws_path: &Path,
+    dry_run: bool,
+    confirm: impl FnOnce(&ProofNode) -> bool,
+) -> Result<ProofNode> {
     if dry_run {
-        return Ok(head);
+        let (ws, objs, _nodes_dir, verified) = load_verified_baseline(ws_path)?;
+        validate_revert_plan(
+            &ws,
+            &objs,
+            &verified.baseline.tree,
+            &verified.baseline.law,
+            &verified.baseline.head,
+        )?;
+        return Ok(verified.baseline.head);
     }
+
+    let ws = SafeDir::open_root(ws_path)?;
+    let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
+    let lock = lock_exclusive(&store.fd, "LOCK")?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
+
+    let (_, live_u, live_law) = scan_workspace(ws_path)?;
+    let chain = walk_chronological(&store, &nodes_dir)?;
+    let verified = verify_chain(
+        &chain,
+        |s| objs.verify_blob_file(s),
+        |s| objs.read_file_bytes(s),
+        parse_law_toml,
+        &live_u,
+        &live_law,
+    )?;
+    let head = verified.baseline.head;
+    let (parent_id, inv, target_law) = validate_revert_plan(&ws, &objs, &live_u, &live_law, &head)?;
     if !confirm(&head) {
         return Err(LenrekError::Rejected("revert declined".into()));
     }
 
     let wal = WalEntry {
-        target_head: Some(parent_id.to_string()),
+        target_head: Some(parent_id.clone()),
         delta: inv.clone(),
     };
     write_atomic_fsync(

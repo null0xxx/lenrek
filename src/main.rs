@@ -355,16 +355,35 @@ fn cmd_run(args: &[String]) -> Result<()> {
         return Err(LenrekError::Usage("missing command after `--`".into()));
     }
     let ws = PathBuf::from(".");
-    if has_store(&ws) {
+    let pre_dry_run = col_ov == Some(CollapseMode::Never)
+        || (col_ov.is_none()
+            && SafeDir::open_root(&ws)
+                .and_then(|d| d.read_file_bytes(CONFIG_FILE))
+                .ok()
+                .and_then(|b| {
+                    std::str::from_utf8(&b)
+                        .ok()
+                        .and_then(|s| parse_law_toml(s).ok())
+                })
+                .is_some_and(|spec| spec.law.collapse == CollapseMode::Never));
+    if !pre_dry_run && has_store(&ws) {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
     let (_ws_dir, objs, _nodes, verified) = load_verified_baseline(&ws)?;
     let base = verified.baseline;
     let (_, _, live_law) = scan_workspace(&ws)?;
     let auth = authorize_world_law(&base.law, &live_law)?;
+    let col = col_ov.unwrap_or(base.law.law.collapse);
+    let use_store_tmp = col != CollapseMode::Never;
 
     if verify_base {
-        let rep1 = run_probes(&ws, &BlobSource::Cas(&objs), &base.tree, &auth, true)?;
+        let rep1 = run_probes(
+            &ws,
+            &BlobSource::Cas(&objs),
+            &base.tree,
+            &auth,
+            use_store_tmp,
+        )?;
         if rep1.metrics != base.head.after {
             return Err(LenrekError::Rejected(
                 "host drift detected vs HEAD baseline; run `lenrek amend --reprobe`".into(),
@@ -372,7 +391,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         }
     }
 
-    let actor_sh = new_work_shadow(&ws, true)?;
+    let actor_sh = new_work_shadow(&ws, use_store_tmp)?;
     let actor_dir = SafeDir::open_root(&actor_sh.path)?;
     materialize_tree(&BlobSource::Cas(&objs), &base.tree, &actor_dir)?;
     run_actor(&ws, &actor_sh.path, &base.law.law, host_access, &child)?;
@@ -388,8 +407,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
     let (_, p1) = project(&base.tree, &base.law.law);
     check_world_orthogonality(&d_pre, &base.law.law, &p1, &u2, &law_a.law)?;
 
-    let rep2 = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, true)?;
-    let col = col_ov.unwrap_or(base.law.law.collapse);
+    let rep2 = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
     let e_before = base.head.after.energy;
     let e_after = rep2.metrics.energy;
     let outcome = admit_world_step(
@@ -475,7 +493,8 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     }
 
     let ws = PathBuf::from(".");
-    if has_store(&ws) {
+    let use_store_tmp = col != CollapseMode::Never;
+    if use_store_tmp && has_store(&ws) {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
     let (ws_dir, objs, _nodes, verified) = load_verified_baseline(&ws)?;
@@ -484,7 +503,13 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     if reprobe {
         let confirmed = confirm_tty("Re-probe existing workspace baseline to re-anchor energy?");
         let auth = authorize_law_amend(&base.law, confirmed)?;
-        let rep = run_probes(&ws, &BlobSource::Cas(&objs), &base.tree, &auth, true)?;
+        let rep = run_probes(
+            &ws,
+            &BlobSource::Cas(&objs),
+            &base.tree,
+            &auth,
+            use_store_tmp,
+        )?;
         let admitted = admit_law_step(&base, &base.tree, &auth, rep.metrics, msg)?;
         if col == CollapseMode::Never {
             println!(
@@ -507,7 +532,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
         return Ok(());
     }
 
-    let actor_sh = new_work_shadow(&ws, true)?;
+    let actor_sh = new_work_shadow(&ws, use_store_tmp)?;
     let actor_dir = SafeDir::open_root(&actor_sh.path)?;
     materialize_tree(&BlobSource::Cas(&objs), &base.tree, &actor_dir)?;
     run_actor(&ws, &actor_sh.path, &base.law.law, host_access, &child)?;
@@ -547,7 +572,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     // Typestate invariant: authorize_law_amend requires confirmation EVEN when col == CollapseMode::Never!
     let confirmed = confirm_tty("Execute invariants under amended Law?");
     let auth = authorize_law_amend(&spec2, confirmed)?;
-    let rep = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, true)?;
+    let rep = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
     let admitted = admit_law_step(&base, &u2, &auth, rep.metrics, msg)?;
     if col == CollapseMode::Never {
         println!(
@@ -720,7 +745,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                         .map_err(|_| LenrekError::Tampered("bad cfg".into()))?,
                 )?;
                 let auth = authorize_world_law(&spec, &spec)?;
-                let rep = run_probes(&ws, &BlobSource::Cas(&objs), &u, &auth, true)?;
+                let rep = run_probes(&ws, &BlobSource::Cas(&objs), &u, &auth, false)?;
                 if rep.metrics != n.after {
                     return Err(LenrekError::Tampered(format!(
                         "empirical replay mismatch at `{}`",
