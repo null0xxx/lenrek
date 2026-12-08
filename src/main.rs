@@ -7,7 +7,7 @@ use lenrek::kernel::{
     authorize_world_law, check_law_orthogonality, check_world_orthogonality, diff, hash_blob,
     hash_law, hash_world, project,
 };
-use lenrek::sandbox::{self, new_work_shadow, run_actor, run_probes};
+use lenrek::sandbox::{self, ProbeOutcome, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
     commit_admitted, has_store, load_node, load_verified_baseline, parse_law_toml,
     read_head_from_store, recover_wal_if_present, resolve_node_hash, revert_head, scan_workspace,
@@ -192,6 +192,19 @@ fn print_delta_preview(
     Ok(())
 }
 
+fn print_failed_probe_tails(outcomes: &[ProbeOutcome]) {
+    for o in outcomes {
+        if !o.passed && !o.tail.trim().is_empty() {
+            eprintln!(
+                "--- probe `{}` failed (exit {}) ---",
+                sanitize_terminal_line(&o.name),
+                o.exit_code
+            );
+            eprintln!("{}", sanitize_terminal_str(o.tail.trim_end()));
+        }
+    }
+}
+
 fn confirm_tty(prompt: &str) -> bool {
     eprint!("{prompt} [y/N]: ");
     let _ = io::stderr().flush();
@@ -256,6 +269,7 @@ fn cmd_init(args: &[String]) -> Result<()> {
     let confirmed = confirm_tty("Execute genesis invariants under this Law?");
     let auth = authorize_law_amend(&spec, confirmed)?;
     let rep = run_probes(&ws, &BlobSource::Dir(&ws_dir), &u0, &auth, false)?;
+    print_failed_probe_tails(&rep.outcomes);
     let admitted = admit_genesis(&u0, &auth, rep.metrics.clone(), msg)?;
     if col == CollapseMode::Never {
         println!(
@@ -289,6 +303,7 @@ fn cmd_status(args: &[String]) -> Result<()> {
     let (ws_dir, u, spec) = scan_workspace(&ws)?;
     let auth = authorize_world_law(&spec, &spec)?;
     let rep = run_probes(&ws, &BlobSource::Dir(&ws_dir), &u, &auth, false)?;
+    print_failed_probe_tails(&rep.outcomes);
     let (wt, pt) = project(&u, &spec.law);
     let (wh, lh) = (hash_world(&wt)?, hash_law(&pt)?);
     if json_out {
@@ -385,6 +400,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
             use_store_tmp,
         )?;
         if rep1.metrics != base.head.after {
+            print_failed_probe_tails(&rep1.outcomes);
             return Err(LenrekError::Rejected(
                 "host drift detected vs HEAD baseline; run `lenrek amend --reprobe`".into(),
             ));
@@ -408,6 +424,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
     check_world_orthogonality(&d_pre, &base.law.law, &p1, &u2, &law_a.law)?;
 
     let rep2 = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
+    print_failed_probe_tails(&rep2.outcomes);
     let e_before = base.head.after.energy;
     let e_after = rep2.metrics.energy;
     let outcome = admit_world_step(
@@ -510,6 +527,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
             &auth,
             use_store_tmp,
         )?;
+        print_failed_probe_tails(&rep.outcomes);
         let admitted = admit_law_step(&base, &base.tree, &auth, rep.metrics, msg)?;
         if col == CollapseMode::Never {
             println!(
@@ -573,6 +591,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let confirmed = confirm_tty("Execute invariants under amended Law?");
     let auth = authorize_law_amend(&spec2, confirmed)?;
     let rep = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
+    print_failed_probe_tails(&rep.outcomes);
     let admitted = admit_law_step(&base, &u2, &auth, rep.metrics, msg)?;
     if col == CollapseMode::Never {
         println!(
@@ -747,6 +766,7 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 let auth = authorize_world_law(&spec, &spec)?;
                 let rep = run_probes(&ws, &BlobSource::Cas(&objs), &u, &auth, false)?;
                 if rep.metrics != n.after {
+                    print_failed_probe_tails(&rep.outcomes);
                     return Err(LenrekError::Tampered(format!(
                         "empirical replay mismatch at `{}`",
                         &n.node_hash[..12]

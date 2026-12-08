@@ -1778,3 +1778,53 @@ fn redteam_ticket4_zero_write_readonly_store_and_wal_refusal() {
     );
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
+
+#[test]
+fn redteam_probe_tail_sanitized_and_json_clean() {
+    let (_tmp, ws, cache, home) = setup_ws(
+        "[law]\ncollapse = \"ask\"\n\n[[invariant]]\nname = \"failing_probe\"\ncmd = [\"sh\", \"-c\", \"printf 'DIAG_MARKER_\\\\033[2J_END\\\\n'; exit 1\"]\nweight = 10\n",
+    );
+
+    let st = run_lenrek(&ws, &cache, &home, &["status"], None);
+    assert_eq!(st.status.code(), Some(1));
+    let st_err = String::from_utf8_lossy(&st.stderr);
+    assert!(st_err.contains("failing_probe"), "{st_err}");
+    assert!(st_err.contains("DIAG_MARKER_"), "{st_err}");
+    assert!(st_err.contains("_END"), "{st_err}");
+    assert!(st_err.contains("\\x1b"), "{st_err}");
+    assert!(!st_err.contains('\x1b'), "raw ESC leaked in tail: {st_err}");
+
+    let st_json = run_lenrek(&ws, &cache, &home, &["status", "--json"], None);
+    assert_eq!(st_json.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&st_json.stdout).unwrap();
+    assert_eq!(v["energy"], 10);
+    let json_err = String::from_utf8_lossy(&st_json.stderr);
+    assert!(json_err.contains("DIAG_MARKER_"), "{json_err}");
+    assert!(!json_err.contains('\x1b'), "raw ESC leaked in json stderr");
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    let run_fail = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--collapse",
+            "never",
+            "--",
+            "sh",
+            "-c",
+            "echo x > f.txt",
+        ],
+        None,
+    );
+    assert_eq!(run_fail.status.code(), Some(1));
+    let run_err = String::from_utf8_lossy(&run_fail.stderr);
+    assert!(run_err.contains("DIAG_MARKER_"), "{run_err}");
+    assert!(!run_err.contains('\x1b'), "raw ESC leaked in run stderr");
+}
