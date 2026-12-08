@@ -18,10 +18,11 @@ fn verify_py() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("verify.py")
 }
 
-fn run_lenrek(
+fn run_lenrek_with_env(
     ws: &Path,
     cache: &Path,
     home: &Path,
+    extra_env: &[(&str, &str)],
     args: &[&str],
     stdin_data: Option<&str>,
 ) -> Output {
@@ -38,6 +39,9 @@ fn run_lenrek(
         })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
     let mut child = cmd.spawn().expect("spawn lenrek");
     if let Some(data) = stdin_data
         && let Some(mut sin) = child.stdin.take()
@@ -45,6 +49,16 @@ fn run_lenrek(
         sin.write_all(data.as_bytes()).unwrap();
     }
     child.wait_with_output().expect("wait lenrek")
+}
+
+fn run_lenrek(
+    ws: &Path,
+    cache: &Path,
+    home: &Path,
+    args: &[&str],
+    stdin_data: Option<&str>,
+) -> Output {
+    run_lenrek_with_env(ws, cache, home, &[], args, stdin_data)
 }
 
 fn run_verify_py(ws: &Path) -> Output {
@@ -1368,4 +1382,109 @@ finally:
             String::from_utf8_lossy(&out.stderr)
         );
     }
+}
+
+#[test]
+fn redteam_ticket2_actor_isolated_from_probe_allowlists() {
+    let (tmp, ws, cache, home) = setup_ws("");
+    let secret_dir = tmp.path().join("secret_cargo");
+    let rw_dir = tmp.path().join("host_rw_cache");
+    fs::create_dir_all(&secret_dir).unwrap();
+    fs::create_dir_all(&rw_dir).unwrap();
+    let cred_file = secret_dir.join("credentials.toml");
+    let cache_file = rw_dir.join("host_cache.txt");
+    let probe_ok = rw_dir.join("probe_ok.txt");
+    fs::write(&cred_file, "SUPER_SECRET_CRATES_TOKEN\n").unwrap();
+    fs::write(&cache_file, "clean\n").unwrap();
+
+    let probe_cmd = format!(
+        "grep -qx SUPER_SECRET_CRATES_TOKEN '{}' && echo probe_ok > '{}' && test \"$PROBE_TOKEN\" = TOP_SECRET",
+        cred_file.display(),
+        probe_ok.display()
+    );
+    let cfg = format!(
+        "[law]\ncollapse = \"auto\"\nread_allow = [\"{}\"]\nrw_allow = [\"{}\"]\nenv_allow = [\"PROBE_TOKEN\"]\n\n[[invariant]]\nname = \"probe_symmetry\"\ncmd = [\"sh\", \"-c\", {:?}]\nweight = 10\n",
+        secret_dir.display(),
+        rw_dir.display(),
+        probe_cmd
+    );
+    fs::write(ws.join("lenrek.toml"), cfg).unwrap();
+
+    let extra_env = [("PROBE_TOKEN", "TOP_SECRET")];
+    let init = run_lenrek_with_env(&ws, &cache, &home, &extra_env, &["init"], Some("y\n"));
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "Probe symmetry init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let init_out = String::from_utf8_lossy(&init.stdout);
+    assert!(init_out.contains("E=0"), "expected E=0 in {init_out}");
+    assert_eq!(fs::read_to_string(&probe_ok).unwrap(), "probe_ok\n");
+
+    // Attack 2A: hostile Actor attempts to read secret inside [law].read_allow
+    let exfil_cmd = format!("cat '{}' > exfil.txt", cred_file.display());
+    let atk_read = run_lenrek_with_env(
+        &ws,
+        &cache,
+        &home,
+        &extra_env,
+        &["run", "--", "sh", "-c", &exfil_cmd],
+        None,
+    );
+    assert_ne!(
+        atk_read.status.code(),
+        Some(0),
+        "Actor unexpectedly read secret_dir inside read_allow!"
+    );
+    assert!(!ws.join("exfil.txt").exists());
+
+    // Attack 2B: hostile Actor attempts to overwrite host file inside [law].rw_allow
+    let poison_cmd = format!("echo pwned > '{}'", cache_file.display());
+    let atk_rw = run_lenrek_with_env(
+        &ws,
+        &cache,
+        &home,
+        &extra_env,
+        &["run", "--", "sh", "-c", &poison_cmd],
+        None,
+    );
+    assert_ne!(
+        atk_rw.status.code(),
+        Some(0),
+        "Actor unexpectedly wrote inside rw_allow!"
+    );
+    assert_eq!(fs::read_to_string(&cache_file).unwrap(), "clean\n");
+
+    // Attack 2C: hostile Actor attempts to steal secret from [law].env_allow
+    let atk_env = run_lenrek_with_env(
+        &ws,
+        &cache,
+        &home,
+        &extra_env,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "test -n \"$PROBE_TOKEN\" && echo \"$PROBE_TOKEN\" > leak.txt",
+        ],
+        None,
+    );
+    assert_ne!(
+        atk_env.status.code(),
+        Some(0),
+        "Actor unexpectedly observed PROBE_TOKEN from env_allow!"
+    );
+    assert!(!ws.join("leak.txt").exists());
+
+    // Verify store & independent Python parity
+    let ver = run_lenrek_with_env(&ws, &cache, &home, &extra_env, &["verify"], None);
+    assert_eq!(
+        ver.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&ver.stderr)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }

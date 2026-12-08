@@ -123,13 +123,13 @@ pub fn new_run_tmp(ws: &Path) -> Result<TempDirGuard> {
     })
 }
 
-fn scrubbed_env(law: &LawConfig) -> Vec<(String, String)> {
+fn scrubbed_env(law: &LawConfig, include_law_env: bool) -> Vec<(String, String)> {
     const SAFE_VARS: &[&str] = &["PATH", "HOME", "USER", "LOGNAME", "LANG", "TERM", "TZ"];
     std::env::vars()
         .filter(|(k, _)| {
             SAFE_VARS.contains(&k.as_str())
                 || k.starts_with("LC_")
-                || law.env_allow.iter().any(|a| a == k)
+                || (include_law_env && law.env_allow.iter().any(|a| a == k))
         })
         .collect()
 }
@@ -451,15 +451,18 @@ fn build_confined(
         .arg(law.timeout_secs.max(1).to_string())
         .arg("--ppid")
         .arg(std::process::id().to_string());
-    for rp in &law.read_allow {
-        cmd.arg("--read").arg(rp);
-    }
-    for rw in &law.rw_allow {
-        cmd.arg("--rw").arg(rw);
+    if prof == Profile::Probe {
+        for rp in &law.read_allow {
+            cmd.arg("--read").arg(rp);
+        }
+        for rw in &law.rw_allow {
+            cmd.arg("--rw").arg(rw);
+        }
     }
     cmd.arg("--").args(argv);
     if prof != Profile::ActorHost {
-        cmd.env_clear().envs(scrubbed_env(law));
+        cmd.env_clear()
+            .envs(scrubbed_env(law, prof == Profile::Probe));
     }
     if let Some(f) = probe_log {
         cmd.stdin(Stdio::null())
