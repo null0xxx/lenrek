@@ -22,6 +22,10 @@ NODE_REQ_KEYS = {
 }
 BUF_SIZE = 65536
 MAX_TOML_INT = (1 << 63) - 1
+RUST_WS = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
+    "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
+)
 
 
 def fail(msg: str) -> None:
@@ -291,6 +295,8 @@ def scan_live_disk(ws: pathlib.Path, law: dict) -> dict[str, dict]:
                         fail(f"cross-device dir `{rel}`")
                     subdirs.append(rel)
                 elif stat.S_ISREG(st.st_mode):
+                    if st.st_dev != root_dev:
+                        fail(f"cross-device file `{rel}`")
                     out[rel] = {"type": "file", "sha256": hash_blob_file(pathlib.Path(entry.path)), "exec": bool(st.st_mode & 0o111)}
         stack.extend(reversed(subdirs))
     return out
@@ -305,33 +311,67 @@ def no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return out
 
 
+def parse_uint_only(s: str) -> int:
+    if s.startswith("-"):
+        fail(f"signed integer `{s}`")
+    return int(s)
+
+
 def load_json_strict(text: str) -> object:
     return json.loads(
         text,
         object_pairs_hook=no_dup_pairs,
         parse_constant=lambda c: fail(f"invalid json constant `{c}`"),
+        parse_int=parse_uint_only,
     )
 
 
+def load_toml_strict(raw: bytes) -> object:
+    text = raw.decode("utf-8", "strict")
+    if "\r" in text.replace("\r\n", ""):
+        fail("bare CR in lenrek.toml")
+    return tomllib.loads(text)
+
+
+def check_store_dir(path: pathlib.Path, root_dev: int, label: str) -> None:
+    try:
+        st = os.lstat(path)
+    except OSError:
+        fail(f"missing {label}")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        fail(f"invalid or symlinked {label}")
+    if st.st_dev != root_dev:
+        fail(f"cross-device {label}")
+
+
 def verify_workspace(ws: pathlib.Path) -> None:
+    root_dev = os.lstat(ws).st_dev
     store = ws / ".lenrek"
+    check_store_dir(store, root_dev, ".lenrek/")
     if os.path.lexists(store / "WAL"):
         fail("unresolved .lenrek/WAL")
     head_p = store / "HEAD"
     if head_p.is_symlink() or not head_p.is_file():
         fail("missing .lenrek/HEAD")
-    cur: str | None = head_p.read_text(encoding="utf-8").strip()
+    cur: str | None = head_p.read_text(encoding="utf-8").strip(RUST_WS)
     if not is_hex64(cur):
         fail("corrupt HEAD")
+
+    nodes_dir = store / "nodes"
+    check_store_dir(nodes_dir, root_dev, ".lenrek/nodes/")
+    objs_dir = store / "objects"
+    check_store_dir(objs_dir, root_dev, ".lenrek/objects/")
 
     chain, seen = [], set()
     while cur is not None:
         if cur in seen:
             fail("cycle in chain")
         seen.add(cur)
-        np = store / "nodes" / f"{cur}.json"
+        np = nodes_dir / f"{cur}.json"
         if np.is_symlink() or not np.is_file():
             fail(f"missing node {cur[:12]}")
+        if os.lstat(np).st_dev != root_dev:
+            fail(f"cross-device node {cur[:12]}")
         n = load_json_strict(np.read_text(encoding="utf-8"))
         if type(n.get("node_hash")) is not str or n.get("node_hash") != cur or node_canonical_hash(n) != cur:
             fail(f"node hash mismatch {cur[:12]}")
@@ -342,9 +382,11 @@ def verify_workspace(ws: pathlib.Path) -> None:
     verified_blobs: set[str] = set()
 
     def check_blob(sha: str) -> pathlib.Path:
-        bp = store / "objects" / raw32(sha).hex()
+        bp = objs_dir / raw32(sha).hex()
         if bp.is_symlink() or not bp.is_file():
             fail(f"missing blob {sha[:12]}")
+        if os.lstat(bp).st_dev != root_dev:
+            fail(f"cross-device blob {sha[:12]}")
         if sha not in verified_blobs:
             if hash_blob_file(bp) != sha:
                 fail(f"corrupt blob {sha[:12]}")
@@ -365,7 +407,7 @@ def verify_workspace(ws: pathlib.Path) -> None:
         cfg_e = u.get("lenrek.toml")
         if not cfg_e or cfg_e.get("type") != "file":
             fail("missing regular lenrek.toml")
-        spec = validate_law(tomllib.loads(check_blob(cfg_e["sha256"]).read_text(encoding="utf-8")))
+        spec = validate_law(load_toml_strict(check_blob(cfg_e["sha256"]).read_bytes()))
         law_next = spec.get("law", {})
         for k in u:
             if is_ignored(law_next, k):
@@ -421,7 +463,9 @@ def verify_workspace(ws: pathlib.Path) -> None:
     cfg_live_p = ws / "lenrek.toml"
     if cfg_live_p.is_symlink() or not cfg_live_p.is_file():
         fail("live lenrek.toml missing or symlink")
-    live_spec = validate_law(tomllib.loads(cfg_live_p.read_text(encoding="utf-8")))
+    if os.lstat(cfg_live_p).st_dev != root_dev:
+        fail("cross-device live lenrek.toml")
+    live_spec = validate_law(load_toml_strict(cfg_live_p.read_bytes()))
     live_law = live_spec.get("law", {})
     live_u = scan_live_disk(ws, live_law)
     lw, lp = project(live_u, live_law)

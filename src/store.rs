@@ -21,6 +21,38 @@ pub struct WalEntry {
 }
 
 pub fn parse_law_toml(raw: &str) -> Result<LawSpec> {
+    if raw.starts_with('\u{feff}') {
+        return Err(LenrekError::Invalid(format!(
+            "invalid {CONFIG_FILE}: UTF-8 BOM disallowed"
+        )));
+    }
+    let val: toml::Value = toml::from_str(raw)
+        .map_err(|e| LenrekError::Invalid(format!("invalid {CONFIG_FILE}: {e}")))?;
+    let root = val.as_table().ok_or_else(|| {
+        LenrekError::Invalid(format!("invalid {CONFIG_FILE}: root must be table"))
+    })?;
+    if let Some(law_v) = root.get("law") {
+        let law_tbl = law_v.as_table().ok_or_else(|| {
+            LenrekError::Invalid(format!("invalid {CONFIG_FILE}: [law] must be table"))
+        })?;
+        if let Some(col_v) = law_tbl.get("collapse")
+            && !col_v.is_str()
+        {
+            return Err(LenrekError::Invalid(format!(
+                "invalid {CONFIG_FILE}: [law].collapse must be string"
+            )));
+        }
+    }
+    if let Some(invs_v) = root.get("invariant") {
+        let invs = invs_v.as_array().ok_or_else(|| {
+            LenrekError::Invalid(format!("invalid {CONFIG_FILE}: invariant must be array"))
+        })?;
+        if invs.iter().any(|item| !item.is_table()) {
+            return Err(LenrekError::Invalid(format!(
+                "invalid {CONFIG_FILE}: each [[invariant]] must be table"
+            )));
+        }
+    }
     let spec: LawSpec = toml::from_str(raw)
         .map_err(|e| LenrekError::Invalid(format!("invalid {CONFIG_FILE}: {e}")))?;
     validate_law(spec)
@@ -78,6 +110,132 @@ pub fn read_head_from_store(store: &SafeDir) -> Result<Option<String>> {
     Ok(Some(s))
 }
 
+fn validate_metrics_json_shape(v: &serde_json::Value) -> Result<()> {
+    let obj = v
+        .as_object()
+        .ok_or_else(|| LenrekError::Tampered("corrupt node json: metrics must be object".into()))?;
+    if obj.len() != 2
+        || !obj.get("energy").is_some_and(serde_json::Value::is_u64)
+        || !obj
+            .get("passed")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|a| a.iter().all(serde_json::Value::is_string))
+    {
+        return Err(LenrekError::Tampered(
+            "corrupt node json: invalid metrics shape".into(),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_entry_json_shape(v: &serde_json::Value) -> Result<()> {
+    if v.is_null() {
+        return Ok(());
+    }
+    let obj = v
+        .as_object()
+        .ok_or_else(|| LenrekError::Tampered("corrupt node json: entry must be object".into()))?;
+    match obj.get("type").and_then(serde_json::Value::as_str) {
+        Some("file")
+            if obj.len() == 3
+                && obj.get("sha256").is_some_and(serde_json::Value::is_string)
+                && obj.get("exec").is_some_and(serde_json::Value::is_boolean) =>
+        {
+            Ok(())
+        }
+        Some("symlink")
+            if obj.len() == 2 && obj.get("target").is_some_and(serde_json::Value::is_string) =>
+        {
+            Ok(())
+        }
+        _ => Err(LenrekError::Tampered(
+            "corrupt node json: invalid entry shape".into(),
+        )),
+    }
+}
+
+fn validate_node_json_shape(v: &serde_json::Value) -> Result<()> {
+    const REQ: &[&str] = &[
+        "version",
+        "kind",
+        "parent",
+        "w1",
+        "w2",
+        "l1",
+        "l2",
+        "before",
+        "after",
+        "confirmation",
+        "delta",
+        "node_hash",
+    ];
+    let obj = v
+        .as_object()
+        .ok_or_else(|| LenrekError::Tampered("corrupt node json: root must be object".into()))?;
+    for k in REQ {
+        if !obj.contains_key(*k) {
+            return Err(LenrekError::Tampered(format!(
+                "corrupt node json: missing key `{k}`"
+            )));
+        }
+    }
+    for k in obj.keys() {
+        if k != "message" && !REQ.contains(&k.as_str()) {
+            return Err(LenrekError::Tampered(format!(
+                "corrupt node json: unknown key `{k}`"
+            )));
+        }
+    }
+    if !obj.get("version").is_some_and(serde_json::Value::is_u64)
+        || !obj.get("kind").is_some_and(serde_json::Value::is_string)
+        || !obj
+            .get("parent")
+            .is_some_and(|p| p.is_null() || p.is_string())
+        || obj
+            .get("message")
+            .is_some_and(|m| !m.is_null() && !m.is_string())
+        || !obj
+            .get("confirmation")
+            .is_some_and(serde_json::Value::is_string)
+    {
+        return Err(LenrekError::Tampered(
+            "corrupt node json: invalid header field type".into(),
+        ));
+    }
+    for h in ["w1", "w2", "l1", "l2", "node_hash"] {
+        if !obj.get(h).is_some_and(serde_json::Value::is_string) {
+            return Err(LenrekError::Tampered(format!(
+                "corrupt node json: `{h}` must be string"
+            )));
+        }
+    }
+    let before = &obj["before"];
+    if !before.is_null() {
+        validate_metrics_json_shape(before)?;
+    }
+    validate_metrics_json_shape(&obj["after"])?;
+    let delta = obj["delta"]
+        .as_array()
+        .ok_or_else(|| LenrekError::Tampered("corrupt node json: delta must be array".into()))?;
+    for d in delta {
+        let do_obj = d.as_object().ok_or_else(|| {
+            LenrekError::Tampered("corrupt node json: delta item must be object".into())
+        })?;
+        if do_obj.len() != 3
+            || !do_obj.get("path").is_some_and(serde_json::Value::is_string)
+            || !do_obj.contains_key("old")
+            || !do_obj.contains_key("new")
+        {
+            return Err(LenrekError::Tampered(
+                "corrupt node json: invalid delta item shape".into(),
+            ));
+        }
+        validate_entry_json_shape(&do_obj["old"])?;
+        validate_entry_json_shape(&do_obj["new"])?;
+    }
+    Ok(())
+}
+
 pub fn load_node(nodes: &SafeDir, hash: &str) -> Result<ProofNode> {
     if !is_valid_hex64(hash) {
         return Err(LenrekError::Tampered("invalid node hash".into()));
@@ -85,6 +243,9 @@ pub fn load_node(nodes: &SafeDir, hash: &str) -> Result<ProofNode> {
     let bytes = nodes
         .read_file_bytes(&format!("{hash}.json"))
         .map_err(|_| LenrekError::Tampered(format!("missing node `{}`", &hash[..12])))?;
+    let val: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|e| LenrekError::Tampered(format!("corrupt node json: {e}")))?;
+    validate_node_json_shape(&val)?;
     let node: ProofNode = serde_json::from_slice(&bytes)
         .map_err(|e| LenrekError::Tampered(format!("corrupt node json: {e}")))?;
     if node.node_hash != hash {

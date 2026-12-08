@@ -22,6 +22,11 @@ This document sits **above** all implementations (`src/kernel.rs` and `verify.py
   - `Symlink { target: String }` (valid UTF-8, never `\0`, symlinks are never followed).
 - Special files (FIFOs, sockets, device nodes) and empty directories are never tracked.
 - `lenrek.toml` MUST be a regular file (`S_ISREG`, never a symlink) and is unconditionally tracked.
+- **Canonical parser & store rules:**
+  - `lenrek.toml` MUST be valid UTF-8 without a UTF-8 BOM (`\u{feff}`), using LF (`\n`) or CRLF (`\r\n`) line endings (never bare `\r`), with explicit TOML tables/arrays/strings (no positional array encodings for structs, no table-encoded enums for `collapse`). Non-blank string checks (`invariant.name`, `cmd[0]`, `read_allow`, `rw_allow`, `env_allow`) reject empty strings and strings consisting solely of Unicode `White_Space` or ASCII separators `U+001C..=U+001F`.
+  - `.lenrek/HEAD` trims Unicode `White_Space` only (rejecting `U+001C..=U+001F`).
+  - `ProofNode` JSON MUST use strict object encodings with all required keys (`version`, `kind`, `parent`, `w1`, `w2`, `l1`, `l2`, `before`, `after`, `confirmation`, `delta`, `node_hash`; optional `message`), string enums, object `Metrics`/`DeltaEntry`/`Entry`, and non-negative unsigned integers (rejecting `-0`).
+  - `.lenrek/`, `.lenrek/nodes/`, and `.lenrek/objects/` MUST be non-symlink directories on the workspace device (`root_dev`), and regular files in live `W`, `lenrek.toml`, `nodes/*.json`, and `objects/*` MUST reside on `root_dev`.
 
 ### Parser-Free 3-Set Ignore Algebra (Strictly Inside `[law]` of `lenrek.toml`)
 Given path $p = s_1 / s_2 / \dots / s_k$ (`p != "lenrek.toml"`):

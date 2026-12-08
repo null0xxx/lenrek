@@ -167,6 +167,11 @@ pub fn normalize_rel_path(raw: &str) -> Result<String> {
     Ok(raw.to_string())
 }
 
+fn is_blank(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '\u{001c}'..='\u{001f}'))
+}
+
 fn norm_rules(raw: &[String], kind: &str) -> Result<Vec<String>> {
     let mut out = BTreeSet::new();
     for item in raw {
@@ -210,13 +215,13 @@ pub fn validate_law(mut spec: LawSpec) -> Result<LawSpec> {
     }
     spec.law.ignore_suffixes = sufs.into_iter().collect();
     for a in spec.law.read_allow.iter().chain(&spec.law.rw_allow) {
-        if a.trim().is_empty() || a.contains('\0') {
+        if is_blank(a) || a.contains('\0') {
             return Err(LenrekError::Invalid(format!("invalid sandbox path `{a}`")));
         }
     }
     let mut env_set = BTreeSet::new();
     for ev in &spec.law.env_allow {
-        if ev.trim().is_empty() || ev.contains('=') || ev.contains('\0') {
+        if is_blank(ev) || ev.contains('=') || ev.contains('\0') {
             return Err(LenrekError::Invalid(format!("invalid env_allow `{ev}`")));
         }
         env_set.insert(ev.clone());
@@ -230,10 +235,10 @@ pub fn validate_law(mut spec: LawSpec) -> Result<LawSpec> {
     let mut inv_names = HashSet::new();
     let mut total_w: u64 = 0;
     for inv in &spec.invariant {
-        if inv.name.trim().is_empty()
+        if is_blank(&inv.name)
             || inv.name.contains('\0')
             || inv.cmd.is_empty()
-            || inv.cmd[0].trim().is_empty()
+            || is_blank(&inv.cmd[0])
             || inv.cmd.iter().any(|c| c.contains('\0'))
             || inv.weight == 0
             || !inv_names.insert(&inv.name)

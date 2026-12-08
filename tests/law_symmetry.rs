@@ -2259,3 +2259,207 @@ fn t1a_historical_u_rejects_ignored_and_preserves_compliant_history() {
     );
     assert_eq!(run_verify_py(&ws3).status.code(), Some(0));
 }
+
+fn assert_both_verifiers_reject(ws: &Path, cache: &Path, home: &Path, label: &str) {
+    let r = run_lenrek(ws, cache, home, &["verify"], None);
+    let p = run_verify_py(ws);
+    assert_ne!(
+        r.status.code(),
+        Some(0),
+        "[{label}] rust unexpectedly accepted: stdout={}",
+        String::from_utf8_lossy(&r.stdout)
+    );
+    assert_ne!(
+        p.status.code(),
+        Some(0),
+        "[{label}] verify.py unexpectedly accepted: stdout={}",
+        String::from_utf8_lossy(&p.stdout)
+    );
+}
+
+#[test]
+fn t1b_tier1_strict_intersection_parity_rust_and_verify_py() {
+    // 1. Live TOML rejections at init / parse (UTF-8 BOM, law=[], collapse={ask={}}, invariant=[[]], U+001C-only names)
+    let bad_tomls: &[(&str, &[u8])] = &[
+        ("utf8_bom", b"\xef\xbb\xbf[law]\n[[invariant]]\nname=\"ok\"\ncmd=[\"true\"]\nweight=1\n"),
+        ("bare_cr", b"[law]\r[[invariant]]\rname=\"ok\"\rcmd=[\"true\"]\rweight=1\r"),
+        ("law_array", b"law = []\n[[invariant]]\nname=\"ok\"\ncmd=[\"true\"]\nweight=1\n"),
+        ("collapse_table", b"[law]\ncollapse = { ask = {} }\n[[invariant]]\nname=\"ok\"\ncmd=[\"true\"]\nweight=1\n"),
+        ("inv_tuple", b"[law]\ninvariant = [[\"ok\", [\"true\"], 1]]\n"),
+        ("ctrl_1c_name", b"[law]\n[[invariant]]\nname=\"\\u001c\"\ncmd=[\"true\"]\nweight=1\n"),
+        ("ctrl_1f_env", b"[law]\nenv_allow=[\"\\u001f\"]\n[[invariant]]\nname=\"ok\"\ncmd=[\"true\"]\nweight=1\n"),
+    ];
+    for (label, raw) in bad_tomls {
+        let (_tmp, ws, cache, home) =
+            setup_ws("[law]\n[[invariant]]\nname=\"ok\"\ncmd=[\"true\"]\nweight=1\n");
+        fs::write(ws.join("lenrek.toml"), raw).unwrap();
+        let ri = run_lenrek(&ws, &cache, &home, &["init"], None);
+        assert_ne!(ri.status.code(), Some(0), "init must reject {label}");
+    }
+
+    // 2. Post-init historical / store / JSON Tier-1 rejections in BOTH verifiers
+    let base_toml = "[law]\n[[invariant]]\nname=\"ok\"\ncmd=[\"true\"]\nweight=1\n";
+
+    // 2a. bare CR in stored + live lenrek.toml (crafted Genesis so both verifiers see bare CR)
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let h = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let np = ws.join(".lenrek/nodes").join(format!("{h}.json"));
+        let mut n0: ProofNode = serde_json::from_slice(&fs::read(&np).unwrap()).unwrap();
+        let cr_bytes = b"[law]\r[[invariant]]\rname=\"ok\"\rcmd=[\"true\"]\rweight=1\r";
+        let cr_sha = hash_blob(cr_bytes);
+        fs::write(ws.join("lenrek.toml"), cr_bytes).unwrap();
+        fs::write(ws.join(".lenrek/objects").join(&cr_sha), cr_bytes).unwrap();
+        let e = Entry::File {
+            sha256: cr_sha,
+            exec: false,
+        };
+        let mut p = Tree::new();
+        p.insert("lenrek.toml".into(), e.clone());
+        n0.l2 = hash_law(&p).unwrap();
+        n0.delta = vec![DeltaEntry {
+            path: "lenrek.toml".into(),
+            old: None,
+            new: Some(e),
+        }];
+        n0 = n0.seal().unwrap();
+        fs::remove_file(&np).unwrap();
+        fs::write(
+            ws.join(".lenrek/nodes")
+                .join(format!("{}.json", n0.node_hash)),
+            serde_json::to_vec_pretty(&n0).unwrap(),
+        )
+        .unwrap();
+        let hp = ws.join(".lenrek/HEAD");
+        fs::set_permissions(&hp, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&hp, format!("{}\n", n0.node_hash)).unwrap();
+        assert_both_verifiers_reject(&ws, &cache, &home, "stored_bare_cr");
+    }
+
+    // 2b. Node JSON structural mutations (positional after, omitted parent/before, kind={genesis:null}, arrays, -0)
+    let json_muts: &[&str] = &[
+        "pos_after",
+        "omit_parent",
+        "kind_obj",
+        "root_arr",
+        "delta_arr",
+        "neg_zero",
+    ];
+    for mut_kind in json_muts {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let h = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let np = ws.join(".lenrek/nodes").join(format!("{h}.json"));
+        fs::set_permissions(&np, fs::Permissions::from_mode(0o644)).unwrap();
+        let orig_txt = fs::read_to_string(&np).unwrap();
+        let mut val: serde_json::Value = serde_json::from_str(&orig_txt).unwrap();
+        let new_txt = match *mut_kind {
+            "pos_after" => {
+                val["after"] = serde_json::json!([0, ["ok"]]);
+                serde_json::to_string(&val).unwrap()
+            }
+            "omit_parent" => {
+                val.as_object_mut().unwrap().remove("parent");
+                serde_json::to_string(&val).unwrap()
+            }
+            "kind_obj" => {
+                val["kind"] = serde_json::json!({"genesis": null});
+                serde_json::to_string(&val).unwrap()
+            }
+            "root_arr" => {
+                let o = val.as_object().unwrap();
+                serde_json::to_string(&serde_json::json!([
+                    o["version"],
+                    o["kind"],
+                    o["parent"],
+                    o.get("message").cloned().unwrap_or(serde_json::Value::Null),
+                    o["w1"],
+                    o["w2"],
+                    o["l1"],
+                    o["l2"],
+                    o["before"],
+                    o["after"],
+                    o["confirmation"],
+                    o["delta"],
+                    o["node_hash"]
+                ]))
+                .unwrap()
+            }
+            "delta_arr" => {
+                let d0 = val["delta"][0].clone();
+                val["delta"] = serde_json::json!([[d0["path"], d0["old"], d0["new"]]]);
+                serde_json::to_string(&val).unwrap()
+            }
+            "neg_zero" => orig_txt.replacen("\"energy\": 0", "\"energy\": -0", 1),
+            _ => unreachable!(),
+        };
+        fs::write(&np, new_txt).unwrap();
+        assert_both_verifiers_reject(&ws, &cache, &home, mut_kind);
+    }
+
+    // 2c. HEAD trailing \x1c rejected by BOTH
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let hp = ws.join(".lenrek/HEAD");
+        fs::set_permissions(&hp, fs::Permissions::from_mode(0o644)).unwrap();
+        let h = fs::read_to_string(&hp).unwrap().trim().to_string();
+        fs::write(&hp, format!("{h}\x1c\n")).unwrap();
+        assert_both_verifiers_reject(&ws, &cache, &home, "head_1c");
+    }
+
+    // 2d. Symlinked .lenrek/objects and .lenrek/nodes rejected by BOTH
+    for dir_name in ["objects", "nodes"] {
+        let (tmp, ws, cache, home) = setup_ws(base_toml);
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let ext = tmp.path().join(format!("ext_{dir_name}"));
+        let orig = ws.join(".lenrek").join(dir_name);
+        fs::rename(&orig, &ext).unwrap();
+        std::os::unix::fs::symlink(&ext, &orig).unwrap();
+        assert_both_verifiers_reject(&ws, &cache, &home, &format!("symlinked_{dir_name}"));
+    }
+
+    // 3. Positive compatibility check: embedded `\t` in invariant name (Tier-2 deferred D4) MUST still pass BOTH!
+    let (_tmp_ok, ws_ok, cache_ok, home_ok) =
+        setup_ws("[law]\n[[invariant]]\nname = \"ok\\t1\"\ncmd = [\"true\"]\nweight = 1\n");
+    assert_eq!(
+        run_lenrek(&ws_ok, &cache_ok, &home_ok, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(&ws_ok, &cache_ok, &home_ok, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws_ok).status.code(), Some(0));
+}
