@@ -1981,3 +1981,68 @@ fn redteam_ticket7_myers_sandwich_starvation_and_capped_reads() {
     assert!(big_err.contains("binary/large"), "{big_err}");
     assert!(big_err.contains("131072B"), "{big_err}");
 }
+
+#[test]
+fn redteam_ticket8_silent_failure_and_timeout_probe_headers() {
+    // 8A: Silent failing probe (`["false"]` produces zero stdout/stderr)
+    let (_tmp, ws, cache, home) =
+        setup_ws("[law]\n[[invariant]]\nname = \"silent_fail\"\ncmd = [\"false\"]\nweight = 10\n");
+
+    let st = run_lenrek(&ws, &cache, &home, &["status"], None);
+    assert_eq!(st.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&st.stderr).contains("--- probe `silent_fail` failed (exit 1) ---"),
+        "{}",
+        String::from_utf8_lossy(&st.stderr)
+    );
+
+    let st_json = run_lenrek(&ws, &cache, &home, &["status", "--json"], None);
+    assert_eq!(st_json.status.code(), Some(1));
+    let v: serde_json::Value = serde_json::from_slice(&st_json.stdout).unwrap();
+    assert_eq!(v["energy"], 10);
+    assert!(
+        String::from_utf8_lossy(&st_json.stderr)
+            .contains("--- probe `silent_fail` failed (exit 1) ---")
+    );
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    let r = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--collapse",
+            "never",
+            "--",
+            "sh",
+            "-c",
+            "echo x > f.txt",
+        ],
+        None,
+    );
+    assert_eq!(r.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&r.stderr).contains("--- probe `silent_fail` failed (exit 1) ---"),
+        "{}",
+        String::from_utf8_lossy(&r.stderr)
+    );
+
+    // 8B: Timed-out probe (`exit 124`, empty output)
+    let (_tmp2, ws2, cache2, home2) = setup_ws(
+        "[law]\ntimeout_secs = 1\n\n[[invariant]]\nname = \"slow_probe\"\ncmd = [\"sleep\", \"5\"]\nweight = 10\n",
+    );
+    let st_to = run_lenrek(&ws2, &cache2, &home2, &["status"], None);
+    assert_eq!(st_to.status.code(), Some(1));
+    assert!(
+        String::from_utf8_lossy(&st_to.stderr)
+            .contains("--- probe `slow_probe` failed (exit 124, timed out) ---"),
+        "{}",
+        String::from_utf8_lossy(&st_to.stderr)
+    );
+}
