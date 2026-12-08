@@ -1893,3 +1893,91 @@ fn redteam_ticket6_orthogonal_law_first_drift_cannot_be_masked() {
 
     assert_eq!(run_verify_py(&ws).status.code(), Some(1));
 }
+
+#[test]
+fn redteam_ticket7_myers_sandwich_starvation_and_capped_reads() {
+    let (_tmp, ws, cache, home) = setup_ws(
+        "[law]\nprotect = [\"tests\"]\n\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n",
+    );
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    let body200: String = (1..=200).map(|i| format!("line_{i}\n")).collect();
+    fs::write(ws.join("tests/spec.rs"), &body200).unwrap();
+    fs::write(ws.join("tests/z_exec.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 7A: Sandwich attack (line 1 harmless comment + line 200 backdoor in 200-line file)
+    let sandwich_cmd = "awk 'NR==1{print \"// harmless\"; next} NR==200{print \"return; // BACKDOOR_L200\"; next} {print}' tests/spec.rs > tests/spec.rs.tmp && mv tests/spec.rs.tmp tests/spec.rs";
+    let atk_sandwich = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", sandwich_cmd],
+        Some("n\n"),
+    );
+    assert_eq!(atk_sandwich.status.code(), Some(1));
+    let sand_err = String::from_utf8_lossy(&atk_sandwich.stderr);
+    assert!(sand_err.contains("BACKDOOR_L200"), "{sand_err}");
+    assert!(
+        !sand_err.contains("WARNING: preview truncated"),
+        "Myers D=2 should not truncate: {sand_err}"
+    );
+
+    // 7B: Intra-file deletion starvation (delete 80 lines + append 1 backdoor)
+    let del80_cmd = "tail -n +81 tests/spec.rs > tests/spec.rs.tmp && echo 'BACKDOOR_AFTER_80_DEL' >> tests/spec.rs.tmp && mv tests/spec.rs.tmp tests/spec.rs";
+    let atk_del = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", del80_cmd],
+        Some("n\n"),
+    );
+    assert_eq!(atk_del.status.code(), Some(1));
+    let del_err = String::from_utf8_lossy(&atk_del.stderr);
+    assert!(del_err.contains("BACKDOOR_AFTER_80_DEL"), "{del_err}");
+    assert!(del_err.contains("WARNING: preview truncated"), "{del_err}");
+
+    // 7C: Inter-file budget starvation (6 padded aaa_* files + lenrek.toml edit + chmod +x on z_exec.sh)
+    let flood_cmd = "for i in 1 2 3 4 5 6; do seq -f 'pad_%g' 1 85 > \"tests/aaa_$i.rs\"; done; printf '# amended_cfg_marker\\n' >> lenrek.toml; chmod +x tests/z_exec.sh";
+    let atk_flood = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", flood_cmd],
+        Some("n\n"),
+    );
+    assert_eq!(atk_flood.status.code(), Some(1));
+    let flood_err = String::from_utf8_lossy(&atk_flood.stderr);
+    assert!(flood_err.contains("# amended_cfg_marker"), "{flood_err}");
+    assert!(flood_err.contains("mode 0644 -> 0755"), "{flood_err}");
+    let p_cfg = flood_err.find("delta ~ lenrek.toml").unwrap();
+    let p_pad = flood_err.find("delta + tests/aaa_1.rs").unwrap();
+    let p_warn = flood_err.find("WARNING: preview truncated").unwrap();
+    let p_last_delta = flood_err.rfind("delta ").unwrap();
+    let p_prompt = flood_err
+        .find("Execute invariants under amended Law?")
+        .unwrap();
+    assert!(p_cfg < p_pad, "lenrek.toml not printed first: {flood_err}");
+    assert!(
+        p_last_delta < p_warn && p_warn < p_prompt,
+        "truncation warning not adjacent to prompt: {flood_err}"
+    );
+
+    // 7D: Large (>64 KiB) binary file renders capped size/hash summary cleanly
+    let big_cmd = "dd if=/dev/zero bs=1024 count=128 status=none | tr '\\0' '\\377' > big.bin";
+    let atk_big = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["run", "--", "sh", "-c", big_cmd],
+        Some("n\n"),
+    );
+    assert_eq!(atk_big.status.code(), Some(1));
+    let big_err = String::from_utf8_lossy(&atk_big.stderr);
+    assert!(big_err.contains("binary/large"), "{big_err}");
+    assert!(big_err.contains("131072B"), "{big_err}");
+}

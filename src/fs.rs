@@ -165,6 +165,30 @@ impl SafeDir {
         read_all_fd(&fd, st.st_size as usize)
     }
 
+    pub fn read_file_capped(&self, rel: &str, max_bytes: usize) -> Result<(Option<Vec<u8>>, u64)> {
+        let (fd, st) = self.open_file_ro(rel)?;
+        if st.st_size < 0 || (st.st_size as u64) > max_bytes as u64 {
+            return Ok((None, st.st_size.max(0) as u64));
+        }
+        let mut out = Vec::with_capacity((st.st_size as usize).min(max_bytes));
+        let mut chunk = [0u8; 16384];
+        loop {
+            match rustix::io::read(&fd, &mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if out.len().saturating_add(n) > max_bytes {
+                        return Ok((None, (out.len() + n) as u64));
+                    }
+                    out.extend_from_slice(&chunk[..n]);
+                }
+                Err(Errno::INTR | Errno::AGAIN) => continue,
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        let len = out.len() as u64;
+        Ok((Some(out), len))
+    }
+
     pub fn read_file_bytes_opt(&self, rel: &str) -> Result<Option<Vec<u8>>> {
         let norm = normalize_rel_path(rel)?;
         match openat2(

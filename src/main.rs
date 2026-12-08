@@ -2,10 +2,10 @@
 
 use lenrek::fs::{BlobSource, SafeDir, materialize_tree};
 use lenrek::kernel::{
-    CONFIG_FILE, CollapseMode, DeltaEntry, Entry, LenrekError, ProofNode, Result, STORE_DIR,
-    WorldOutcome, admit_genesis, admit_law_step, admit_world_step, authorize_law_amend,
+    CONFIG_FILE, CollapseMode, DeltaEntry, Entry, LawConfig, LenrekError, ProofNode, Result,
+    STORE_DIR, WorldOutcome, admit_genesis, admit_law_step, admit_world_step, authorize_law_amend,
     authorize_world_law, check_law_orthogonality, check_world_orthogonality, diff, hash_blob,
-    hash_law, hash_world, project,
+    hash_law, hash_world, is_protected, project,
 };
 use lenrek::sandbox::{self, ProbeOutcome, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
@@ -80,17 +80,156 @@ fn sanitize_terminal_line(s: &str) -> String {
     sanitize_terminal(s, false)
 }
 
-fn read_entry_bytes(src: &BlobSource<'_>, entry: &Entry, path: &str) -> Result<Option<Vec<u8>>> {
+const MYERS_MAX_D: usize = 128;
+
+fn read_entry_capped(
+    src: &BlobSource<'_>,
+    entry: &Entry,
+    path: &str,
+    max_bytes: usize,
+) -> Result<(Option<Vec<u8>>, u64)> {
     match entry {
         Entry::File { sha256, .. } => match src {
-            BlobSource::Cas(objs) => Ok(Some(objs.read_file_bytes(sha256)?)),
-            BlobSource::Dir(dir) => Ok(Some(dir.read_file_bytes(path)?)),
+            BlobSource::Cas(objs) => objs.read_file_capped(sha256, max_bytes),
+            BlobSource::Dir(dir) => dir.read_file_capped(path, max_bytes),
         },
-        Entry::Symlink { .. } => Ok(None),
+        Entry::Symlink { .. } => Ok((None, 0)),
     }
 }
 
-fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) {
+enum DiffOp<'a> {
+    Del(usize, &'a str),
+    Add(usize, &'a str),
+}
+
+fn myers_diff<'a>(
+    a: &[&'a str],
+    b: &[&'a str],
+    base_a: usize,
+    base_b: usize,
+) -> Option<Vec<DiffOp<'a>>> {
+    let (n, m) = (a.len(), b.len());
+    if n == 0 && m == 0 {
+        return Some(Vec::new());
+    }
+    let offset = MYERS_MAX_D as isize;
+    let mut v = vec![-1isize; 2 * MYERS_MAX_D + 1];
+    v[(offset + 1) as usize] = 0;
+    let mut trace: Vec<Vec<isize>> = Vec::new();
+    let mut found_d = None;
+
+    'outer: for d in 0..=MYERS_MAX_D {
+        trace.push(v.clone());
+        let di = d as isize;
+        for k in (-di..=di).step_by(2) {
+            let idx = (k + offset) as usize;
+            let down = k == -di || (k != di && v[idx - 1] < v[idx + 1]);
+            let start_x = if down { v[idx + 1] } else { v[idx - 1] + 1 };
+            if start_x < 0 || (start_x as usize) > n {
+                v[idx] = -1;
+                continue;
+            }
+            let start_y = start_x - k;
+            if start_y < 0 || (start_y as usize) > m {
+                v[idx] = -1;
+                continue;
+            }
+            let mut x = start_x as usize;
+            let mut y = start_y as usize;
+            while x < n && y < m && a[x] == b[y] {
+                x += 1;
+                y += 1;
+            }
+            v[idx] = x as isize;
+            if x == n && y == m {
+                found_d = Some(d);
+                break 'outer;
+            }
+        }
+    }
+
+    let d_end = found_d?;
+    let mut ops = Vec::with_capacity(d_end);
+    let mut x = n;
+    let mut y = m;
+    for d in (1..=d_end).rev() {
+        let prev_v = &trace[d];
+        let k = x as isize - y as isize;
+        let di = d as isize;
+        let idx = (k + offset) as usize;
+        let down = k == -di || (k != di && prev_v[idx - 1] < prev_v[idx + 1]);
+        let prev_k = if down { k + 1 } else { k - 1 };
+        let prev_x = prev_v[(prev_k + offset) as usize] as usize;
+        let prev_y = (prev_x as isize - prev_k) as usize;
+        let mid_x = if down { prev_x } else { prev_x + 1 };
+        while x > mid_x && y > prev_y {
+            x -= 1;
+            y -= 1;
+        }
+        if down {
+            ops.push(DiffOp::Add(base_b + prev_y + 1, b[prev_y]));
+        } else {
+            ops.push(DiffOp::Del(base_a + prev_x + 1, a[prev_x]));
+        }
+        x = prev_x;
+        y = prev_y;
+    }
+    ops.reverse();
+    Some(ops)
+}
+
+fn emit_head_tail(
+    tag: &str,
+    slice: &[&str],
+    base_ln: usize,
+    cap: usize,
+    budget: &mut usize,
+) -> bool {
+    if slice.is_empty() {
+        return false;
+    }
+    let mut clipped = false;
+    let half = (cap / 2).max(1);
+    if slice.len() <= cap && slice.len() <= *budget {
+        for (idx, line) in slice.iter().enumerate() {
+            eprintln!(
+                "  {tag}L{}: {}",
+                base_ln + idx + 1,
+                sanitize_terminal_line(line)
+            );
+            *budget -= 1;
+        }
+    } else {
+        clipped = true;
+        let head_n = slice.len().min(half).min(*budget);
+        for (idx, line) in slice.iter().take(head_n).enumerate() {
+            eprintln!(
+                "  {tag}L{}: {}",
+                base_ln + idx + 1,
+                sanitize_terminal_line(line)
+            );
+            *budget -= 1;
+        }
+        let rem_slice = slice.len().saturating_sub(head_n);
+        let tail_n = rem_slice.min(half).min(*budget);
+        let mid_omitted = slice.len().saturating_sub(head_n + tail_n);
+        if mid_omitted > 0 {
+            eprintln!("  ... ({mid_omitted} {tag} middle lines omitted)");
+        }
+        let tail_start = slice.len() - tail_n;
+        for (off, line) in slice[tail_start..].iter().enumerate() {
+            eprintln!(
+                "  {tag}L{}: {}",
+                base_ln + tail_start + off + 1,
+                sanitize_terminal_line(line)
+            );
+            *budget -= 1;
+        }
+    }
+    clipped
+}
+
+fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) -> bool {
     let old_lines: Vec<&str> = old_s.lines().collect();
     let new_lines: Vec<&str> = new_s.lines().collect();
     let mut pref = 0usize;
@@ -106,36 +245,75 @@ fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) {
     }
     let removed = &old_lines[pref..old_lines.len() - suff];
     let added = &new_lines[pref..new_lines.len() - suff];
-    let mut file_lines = 0usize;
-    for (prefix, slice) in [("-", removed), ("+", added)] {
-        for line in slice {
-            if file_lines >= MAX_PREVIEW_LINES_PER_FILE || *budget == 0 {
-                eprintln!("  ... (preview truncated)");
-                return;
+    let max_del = MAX_PREVIEW_LINES_PER_FILE / 2;
+    let max_add = MAX_PREVIEW_LINES_PER_FILE / 2;
+    let mut clipped = false;
+
+    if let Some(ops) = myers_diff(removed, added, pref, pref) {
+        let mut del_used = 0usize;
+        let mut add_used = 0usize;
+        for op in ops {
+            if *budget == 0 {
+                clipped = true;
+                break;
             }
-            eprintln!("  {prefix} {}", sanitize_terminal_line(line));
-            file_lines += 1;
-            *budget -= 1;
+            match op {
+                DiffOp::Del(ln, line) => {
+                    if del_used >= max_del {
+                        clipped = true;
+                        continue;
+                    }
+                    eprintln!("  -L{ln}: {}", sanitize_terminal_line(line));
+                    del_used += 1;
+                    *budget -= 1;
+                }
+                DiffOp::Add(ln, line) => {
+                    if add_used >= max_add {
+                        clipped = true;
+                        continue;
+                    }
+                    eprintln!("  +L{ln}: {}", sanitize_terminal_line(line));
+                    add_used += 1;
+                    *budget -= 1;
+                }
+            }
         }
+    } else {
+        clipped = true;
+        let _ = emit_head_tail("-", removed, pref, max_del, budget);
+        let _ = emit_head_tail("+", added, pref, max_add, budget);
     }
+    if clipped {
+        eprintln!("  ... (file diff truncated)");
+    }
+    clipped
 }
 
 fn print_delta_preview(
     delta: &[DeltaEntry],
+    old_law: &LawConfig,
+    new_law: &LawConfig,
     old_src: &BlobSource<'_>,
     new_src: &BlobSource<'_>,
-) -> Result<()> {
+) -> Result<usize> {
+    let mut ordered: Vec<&DeltaEntry> = Vec::with_capacity(delta.len());
+    ordered.extend(delta.iter().filter(|d| d.path == CONFIG_FILE));
+    ordered.extend(delta.iter().filter(|d| {
+        d.path != CONFIG_FILE && (is_protected(old_law, &d.path) || is_protected(new_law, &d.path))
+    }));
+    ordered.extend(delta.iter().filter(|d| {
+        d.path != CONFIG_FILE && !is_protected(old_law, &d.path) && !is_protected(new_law, &d.path)
+    }));
+
     let mut budget = MAX_PREVIEW_LINES_TOTAL;
-    for d in delta {
+    let mut truncated_files = 0usize;
+    for d in ordered {
         let tag = match (&d.old, &d.new) {
             (None, Some(_)) => "+",
             (Some(_), None) => "-",
             _ => "~",
         };
         eprintln!("  delta {tag} {}", sanitize_terminal_line(&d.path));
-        if budget == 0 {
-            continue;
-        }
         match (&d.old, &d.new) {
             (Some(Entry::File { exec: e1, .. }), Some(Entry::File { exec: e2, .. }))
                 if e1 != e2 =>
@@ -148,48 +326,55 @@ fn print_delta_preview(
         }
         if let Some(Entry::Symlink { target }) = &d.old {
             eprintln!("  - symlink -> {}", sanitize_terminal_line(target));
-            budget = budget.saturating_sub(1);
         }
         if let Some(Entry::Symlink { target }) = &d.new {
             eprintln!("  + symlink -> {}", sanitize_terminal_line(target));
-            budget = budget.saturating_sub(1);
         }
-        let old_b = match &d.old {
-            Some(e @ Entry::File { .. }) => read_entry_bytes(old_src, e, &d.path)?,
-            _ => Some(Vec::new()),
+        let has_file = matches!(&d.old, Some(Entry::File { .. }))
+            || matches!(&d.new, Some(Entry::File { .. }));
+        if !has_file {
+            continue;
+        }
+        if budget == 0 {
+            truncated_files += 1;
+            eprintln!("  ... (diff omitted: preview budget exhausted)");
+            continue;
+        }
+        let (old_b, old_sz) = match &d.old {
+            Some(e @ Entry::File { .. }) => {
+                read_entry_capped(old_src, e, &d.path, MAX_PREVIEW_FILE_BYTES)?
+            }
+            _ => (Some(Vec::new()), 0),
         };
-        let new_b = match &d.new {
-            Some(e @ Entry::File { .. }) => read_entry_bytes(new_src, e, &d.path)?,
-            _ => Some(Vec::new()),
+        let (new_b, new_sz) = match &d.new {
+            Some(e @ Entry::File { .. }) => {
+                read_entry_capped(new_src, e, &d.path, MAX_PREVIEW_FILE_BYTES)?
+            }
+            _ => (Some(Vec::new()), 0),
         };
         if let (Some(ob), Some(nb)) = (old_b, new_b) {
             if ob.is_empty() && nb.is_empty() {
                 continue;
             }
-            if ob.len() <= MAX_PREVIEW_FILE_BYTES
-                && nb.len() <= MAX_PREVIEW_FILE_BYTES
-                && let (Ok(os), Ok(ns)) = (std::str::from_utf8(&ob), std::str::from_utf8(&nb))
-            {
-                print_line_diff(os, ns, &mut budget);
-            } else {
-                let oh = match &d.old {
-                    Some(Entry::File { sha256, .. }) => &sha256[..12],
-                    _ => "none",
-                };
-                let nh = match &d.new {
-                    Some(Entry::File { sha256, .. }) => &sha256[..12],
-                    _ => "none",
-                };
-                eprintln!(
-                    "  binary/large: {}B ({oh}) -> {}B ({nh})",
-                    ob.len(),
-                    nb.len()
-                );
-                budget = budget.saturating_sub(1);
+            if let (Ok(os), Ok(ns)) = (std::str::from_utf8(&ob), std::str::from_utf8(&nb)) {
+                if print_line_diff(os, ns, &mut budget) {
+                    truncated_files += 1;
+                }
+                continue;
             }
         }
+        let oh = match &d.old {
+            Some(Entry::File { sha256, .. }) => &sha256[..12],
+            _ => "none",
+        };
+        let nh = match &d.new {
+            Some(Entry::File { sha256, .. }) => &sha256[..12],
+            _ => "none",
+        };
+        eprintln!("  binary/large: {old_sz}B ({oh}) -> {new_sz}B ({nh})");
+        budget = budget.saturating_sub(1);
     }
-    Ok(())
+    Ok(truncated_files)
 }
 
 fn print_failed_probe_tails(outcomes: &[ProbeOutcome]) {
@@ -434,11 +619,16 @@ fn cmd_run(args: &[String]) -> Result<()> {
         rep2.metrics,
         col,
         || {
-            let _ = print_delta_preview(
+            if let Ok(trunc) = print_delta_preview(
                 &d_pre,
+                &base.law.law,
+                &base.law.law,
                 &BlobSource::Cas(&objs),
                 &BlobSource::Dir(&actor_dir),
-            );
+            ) && trunc > 0
+            {
+                eprintln!("WARNING: preview truncated ({trunc} file(s) clipped/omitted)");
+            }
             confirm_tty(&format!(
                 "Commit WorldStep (E {e_before} -> {e_after}, {} files)?",
                 d_pre.len()
@@ -581,11 +771,16 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let delta = diff(&base.tree, &u2);
 
     check_law_orthogonality(&delta, &base.law.law, &spec2.law)?;
-    print_delta_preview(
+    let truncated = print_delta_preview(
         &delta,
+        &base.law.law,
+        &spec2.law,
         &BlobSource::Cas(&objs),
         &BlobSource::Dir(&actor_dir),
     )?;
+    if truncated > 0 {
+        eprintln!("WARNING: preview truncated ({truncated} file(s) clipped/omitted)");
+    }
 
     // Typestate invariant: authorize_law_amend requires confirmation EVEN when col == CollapseMode::Never!
     let confirmed = confirm_tty("Execute invariants under amended Law?");
