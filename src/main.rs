@@ -924,6 +924,11 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             o => return Err(LenrekError::Usage(format!("unexpected `{o}`"))),
         }
     }
+    if replay_id.is_some() && !replay {
+        return Err(LenrekError::Usage(
+            "`lenrek verify <id>` requires `--replay` (use `lenrek verify --replay <id>`)".into(),
+        ));
+    }
     let ws = PathBuf::from(".");
     // LOCK_SH is held inside load_verified_snapshot and released before any replay probes run.
     let (_ws_dir, objs, _nodes_dir, chain, verified) = load_verified_snapshot(&ws)?;

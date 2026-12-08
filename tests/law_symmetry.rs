@@ -3735,3 +3735,96 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
         fs::remove_file(&lock_p).unwrap();
     }
 }
+
+#[test]
+fn t3_a23_verify_id_requires_replay_before_opening_store() {
+    let base_toml = "[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+
+    // 1. Even in an empty directory (no `.lenrek/`, no `lenrek.toml`), `verify <id>` without `--replay`
+    //    must fail immediately with usage exit code 2 before attempting to open the store.
+    {
+        let empty = TempDir::new().unwrap();
+        let ws = empty.path().join("empty_ws");
+        let cache = empty.path().join("cache");
+        let home = empty.path().join("home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let out = run_lenrek(&ws, &cache, &home, &["verify", "bogus"], None);
+        assert_eq!(out.status.code(), Some(2));
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            err.contains("--replay"),
+            "expected usage message mentioning --replay, got: {err}"
+        );
+        assert!(!ws.join(".lenrek").exists());
+    }
+
+    // 2. In an initialized repo while LOCK_EX is held and WAL exists, `verify <id>` still fails
+    //    immediately with usage exit code 2 (proving it never opens the store or acquires LOCK_SH).
+    //    Once unlocked/clean, `verify`, `verify --replay`, and `verify --replay <id>` all succeed.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &["run", "--", "sh", "-c", "printf 'v2\\n' > a.txt"],
+                Some("y\n")
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let store = SafeDir::open_root(&ws)
+            .unwrap()
+            .open_subdir(".lenrek")
+            .unwrap();
+        let writer_lock = lock_exclusive(&store.fd, "LOCK").unwrap();
+        fs::write(ws.join(".lenrek/WAL"), "{\"active\":true}").unwrap();
+
+        let out_bogus = run_lenrek(&ws, &cache, &home, &["verify", "bogus"], None);
+        assert_eq!(out_bogus.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out_bogus.stderr).contains("--replay"));
+
+        let prefix_v1 = &head_v1[..8];
+        let out_valid_id = run_lenrek(&ws, &cache, &home, &["verify", prefix_v1], None);
+        assert_eq!(out_valid_id.status.code(), Some(2));
+        assert!(String::from_utf8_lossy(&out_valid_id.stderr).contains("--replay"));
+
+        fs::remove_file(ws.join(".lenrek/WAL")).unwrap();
+        drop(writer_lock);
+
+        let v_plain = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        assert_eq!(v_plain.status.code(), Some(0));
+        assert!(
+            String::from_utf8_lossy(&v_plain.stdout)
+                .contains(&format!("VERIFIED 2 nodes HEAD={}", &head_v2[..12]))
+        );
+
+        let v_replay = run_lenrek(&ws, &cache, &home, &["verify", "--replay"], None);
+        assert_eq!(v_replay.status.code(), Some(0));
+
+        let v_replay_id = run_lenrek(&ws, &cache, &home, &["verify", "--replay", prefix_v1], None);
+        assert_eq!(v_replay_id.status.code(), Some(0));
+    }
+}
