@@ -1,7 +1,10 @@
 #![forbid(unsafe_code)]
 
 use lenrek::fs::{SafeDir, write_atomic_fsync};
-use lenrek::kernel::{DeltaEntry, Entry, hash_blob};
+use lenrek::kernel::{
+    Confirmation, DeltaEntry, Entry, LawConfig, Metrics, ProofNode, SCHEMA_VERSION, StepKind, Tree,
+    hash_blob, hash_law, hash_world, project,
+};
 use lenrek::store::{WalEntry, recover_wal_if_present};
 use std::fs;
 use std::io::Write;
@@ -2045,4 +2048,214 @@ fn redteam_ticket8_silent_failure_and_timeout_probe_headers() {
         "{}",
         String::from_utf8_lossy(&st_to.stderr)
     );
+}
+
+fn forge_ignored_chain(
+    ws: &Path,
+    cache: &Path,
+    home: &Path,
+    extra_toml: &str,
+    injected_path: &str,
+) {
+    assert_eq!(
+        run_lenrek(ws, cache, home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    let orig_head = fs::read_to_string(ws.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let cfg_bytes = fs::read(ws.join("lenrek.toml")).unwrap();
+    let cfg_entry = Entry::File {
+        sha256: hash_blob(&cfg_bytes),
+        exec: false,
+    };
+    let ghost_bytes = b"forged historical ignored payload\n";
+    let ghost_sha = hash_blob(ghost_bytes);
+    fs::write(ws.join(".lenrek/objects").join(&ghost_sha), ghost_bytes).unwrap();
+    let ghost_entry = Entry::File {
+        sha256: ghost_sha,
+        exec: false,
+    };
+
+    let law_cfg: LawConfig = toml::from_str::<lenrek::kernel::LawSpec>(extra_toml)
+        .unwrap()
+        .law;
+    let mut u0 = Tree::new();
+    u0.insert(injected_path.to_string(), ghost_entry.clone());
+    u0.insert("lenrek.toml".to_string(), cfg_entry.clone());
+    let (w0, p0) = project(&u0, &law_cfg);
+
+    let after = Metrics {
+        energy: 0,
+        passed: vec!["ok".to_string()],
+    };
+    let empty_w = hash_world(&Tree::new()).unwrap();
+    let empty_l = hash_law(&Tree::new()).unwrap();
+    let w0_h = hash_world(&w0).unwrap();
+    let l0_h = hash_law(&p0).unwrap();
+
+    let mut delta0 = vec![
+        DeltaEntry {
+            path: injected_path.to_string(),
+            old: None,
+            new: Some(ghost_entry.clone()),
+        },
+        DeltaEntry {
+            path: "lenrek.toml".to_string(),
+            old: None,
+            new: Some(cfg_entry),
+        },
+    ];
+    delta0.sort_by(|a, b| a.path.cmp(&b.path));
+    let n0 = ProofNode {
+        version: SCHEMA_VERSION,
+        kind: StepKind::Genesis,
+        parent: None,
+        message: None,
+        w1: empty_w,
+        w2: w0_h.clone(),
+        l1: empty_l,
+        l2: l0_h.clone(),
+        before: None,
+        after: after.clone(),
+        confirmation: Confirmation::LawAmend,
+        delta: delta0,
+        node_hash: String::new(),
+    }
+    .seal()
+    .unwrap();
+
+    let n1 = ProofNode {
+        version: SCHEMA_VERSION,
+        kind: StepKind::World,
+        parent: Some(n0.node_hash.clone()),
+        message: None,
+        w1: w0_h,
+        w2: hash_world(&Tree::new()).unwrap(),
+        l1: l0_h.clone(),
+        l2: l0_h,
+        before: Some(after.clone()),
+        after,
+        confirmation: Confirmation::ZeroToZero,
+        delta: vec![DeltaEntry {
+            path: injected_path.to_string(),
+            old: Some(ghost_entry),
+            new: None,
+        }],
+        node_hash: String::new(),
+    }
+    .seal()
+    .unwrap();
+
+    let nodes_dir = ws.join(".lenrek/nodes");
+    fs::remove_file(nodes_dir.join(format!("{orig_head}.json"))).unwrap();
+    fs::write(
+        nodes_dir.join(format!("{}.json", n0.node_hash)),
+        serde_json::to_vec_pretty(&n0).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        nodes_dir.join(format!("{}.json", n1.node_hash)),
+        serde_json::to_vec_pretty(&n1).unwrap(),
+    )
+    .unwrap();
+    let head_path = ws.join(".lenrek/HEAD");
+    fs::set_permissions(&head_path, fs::Permissions::from_mode(0o644)).unwrap();
+    fs::write(&head_path, format!("{}\n", n1.node_hash)).unwrap();
+}
+
+#[test]
+fn t1a_historical_u_rejects_ignored_and_preserves_compliant_history() {
+    // 1. Forged `.lenrek/ghost` chain must fail BOTH lenrek verify and verify.py, and refuse revert.
+    let toml_ghost = "[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let (_tmp1, ws1, cache1, home1) = setup_ws(toml_ghost);
+    forge_ignored_chain(&ws1, &cache1, &home1, toml_ghost, ".lenrek/ghost");
+
+    let vr1 = run_lenrek(&ws1, &cache1, &home1, &["verify"], None);
+    assert_ne!(vr1.status.code(), Some(0), "rust must reject .lenrek/ghost");
+    let vp1 = run_verify_py(&ws1);
+    assert_ne!(vp1.status.code(), Some(0), "py must reject .lenrek/ghost");
+    let rev1 = run_lenrek(&ws1, &cache1, &home1, &["revert"], Some("y\n"));
+    assert_ne!(rev1.status.code(), Some(0));
+    assert!(!ws1.join(".lenrek/ghost").exists());
+
+    // 2. Forged `target/fake` ignored path chain must also fail BOTH verifiers.
+    let toml_tgt = "[law]\nignore_names = [\"target\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let (_tmp2, ws2, cache2, home2) = setup_ws(toml_tgt);
+    forge_ignored_chain(&ws2, &cache2, &home2, toml_tgt, "target/fake");
+
+    assert_ne!(
+        run_lenrek(&ws2, &cache2, &home2, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_ne!(run_verify_py(&ws2).status.code(), Some(0));
+
+    // 3. Compliant multi-step history (init -> run -> amend add ignore -> amend remove ignore -> revert) still passes BOTH.
+    let (_tmp3, ws3, cache3, home3) = setup_ws(
+        "[law]\nignore_names = [\".git\", \"target\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n",
+    );
+    fs::write(ws3.join("app.txt"), "v1\n").unwrap();
+    fs::create_dir_all(ws3.join("scratch")).unwrap();
+    fs::write(ws3.join("scratch/keep.txt"), "kept\n").unwrap();
+
+    assert_eq!(
+        run_lenrek(&ws3, &cache3, &home3, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws3,
+            &cache3,
+            &home3,
+            &[
+                "run",
+                "--collapse",
+                "ask",
+                "--",
+                "sh",
+                "-c",
+                "echo v2 > app.txt"
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws3, &cache3, &home3,
+            &["amend", "--", "sh", "-c", "printf '[law]\\nignore_names = [\".git\", \"target\", \"scratch\"]\\n[[invariant]]\\nname = \"ok\"\\ncmd = [\"true\"]\\nweight = 1\\n' > lenrek.toml"],
+            Some("y\n"),
+        ).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws3, &cache3, &home3,
+            &["amend", "--", "sh", "-c", "printf '[law]\\nignore_names = [\".git\", \"target\"]\\n[[invariant]]\\nname = \"ok\"\\ncmd = [\"true\"]\\nweight = 1\\n' > lenrek.toml"],
+            Some("y\n"),
+        ).status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(&ws3, &cache3, &home3, &["revert"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(&ws3, &cache3, &home3, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws3).status.code(), Some(0));
 }

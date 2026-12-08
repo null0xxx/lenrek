@@ -1,6 +1,6 @@
 use crate::kernel::{
-    BlobHasher, CONFIG_FILE, DeltaEntry, Entry, LawConfig, LenrekError, Result, Tree, is_ignored,
-    normalize_rel_path,
+    BlobHasher, CONFIG_FILE, DeltaEntry, Entry, LawConfig, LenrekError, Result, STORE_DIR, Tree,
+    is_ignored, matches_prefix, normalize_rel_path,
 };
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{
@@ -582,11 +582,24 @@ fn entry_matches_disk(pfd: &OwnedFd, leaf: &str, st: Stat, expected: &Entry) -> 
     }
 }
 
+fn ensure_no_store_delta(delta: &[DeltaEntry]) -> Result<()> {
+    for d in delta {
+        if d.path == STORE_DIR || matches_prefix(&d.path, STORE_DIR) {
+            return Err(LenrekError::Tampered(format!(
+                "delta targets store path `{}`",
+                d.path
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn preflight_delta_disk(
     ws: &SafeDir,
     delta: &[DeltaEntry],
     target_law: Option<&LawConfig>,
 ) -> Result<()> {
+    ensure_no_store_delta(delta)?;
     let deletes: HashSet<&str> = delta
         .iter()
         .filter(|d| d.new.is_none() && !target_law.is_some_and(|c| is_ignored(c, &d.path)))
@@ -678,6 +691,7 @@ pub fn apply_delta_disk(
     delta: &[DeltaEntry],
     target_law: Option<&LawConfig>,
 ) -> Result<()> {
+    ensure_no_store_delta(delta)?;
     // Phase 1: deletes deepest-first so directory replacements and empty-dir pruning work cleanly.
     // Delete entries ignored under C_target are preserved losslessly on disk.
     let mut del_list: Vec<&DeltaEntry> = delta

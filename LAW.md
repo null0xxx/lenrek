@@ -30,7 +30,7 @@ Given path $p = s_1 / s_2 / \dots / s_k$ (`p != "lenrek.toml"`):
   2. $\exists\, i \in \{1..k\}: s_i \in L.\text{ignore\_names}$, OR
   3. $\exists\, q \in L.\text{ignore\_prefixes}: p = q \lor p \text{ starts with } q \texttt{"/"}$, OR
   4. $\exists\, i \in \{1..k\},\, \exists\, x \in L.\text{ignore\_suffixes}: s_i \text{ ends with } x$.
-- Ignored subtrees are excluded during workspace scans and are absent from the clean baseline `U`.
+- Ignored subtrees are excluded during workspace scans and are absent from the clean baseline `U`. Every verifier MUST also reject any node in a proof chain (`Genesis..HEAD`) whose post-state map `U_i` contains a path satisfying `is_ignored(C_i, k)`.
 
 ### Pure Orthogonal Projections (`W ∩ P = ∅`)
 Let $C = \text{parse\_toml}(U[\texttt{"lenrek.toml"}])$.

@@ -689,6 +689,12 @@ pub fn check_world_orthogonality(
         ));
     }
     for d in delta {
+        if is_ignored(c1, &d.path) {
+            return Err(LenrekError::Rejected(format!(
+                "WorldStep cannot touch ignored `{}`",
+                d.path
+            )));
+        }
         if is_protected(c1, &d.path) {
             return Err(LenrekError::Rejected(format!(
                 "WorldStep cannot touch protected `{}` (use `lenrek amend`)",
@@ -728,6 +734,13 @@ pub fn admit_genesis(
     message: Option<String>,
 ) -> Result<AdmittedStep> {
     verify_metrics_shape(auth.spec(), &after)?;
+    for k in u0.keys() {
+        if is_ignored(&auth.spec().law, k) {
+            return Err(LenrekError::Invalid(format!(
+                "genesis tree contains ignored path `{k}`"
+            )));
+        }
+    }
     let (w2_t, p2_t) = project(u0, &auth.spec().law);
     let delta = diff(&Tree::new(), u0);
     if delta.is_empty() {
@@ -963,6 +976,13 @@ where
         let cfg_str = std::str::from_utf8(&cfg_bytes)
             .map_err(|_| LenrekError::Tampered("non-UTF-8 config".into()))?;
         let law_next = parse_law(cfg_str)?;
+        for k in u.keys() {
+            if is_ignored(&law_next.law, k) {
+                return Err(LenrekError::Tampered(format!(
+                    "ignored path `{k}` in historical state"
+                )));
+            }
+        }
         verify_metrics_shape(&law_next, &n.after)?;
         let (w_next, p_next) = project(&u, &law_next.law);
         let (wh_next, lh_next) = (hash_world(&w_next)?, hash_law(&p_next)?);

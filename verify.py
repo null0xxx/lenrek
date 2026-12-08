@@ -367,6 +367,9 @@ def verify_workspace(ws: pathlib.Path) -> None:
             fail("missing regular lenrek.toml")
         spec = validate_law(tomllib.loads(check_blob(cfg_e["sha256"]).read_text(encoding="utf-8")))
         law_next = spec.get("law", {})
+        for k in u:
+            if is_ignored(law_next, k):
+                fail(f"ignored path `{k}` in historical state")
         verify_energy(spec, n["after"])
         w_next, p_next = project(u, law_next)
         wh_next, lh_next = hash_map(b"lenrek:world:v1\0", w_next), hash_map(b"lenrek:law:v1\0", p_next)
@@ -386,6 +389,8 @@ def verify_workspace(ws: pathlib.Path) -> None:
             if n["kind"] == "world":
                 if n["l1"] != n["l2"] or not n["delta"] or law_prev != law_next:
                     fail("invalid WorldStep law invariance")
+                if any(is_ignored(law_prev, d["path"]) for d in n["delta"]):
+                    fail("WorldStep touched ignored path")
                 if any(is_protected(law_prev, d["path"]) for d in n["delta"]):
                     fail("WorldStep touched protected path")
                 if not set(pn["after"]["passed"]).issubset(set(n["after"]["passed"])):
