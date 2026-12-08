@@ -19,6 +19,12 @@ fn io_err(e: Errno) -> LenrekError {
     LenrekError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
 }
 
+pub(crate) fn fsync_dir_fd(fd: &impl AsFd, label: &str) -> Result<()> {
+    #[cfg(test)]
+    fsync_fault::check(label)?;
+    fsync(fd).map_err(|e| LenrekError::Io(format!("fsync {label}: {e}")))
+}
+
 pub struct SafeDir {
     pub fd: OwnedFd,
     pub root_dev: u64,
@@ -65,23 +71,19 @@ impl SafeDir {
         let norm = normalize_rel_path(rel)?;
         let mut cur = self.dup_fd()?;
         for seg in norm.split('/') {
-            let mut created = false;
             match mkdirat(&cur, seg, Mode::from_bits_truncate(mode)) {
-                Ok(()) => created = true,
-                Err(Errno::EXIST) => {}
+                Ok(()) | Err(Errno::EXIST) => {}
                 Err(Errno::ACCESS) => {
                     ensure_dir_writable(&cur);
                     match mkdirat(&cur, seg, Mode::from_bits_truncate(mode)) {
-                        Ok(()) => created = true,
-                        Err(Errno::EXIST) => {}
+                        Ok(()) | Err(Errno::EXIST) => {}
                         Err(e) => return Err(io_err(e)),
                     }
                 }
                 Err(e) => return Err(io_err(e)),
             }
-            if created {
-                fsync(&cur).map_err(io_err)?;
-            }
+            // Always confirm parent dir entry durability even on Errno::EXIST retries.
+            fsync_dir_fd(&cur, &format!("ensure_subdir:{seg}"))?;
             let next = openat(
                 &cur,
                 seg,
@@ -344,6 +346,9 @@ pub fn store_blob_streaming(
     if let Ok(st) = statat(&objs.fd, expected_sha, AtFlags::SYMLINK_NOFOLLOW) {
         if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
             objs.verify_blob_file(expected_sha)?;
+            let (bfd, _) = objs.open_file_ro(expected_sha)?;
+            fsync(&bfd).map_err(io_err)?;
+            fsync_dir_fd(&objs.fd, "store_blob")?;
             return Ok(());
         }
         return Err(LenrekError::Tampered(format!(
@@ -392,8 +397,11 @@ pub fn store_blob_streaming(
         let _ = unlinkat(&objs.fd, &tmp, AtFlags::empty());
         return Err(e);
     }
-    renameat_with(&objs.fd, &tmp, &objs.fd, expected_sha, RenameFlags::empty()).map_err(io_err)?;
-    fsync(&objs.fd).map_err(io_err)?;
+    if let Err(e) = renameat_with(&objs.fd, &tmp, &objs.fd, expected_sha, RenameFlags::empty()) {
+        let _ = unlinkat(&objs.fd, &tmp, AtFlags::empty());
+        return Err(io_err(e));
+    }
+    fsync_dir_fd(&objs.fd, "store_blob")?;
     Ok(())
 }
 
@@ -487,8 +495,11 @@ pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u3
         let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
         return Err(e);
     }
-    renameat_with(dir_fd, &tmp, dir_fd, leaf, RenameFlags::empty()).map_err(io_err)?;
-    fsync(dir_fd).map_err(io_err)?;
+    if let Err(e) = renameat_with(dir_fd, &tmp, dir_fd, leaf, RenameFlags::empty()) {
+        let _ = unlinkat(dir_fd, &tmp, AtFlags::empty());
+        return Err(io_err(e));
+    }
+    fsync_dir_fd(dir_fd, &format!("write_atomic:{leaf}"))?;
     Ok(())
 }
 
@@ -683,8 +694,7 @@ fn remove_empty_dir_tree(ws: &SafeDir, root_rel: &str) -> Result<()> {
         let (pfd, leaf) = ws.open_parent(&dir_rel)?;
         ensure_dir_writable(&pfd);
         match unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR) {
-            Ok(()) => fsync(&pfd).map_err(io_err)?,
-            Err(Errno::NOENT) => {}
+            Ok(()) | Err(Errno::NOENT) => fsync_dir_fd(&pfd, "apply_delta:rmdir")?,
             Err(e) => return Err(io_err(e)),
         }
     }
@@ -717,8 +727,8 @@ pub fn apply_delta_disk(
         if let Ok((pfd, leaf)) = ws.open_parent(&d.path) {
             ensure_dir_writable(&pfd);
             match unlinkat(&pfd, &leaf, AtFlags::empty()) {
-                Ok(()) => fsync(&pfd).map_err(io_err)?,
-                Err(Errno::NOENT | Errno::ISDIR) => {}
+                Ok(()) | Err(Errno::NOENT) => fsync_dir_fd(&pfd, "apply_delta:unlink")?,
+                Err(Errno::ISDIR) => {}
                 Err(e) => return Err(io_err(e)),
             }
             let mut cur = d.path.as_str();
@@ -738,8 +748,9 @@ pub fn apply_delta_disk(
     for dir in prune_vec {
         if let Ok((pfd, leaf)) = ws.open_parent(&dir) {
             ensure_dir_writable(&pfd);
-            if unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR).is_ok() {
-                fsync(&pfd).map_err(io_err)?;
+            match unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT) => fsync_dir_fd(&pfd, "apply_delta:rmdir")?,
+                Err(_) => {}
             }
         }
     }
@@ -800,7 +811,66 @@ pub fn apply_delta_disk(
             let _ = unlinkat(&tmp_dir.fd, &tmp, AtFlags::empty());
             return Err(io_err(e));
         }
-        fsync(&pfd).map_err(io_err)?;
+        fsync_dir_fd(&pfd, "apply_delta:rename")?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod fsync_fault {
+    use super::*;
+    use std::cell::RefCell;
+
+    #[derive(Default)]
+    struct State {
+        tag: Option<String>,
+        remaining_failures: usize,
+        log: Vec<String>,
+    }
+
+    thread_local! {
+        static STATE: RefCell<State> = RefCell::new(State::default());
+    }
+
+    pub(crate) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STATE.with(|cell| {
+                *cell.borrow_mut() = State::default();
+            });
+        }
+    }
+
+    pub(crate) fn arm(tag: &str, fail_count: usize) -> Guard {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.tag = Some(tag.to_string());
+            st.remaining_failures = fail_count;
+            st.log.clear();
+        });
+        Guard
+    }
+
+    pub(crate) fn clear_log() {
+        STATE.with(|cell| cell.borrow_mut().log.clear());
+    }
+
+    pub(crate) fn take_log() -> Vec<String> {
+        STATE.with(|cell| std::mem::take(&mut cell.borrow_mut().log))
+    }
+
+    pub(crate) fn check(label: &str) -> Result<()> {
+        STATE.with(|cell| {
+            let mut st = cell.borrow_mut();
+            st.log.push(label.to_string());
+            if st.tag.as_deref() == Some(label) && st.remaining_failures > 0 {
+                st.remaining_failures -= 1;
+                return Err(LenrekError::Io(format!(
+                    "injected fsync failure at {label}"
+                )));
+            }
+            Ok(())
+        })
+    }
 }

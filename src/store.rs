@@ -1,5 +1,5 @@
 use crate::fs::{
-    SafeDir, apply_delta_disk, lock_exclusive, preflight_delta_disk, read_dir_names,
+    SafeDir, apply_delta_disk, fsync_dir_fd, lock_exclusive, preflight_delta_disk, read_dir_names,
     store_blob_streaming, write_atomic_fsync,
 };
 use crate::kernel::{
@@ -345,10 +345,6 @@ fn derive_target_law(objs: &SafeDir, delta: &[DeltaEntry]) -> Result<Option<LawC
     Ok(Some(parse_law_toml(raw)?.law))
 }
 
-fn fsync_dir(fd: &OwnedFd, label: &str) -> Result<()> {
-    rustix::fs::fsync(fd).map_err(|e| LenrekError::Io(format!("fsync {label}: {e}")))
-}
-
 struct WalCommitTarget<'a> {
     next_head: &'a str,
     delta: &'a [DeltaEntry],
@@ -370,7 +366,7 @@ fn try_rollback_and_cleanup_wal(
         .and_then(|law| apply_delta_disk(ws, objs, tmp_dir, &inv, law.as_ref()))
         .is_ok();
     if rollback_ok && unlinkat(&store.fd, "WAL", AtFlags::empty()).is_ok() {
-        let _ = fsync_dir(&store.fd, "store");
+        let _ = fsync_dir_fd(&store.fd, "rollback_wal:unlink");
     }
 }
 
@@ -421,7 +417,7 @@ fn apply_wal_commit_locked(
     )?;
     unlinkat(&store.fd, "WAL", AtFlags::empty())
         .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
-    fsync_dir(&store.fd, "store")?;
+    fsync_dir_fd(&store.fd, "commit_wal:unlink")?;
     Ok(())
 }
 
@@ -443,6 +439,8 @@ fn recover_wal_locked(
     if wal.target_head.is_some() && head == wal.target_head {
         let target_law = derive_target_law(objs, &wal.delta)?;
         apply_delta_disk(ws, objs, tmp_dir, &wal.delta, target_law.as_ref())?;
+        // Ensure persisted HEAD entry is durably synced before unlinking WAL.
+        fsync_dir_fd(&store.fd, "recover_wal:head")?;
     } else {
         let inv = invert(&wal.delta);
         let target_law = derive_target_law(objs, &inv)?;
@@ -450,7 +448,7 @@ fn recover_wal_locked(
     }
     unlinkat(&store.fd, "WAL", AtFlags::empty())
         .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
-    fsync_dir(&store.fd, "store")?;
+    fsync_dir_fd(&store.fd, "recover_wal:unlink")?;
     Ok(true)
 }
 
@@ -530,7 +528,6 @@ pub fn commit_admitted(
             format!("{}\n", admitted.node.node_hash).as_bytes(),
             0o644,
         )?;
-        fsync_dir(&store.fd, "store")?;
         return Ok(());
     }
 
@@ -697,4 +694,423 @@ pub fn revert_head(
         },
     )?;
     Ok(head)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fs::fsync_fault;
+    use crate::kernel::{
+        CollapseMode, Metrics, WorldOutcome, admit_genesis, admit_world_step, authorize_world_law,
+    };
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use tempfile::TempDir;
+
+    const TEST_TOML: &str = "[law]\nignore_names = [\"ign.txt\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+
+    fn test_metrics() -> Metrics {
+        Metrics {
+            energy: 0,
+            passed: vec!["ok".to_string()],
+        }
+    }
+
+    fn copy_tree_raw(src: &Path, dst: &Path) {
+        fs::create_dir_all(dst).unwrap();
+        for entry in fs::read_dir(src).unwrap() {
+            let entry = entry.unwrap();
+            let ty = entry.file_type().unwrap();
+            let target = dst.join(entry.file_name());
+            if ty.is_dir() {
+                copy_tree_raw(&entry.path(), &target);
+            } else {
+                if let Ok(m) = fs::symlink_metadata(&target) {
+                    let mut p = m.permissions();
+                    p.set_mode(0o644);
+                    let _ = fs::set_permissions(&target, p);
+                }
+                fs::copy(entry.path(), &target).unwrap();
+                if let Ok(m) = fs::symlink_metadata(entry.path()) {
+                    let _ = fs::set_permissions(&target, m.permissions());
+                }
+            }
+        }
+    }
+
+    fn init_ws_genesis() -> (TempDir, PathBuf, String) {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("lenrek.toml"), TEST_TOML).unwrap();
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        fs::write(ws.join("ign.txt"), "keep\n").unwrap();
+
+        let (ws_dir, u0, law0) = scan_workspace(&ws).unwrap();
+        let auth = authorize_world_law(&law0, &law0).unwrap();
+        let genesis = admit_genesis(&u0, &auth, test_metrics(), None).unwrap();
+        commit_admitted(&ws, &ws_dir, &genesis, None).unwrap();
+        let head = genesis.node.node_hash;
+        (tmp, ws, head)
+    }
+
+    fn prepare_v2_step(ws: &Path, cand_dir: &Path) -> (VerifiedChain, AdmittedStep) {
+        copy_tree_raw(ws, cand_dir);
+        let _ = fs::remove_dir_all(cand_dir.join(".lenrek"));
+        fs::write(cand_dir.join("a.txt"), "v2\n").unwrap();
+        fs::write(cand_dir.join("b.txt"), "new\n").unwrap();
+
+        let (_, _, _, verified) = load_verified_baseline(ws).unwrap();
+        let (_, u2, law2) = scan_workspace(cand_dir).unwrap();
+        let auth = authorize_world_law(&verified.baseline.law, &law2).unwrap();
+        let admitted = match admit_world_step(
+            &verified.baseline,
+            &u2,
+            &auth,
+            test_metrics(),
+            CollapseMode::Ask,
+            || true,
+            Some("v2".to_string()),
+        )
+        .unwrap()
+        {
+            WorldOutcome::Admitted(step) => *step,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        (verified, admitted)
+    }
+
+    #[test]
+    fn t3_head_rename_dir_fsync_failure_retains_wal_and_recovers() {
+        let (tmp, ws, head_v1) = init_ws_genesis();
+        let cand = tmp.path().join("cand");
+        let (verified, admitted_v2) = prepare_v2_step(&ws, &cand);
+        let head_v2 = admitted_v2.node.node_hash.clone();
+        let cand_safe = SafeDir::open_root(&cand).unwrap();
+
+        // Fail dir fsync right after HEAD rename in commit_admitted.
+        let guard = fsync_fault::arm("write_atomic:HEAD", 1);
+        let err = commit_admitted(
+            &ws,
+            &cand_safe,
+            &admitted_v2,
+            Some((
+                &verified.baseline.world_hash,
+                &verified.baseline.law_hash,
+                &head_v1,
+            )),
+        )
+        .unwrap_err();
+        drop(guard);
+        assert!(
+            matches!(err, LenrekError::Io(ref msg) if msg.contains("write_atomic:HEAD")),
+            "expected write_atomic:HEAD fsync error, got {err:?}"
+        );
+
+        // HEAD was renamed, AND WAL must remain on disk until finalized cleanly.
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v2
+        );
+        let wal_bytes = fs::read(ws.join(".lenrek/WAL")).expect("WAL must be retained");
+        let wal: WalEntry = serde_json::from_slice(&wal_bytes).unwrap();
+        assert_eq!(wal.target_head.as_deref(), Some(head_v2.as_str()));
+        assert!(matches!(
+            load_verified_baseline(&ws),
+            Err(LenrekError::Tampered(ref m)) if m.contains("unresolved .lenrek/WAL present")
+        ));
+
+        // Branch A (F6a): HEAD persisted at head_v2. First test recover_wal:head fsync failure
+        // retains WAL, then clean recovery finishes with recover_wal:head before recover_wal:unlink.
+        let ws_persisted = tmp.path().join("ws_persisted");
+        copy_tree_raw(&ws, &ws_persisted);
+        let guard_rec = fsync_fault::arm("recover_wal:head", 1);
+        let err_rec =
+            recover_wal_if_present(&ws_persisted, &SafeDir::open_root(&ws_persisted).unwrap())
+                .unwrap_err();
+        drop(guard_rec);
+        assert!(
+            matches!(err_rec, LenrekError::Io(ref msg) if msg.contains("recover_wal:head")),
+            "expected recover_wal:head error, got {err_rec:?}"
+        );
+        assert!(ws_persisted.join(".lenrek/WAL").exists());
+
+        fsync_fault::clear_log();
+        assert!(
+            recover_wal_if_present(&ws_persisted, &SafeDir::open_root(&ws_persisted).unwrap())
+                .unwrap()
+        );
+        let rec_log = fsync_fault::take_log();
+        let pos_head = rec_log
+            .iter()
+            .position(|x| x == "recover_wal:head")
+            .expect("missing recover_wal:head sync");
+        let pos_unlink = rec_log
+            .iter()
+            .position(|x| x == "recover_wal:unlink")
+            .expect("missing recover_wal:unlink sync");
+        assert!(pos_head < pos_unlink, "HEAD sync must precede WAL unlink");
+
+        assert!(!ws_persisted.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(ws_persisted.join(".lenrek/HEAD"))
+                .unwrap()
+                .trim(),
+            head_v2
+        );
+        assert_eq!(
+            fs::read_to_string(ws_persisted.join("a.txt")).unwrap(),
+            "v2\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_persisted.join("b.txt")).unwrap(),
+            "new\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws_persisted.join("ign.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            load_verified_baseline(&ws_persisted)
+                .unwrap()
+                .3
+                .baseline
+                .head
+                .node_hash,
+            head_v2
+        );
+
+        // Branch B (F6b): unsynced HEAD rename dropped (disk still sees head_v1) -> rolls back to v1.
+        let ws_dropped = tmp.path().join("ws_dropped");
+        copy_tree_raw(&ws, &ws_dropped);
+        fs::write(ws_dropped.join(".lenrek/HEAD"), format!("{head_v1}\n")).unwrap();
+        assert!(
+            recover_wal_if_present(&ws_dropped, &SafeDir::open_root(&ws_dropped).unwrap()).unwrap()
+        );
+        assert!(!ws_dropped.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(ws_dropped.join(".lenrek/HEAD"))
+                .unwrap()
+                .trim(),
+            head_v1
+        );
+        assert_eq!(
+            fs::read_to_string(ws_dropped.join("a.txt")).unwrap(),
+            "v1\n"
+        );
+        assert!(!ws_dropped.join("b.txt").exists());
+        assert_eq!(
+            fs::read_to_string(ws_dropped.join("ign.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            load_verified_baseline(&ws_dropped)
+                .unwrap()
+                .3
+                .baseline
+                .head
+                .node_hash,
+            head_v1
+        );
+
+        // Revert path: fail dir fsync after HEAD rename in revert_head, confirm WAL retained & recovers.
+        let guard_rev = fsync_fault::arm("write_atomic:HEAD", 1);
+        let err_rev = revert_head(&ws_persisted, false, |_| true).unwrap_err();
+        drop(guard_rev);
+        assert!(matches!(err_rev, LenrekError::Io(ref m) if m.contains("write_atomic:HEAD")));
+        assert_eq!(
+            fs::read_to_string(ws_persisted.join(".lenrek/HEAD"))
+                .unwrap()
+                .trim(),
+            head_v1
+        );
+        assert!(ws_persisted.join(".lenrek/WAL").exists());
+        assert!(
+            recover_wal_if_present(&ws_persisted, &SafeDir::open_root(&ws_persisted).unwrap())
+                .unwrap()
+        );
+        assert!(!ws_persisted.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(ws_persisted.join("a.txt")).unwrap(),
+            "v1\n"
+        );
+        assert!(!ws_persisted.join("b.txt").exists());
+        assert_eq!(
+            fs::read_to_string(ws_persisted.join("ign.txt")).unwrap(),
+            "keep\n"
+        );
+        assert_eq!(
+            load_verified_baseline(&ws_persisted)
+                .unwrap()
+                .3
+                .baseline
+                .head
+                .node_hash,
+            head_v1
+        );
+    }
+
+    #[test]
+    fn t3_blob_and_store_dir_fsync_failure_retry_blocks_head_until_durable() {
+        // Part 1: store_blob fsync failure + retry must still fail and block HEAD until durable.
+        {
+            let (tmp, ws, head_v1) = init_ws_genesis();
+            let cand = tmp.path().join("cand");
+            copy_tree_raw(&ws, &cand);
+            let _ = fs::remove_dir_all(cand.join(".lenrek"));
+            fs::write(cand.join("c.txt"), "brand_new_v2\n").unwrap();
+            let (_, _, _, verified) = load_verified_baseline(&ws).unwrap();
+            let (_, u2, law2) = scan_workspace(&cand).unwrap();
+            let auth = authorize_world_law(&verified.baseline.law, &law2).unwrap();
+            let admitted_v2 = match admit_world_step(
+                &verified.baseline,
+                &u2,
+                &auth,
+                test_metrics(),
+                CollapseMode::Ask,
+                || true,
+                Some("new_blob".to_string()),
+            )
+            .unwrap()
+            {
+                WorldOutcome::Admitted(step) => *step,
+                other => panic!("expected Admitted, got {other:?}"),
+            };
+            let head_v2 = admitted_v2.node.node_hash.clone();
+            let blob_sha = hash_blob(b"brand_new_v2\n");
+            let cand_safe = SafeDir::open_root(&cand).unwrap();
+
+            let guard = fsync_fault::arm("store_blob", 2);
+            // Attempt 1: creates blob on disk, fails store_blob fsync -> HEAD unchanged.
+            let e1 = commit_admitted(
+                &ws,
+                &cand_safe,
+                &admitted_v2,
+                Some((
+                    &verified.baseline.world_hash,
+                    &verified.baseline.law_hash,
+                    &head_v1,
+                )),
+            )
+            .unwrap_err();
+            assert!(matches!(e1, LenrekError::Io(ref m) if m.contains("store_blob")));
+            assert!(ws.join(".lenrek/objects").join(&blob_sha).exists());
+            assert_eq!(
+                fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+                head_v1
+            );
+            assert!(!ws.join(".lenrek/WAL").exists());
+
+            // Attempt 2 (retry while fsync fault persists): existing blob path must STILL fsync and fail!
+            let e2 = commit_admitted(
+                &ws,
+                &cand_safe,
+                &admitted_v2,
+                Some((
+                    &verified.baseline.world_hash,
+                    &verified.baseline.law_hash,
+                    &head_v1,
+                )),
+            )
+            .unwrap_err();
+            assert!(matches!(e2, LenrekError::Io(ref m) if m.contains("store_blob")));
+            assert_eq!(
+                fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+                head_v1
+            );
+            drop(guard);
+
+            // Attempt 3: fault cleared -> confirms store_blob durable strictly before HEAD rename/sync.
+            fsync_fault::clear_log();
+            commit_admitted(
+                &ws,
+                &cand_safe,
+                &admitted_v2,
+                Some((
+                    &verified.baseline.world_hash,
+                    &verified.baseline.law_hash,
+                    &head_v1,
+                )),
+            )
+            .unwrap();
+            let log = fsync_fault::take_log();
+            let pos_blob = log
+                .iter()
+                .position(|x| x == "store_blob")
+                .expect("expected store_blob fsync");
+            let pos_head = log
+                .iter()
+                .position(|x| x == "write_atomic:HEAD")
+                .expect("expected write_atomic:HEAD fsync");
+            assert!(pos_blob < pos_head, "blob sync must precede HEAD publish");
+            assert_eq!(
+                load_verified_baseline(&ws)
+                    .unwrap()
+                    .3
+                    .baseline
+                    .head
+                    .node_hash,
+                head_v2
+            );
+        }
+
+        // Part 2: store subdir fsync failure + retry (.lenrek and objects) must block HEAD until durable.
+        for (tag, created_rel) in [
+            ("ensure_subdir:.lenrek", ".lenrek"),
+            ("ensure_subdir:objects", ".lenrek/objects"),
+        ] {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            fs::write(ws.join("lenrek.toml"), TEST_TOML).unwrap();
+            fs::write(ws.join("a.txt"), "v1\n").unwrap();
+            let (ws_dir, u0, law0) = scan_workspace(&ws).unwrap();
+            let auth = authorize_world_law(&law0, &law0).unwrap();
+            let genesis = admit_genesis(&u0, &auth, test_metrics(), None).unwrap();
+
+            let guard = fsync_fault::arm(tag, 2);
+            let e1 = commit_admitted(&ws, &ws_dir, &genesis, None).unwrap_err();
+            assert!(matches!(e1, LenrekError::Io(ref m) if m.contains(tag)));
+            assert!(ws.join(created_rel).is_dir());
+            assert!(!ws.join(".lenrek/HEAD").exists());
+
+            // Retry with Errno::EXIST must STILL fsync and reject while fault persists.
+            let e2 = commit_admitted(&ws, &ws_dir, &genesis, None).unwrap_err();
+            assert!(matches!(e2, LenrekError::Io(ref m) if m.contains(tag)));
+            assert!(!ws.join(".lenrek/HEAD").exists());
+            drop(guard);
+
+            // Attempt 3: fault cleared -> ensure_subdir, store_blob, and node json sync all precede HEAD.
+            fsync_fault::clear_log();
+            commit_admitted(&ws, &ws_dir, &genesis, None).unwrap();
+            let log = fsync_fault::take_log();
+            let pos_dir = log
+                .iter()
+                .position(|x| x == tag)
+                .unwrap_or_else(|| panic!("missing {tag} in log: {log:?}"));
+            let pos_blob = log
+                .iter()
+                .position(|x| x == "store_blob")
+                .expect("missing store_blob in log");
+            let node_tag = format!("write_atomic:{}.json", genesis.node.node_hash);
+            let pos_node = log
+                .iter()
+                .position(|x| x == &node_tag)
+                .expect("missing node write_atomic in log");
+            let pos_head = log
+                .iter()
+                .position(|x| x == "write_atomic:HEAD")
+                .expect("missing HEAD write_atomic in log");
+            assert!(pos_dir < pos_head && pos_blob < pos_head && pos_node < pos_head);
+            assert_eq!(
+                load_verified_baseline(&ws)
+                    .unwrap()
+                    .3
+                    .baseline
+                    .head
+                    .node_hash,
+                genesis.node.node_hash
+            );
+        }
+    }
 }
