@@ -2571,3 +2571,298 @@ fn t3_genesis_cas_rejects_concurrent_mutations_without_writing_head() {
     );
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
+
+fn spawn_revert_until_prompt(
+    ws: &Path,
+    cache: &Path,
+    home: &Path,
+) -> (std::process::Child, std::process::ChildStderr, Vec<u8>) {
+    let mut child = Command::new(bin())
+        .arg("revert")
+        .current_dir(ws)
+        .env("XDG_RUNTIME_DIR", cache)
+        .env("XDG_CACHE_HOME", cache)
+        .env("HOME", home)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut stderr_pipe = child.stderr.take().unwrap();
+    let needle = b"[y/N]: ";
+    let mut err_buf = Vec::new();
+    let mut chunk = [0u8; 256];
+    while !err_buf.windows(needle.len()).any(|w| w == needle) {
+        let n = stderr_pipe.read(&mut chunk).unwrap();
+        assert!(
+            n > 0,
+            "revert exited before prompt: {}",
+            String::from_utf8_lossy(&err_buf)
+        );
+        err_buf.extend_from_slice(&chunk[..n]);
+    }
+    (child, stderr_pipe, err_buf)
+}
+
+fn finish_revert_prompt(
+    mut child: std::process::Child,
+    mut stderr_pipe: std::process::ChildStderr,
+    mut err_buf: Vec<u8>,
+) -> (Option<i32>, String) {
+    {
+        let mut sin = child.stdin.take().unwrap();
+        sin.write_all(b"y\n").unwrap();
+    }
+    let st = child.wait().unwrap();
+    stderr_pipe.read_to_end(&mut err_buf).unwrap();
+    (st.code(), String::from_utf8_lossy(&err_buf).into_owned())
+}
+
+#[test]
+fn t3_revert_toctou_unlocks_for_confirm_and_rejects_stale_confirmation() {
+    let base_toml = "[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+
+    // 1. Concurrent HEAD change while revert waits at prompt:
+    //    proves LOCK_EX is NOT held during confirm AND stale confirmation is rejected before WAL.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &[
+                    "run",
+                    "--collapse",
+                    "ask",
+                    "--",
+                    "sh",
+                    "-c",
+                    "echo v2 > a.txt"
+                ],
+                Some("y\n")
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let (child, stderr_pipe, err_buf) = spawn_revert_until_prompt(&ws, &cache, &home);
+        let prompt_str = String::from_utf8_lossy(&err_buf).into_owned();
+        assert!(
+            prompt_str.contains(&format!("Revert HEAD {} ->", &head_v2[..12])),
+            "{prompt_str}"
+        );
+
+        // Concurrent writer MUST succeed because LOCK_EX was released before prompt!
+        let r3 = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--collapse",
+                "ask",
+                "--",
+                "sh",
+                "-c",
+                "echo v3 > a.txt",
+            ],
+            Some("y\n"),
+        );
+        assert_eq!(
+            r3.status.code(),
+            Some(0),
+            "LOCK_EX must not block writers during confirm"
+        );
+        let head_v3 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(head_v2, head_v3);
+
+        let (code, err) = finish_revert_prompt(child, stderr_pipe, err_buf);
+        assert_eq!(code, Some(1), "stale revert must reject: {err}");
+        assert!(err.contains("re-run `lenrek revert` to confirm"), "{err}");
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v3
+        );
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v3\n");
+        assert!(!ws.join(".lenrek/WAL").exists());
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+    }
+
+    // 2. LawStep ignored-file collision during `[y/N]` (A07): edit to ignored file must NOT be clobbered.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        fs::write(ws.join("secret.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_lenrek(
+                &ws, &cache, &home,
+                &["amend", "--", "sh", "-c", "printf '[law]\\nignore_names = [\"secret.txt\"]\\n[[invariant]]\\nname = \"ok\"\\ncmd = [\"true\"]\\nweight = 1\\n' > lenrek.toml"],
+                Some("y\n"),
+            ).status.code(),
+            Some(0)
+        );
+        let head_amend = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let (child, stderr_pipe, err_buf) = spawn_revert_until_prompt(&ws, &cache, &home);
+        fs::write(ws.join("secret.txt"), "PRECIOUS_USER_EDIT\n").unwrap();
+
+        let (code, err) = finish_revert_prompt(child, stderr_pipe, err_buf);
+        assert_eq!(
+            code,
+            Some(1),
+            "LawStep ignored-file TOCTOU must reject: {err}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("secret.txt")).unwrap(),
+            "PRECIOUS_USER_EDIT\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_amend
+        );
+        assert!(!ws.join(".lenrek/WAL").exists());
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+    }
+
+    // 3. External edit to tracked file during `[y/N]`: must reject before WAL and leave HEAD unchanged.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(base_toml);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        fs::write(ws.join("other.txt"), "o1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &[
+                    "run",
+                    "--collapse",
+                    "ask",
+                    "--",
+                    "sh",
+                    "-c",
+                    "echo v2 > a.txt"
+                ],
+                Some("y\n")
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let (child, stderr_pipe, err_buf) = spawn_revert_until_prompt(&ws, &cache, &home);
+        fs::write(ws.join("other.txt"), "external_edit\n").unwrap();
+
+        let (code, err) = finish_revert_prompt(child, stderr_pipe, err_buf);
+        assert_eq!(code, Some(1), "external tracked edit must reject: {err}");
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v2
+        );
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v2\n");
+        assert_eq!(
+            fs::read_to_string(ws.join("other.txt")).unwrap(),
+            "external_edit\n"
+        );
+        assert!(!ws.join(".lenrek/WAL").exists());
+    }
+
+    // 4. Dry-run zero-write preservation (chmod 0500 .lenrek) + keep-ignored preservation on clean revert.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(
+            "[law]\nignore_names = [\"ign.txt\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n",
+        );
+        fs::write(ws.join("ign.txt"), "keep_me\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &[
+                    "amend",
+                    "--",
+                    "sh",
+                    "-c",
+                    &format!("printf '{base_toml}' > lenrek.toml")
+                ],
+                Some("y\n")
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+
+        let store_dir = ws.join(".lenrek");
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let dry = run_lenrek(&ws, &cache, &home, &["revert", "--collapse", "never"], None);
+        fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(
+            dry.status.code(),
+            Some(0),
+            "dry-run revert must remain zero-write"
+        );
+
+        let clean = run_lenrek(&ws, &cache, &home, &["revert"], Some("y\n"));
+        assert_eq!(clean.status.code(), Some(0));
+        assert_eq!(fs::read_to_string(ws.join("ign.txt")).unwrap(), "keep_me\n");
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+    }
+}

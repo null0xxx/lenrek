@@ -538,6 +538,38 @@ fn validate_revert_plan(
     Ok((parent_id.to_string(), inv, target_law))
 }
 
+fn load_and_validate_revert(
+    ws_path: &Path,
+    ws: &SafeDir,
+    store: &SafeDir,
+    objs: &SafeDir,
+    nodes_dir: &SafeDir,
+) -> Result<(
+    crate::kernel::VerifiedBaseline,
+    String,
+    Delta,
+    Option<LawConfig>,
+)> {
+    let (_, live_u, live_law) = scan_workspace(ws_path)?;
+    let chain = walk_chronological(store, nodes_dir)?;
+    let verified = verify_chain(
+        &chain,
+        |s| objs.verify_blob_file(s),
+        |s| objs.read_file_bytes(s),
+        parse_law_toml,
+        &live_u,
+        &live_law,
+    )?;
+    let (parent_id, inv, target_law) = validate_revert_plan(
+        ws,
+        objs,
+        &verified.baseline.tree,
+        &verified.baseline.law,
+        &verified.baseline.head,
+    )?;
+    Ok((verified.baseline, parent_id, inv, target_law))
+}
+
 pub fn revert_head(
     ws_path: &Path,
     dry_run: bool,
@@ -557,24 +589,37 @@ pub fn revert_head(
 
     let ws = SafeDir::open_root(ws_path)?;
     let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
-    let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
-
-    let (_, live_u, live_law) = scan_workspace(ws_path)?;
-    let chain = walk_chronological(&store, &nodes_dir)?;
-    let verified = verify_chain(
-        &chain,
-        |s| objs.verify_blob_file(s),
-        |s| objs.read_file_bytes(s),
-        parse_law_toml,
-        &live_u,
-        &live_law,
-    )?;
-    let head = verified.baseline.head;
-    let (parent_id, inv, target_law) = validate_revert_plan(&ws, &objs, &live_u, &live_law, &head)?;
-    if !confirm(&head) {
+    let (expected_head, expected_parent, expected_w, expected_l) = {
+        let lock = lock_exclusive(&store.fd, "LOCK")?;
+        recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
+        let (base, parent_id, _, _) =
+            load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
+        (base.head, parent_id, base.world_hash, base.law_hash)
+    };
+    if !confirm(&expected_head) {
         return Err(LenrekError::Rejected("revert declined".into()));
     }
+
+    let lock = lock_exclusive(&store.fd, "LOCK")?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
+    if read_head_from_store(&store)?.as_deref() != Some(expected_head.node_hash.as_str()) {
+        return Err(LenrekError::Rejected(
+            "revert preconditions changed during confirmation (HEAD changed); re-run `lenrek revert` to confirm".into(),
+        ));
+    }
+    let (base, parent_id, inv, target_law) =
+        load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
+    if base.head.node_hash != expected_head.node_hash
+        || parent_id != expected_parent
+        || base.world_hash != expected_w
+        || base.law_hash != expected_l
+    {
+        return Err(LenrekError::Rejected(
+            "revert preconditions changed during confirmation; re-run `lenrek revert` to confirm"
+                .into(),
+        ));
+    }
+    let head = base.head;
 
     let wal = WalEntry {
         target_head: Some(parent_id.clone()),

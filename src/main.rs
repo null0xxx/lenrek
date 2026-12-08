@@ -1025,7 +1025,11 @@ fn cmd_revert(args: &[String]) -> Result<()> {
         if h.delta.len() > 40 {
             eprintln!("  ... ({} more files)", h.delta.len() - 40);
         }
-        confirm_tty(&format!("Revert HEAD {}?", &h.node_hash[..12]))
+        confirm_tty(&format!(
+            "Revert HEAD {} -> {}?",
+            &h.node_hash[..12],
+            h.parent.as_deref().map_or("none", |p| &p[..12])
+        ))
     })?;
     if dry_run {
         println!("DRY-RUN REVERT {}", &rev.node_hash[..12]);
