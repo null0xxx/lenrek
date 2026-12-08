@@ -12,7 +12,7 @@ use lenrek::store::{
 };
 use std::fs;
 use std::io::{Read, Write};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use tempfile::TempDir;
@@ -3358,12 +3358,87 @@ fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
     }
 }
 
+fn wait_for_flock_waiter(
+    child: &mut std::process::Child,
+    lock_ino: u64,
+    access: &str,
+    timeout: std::time::Duration,
+) {
+    let pid_str = child.id().to_string();
+    let ino_suffix = format!(":{lock_ino}");
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            panic!(
+                "child pid {pid_str} exited early ({status}) before waiting on {access} flock inode {lock_ino}"
+            );
+        }
+        let locks = fs::read_to_string("/proc/locks").expect("read /proc/locks");
+        let is_waiting = locks.lines().any(|line| {
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            parts.len() >= 7
+                && parts[1] == "->"
+                && parts[2] == "FLOCK"
+                && parts[4] == access
+                && parts[5] == pid_str
+                && parts[6].ends_with(&ino_suffix)
+        });
+        if is_waiting {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "child pid {pid_str} exited unexpectedly while queued on {access} flock"
+            );
+            return;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!(
+                "timed out waiting for pid {pid_str} to block on {access} flock inode {lock_ino}; /proc/locks:\n{locks}"
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn has_active_flock(lock_ino: u64) -> bool {
+    let ino_suffix = format!(":{lock_ino}");
+    let locks = fs::read_to_string("/proc/locks").expect("read /proc/locks");
+    locks.lines().any(|line| {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        parts.len() >= 6 && parts[1] == "FLOCK" && parts[5].ends_with(&ino_suffix)
+    })
+}
+
+fn wait_for_child_with_timeout(
+    mut child: std::process::Child,
+    timeout: std::time::Duration,
+) -> Output {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        if child.try_wait().unwrap().is_some() {
+            return child.wait_with_output().unwrap();
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "timed out waiting for child process; stdout={} stderr={}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
 #[test]
 fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
     let base_toml = "[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let guard_timeout = std::time::Duration::from_secs(10);
 
-    // 1. Writer LOCK_EX blocks both `lenrek verify` and `verify.py` before their first scan (no torn read),
-    //    and reader LOCK_SH blocks a concurrent `lenrek run` writer until released.
+    // 1. Writer LOCK_EX blocks both `lenrek verify` and `verify.py` at flock(LOCK_SH) before scanning
+    //    (observed via /proc/locks wait queue), and reader LOCK_SH blocks `lenrek run` at flock(LOCK_EX).
     {
         let (_tmp, ws, cache, home) = setup_ws(base_toml);
         fs::write(ws.join("a.txt"), "v1\n").unwrap();
@@ -3377,6 +3452,7 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             .unwrap()
             .trim()
             .to_string();
+        let lock_ino = fs::metadata(ws.join(".lenrek/LOCK")).unwrap().ino();
 
         let store = SafeDir::open_root(&ws)
             .unwrap()
@@ -3408,23 +3484,19 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             .spawn()
             .expect("spawn verify.py");
 
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        assert!(
-            rust_reader.try_wait().unwrap().is_none(),
-            "lenrek verify must block on LOCK_SH while writer holds LOCK_EX"
-        );
-        assert!(
-            py_reader.try_wait().unwrap().is_none(),
-            "verify.py must block on LOCK_SH while writer holds LOCK_EX"
-        );
+        // Observe in kernel /proc/locks that BOTH readers reached flock(LOCK_SH) and are queued on LOCK_EX.
+        wait_for_flock_waiter(&mut rust_reader, lock_ino, "READ", guard_timeout);
+        wait_for_flock_waiter(&mut py_reader, lock_ino, "READ", guard_timeout);
+        assert!(rust_reader.try_wait().unwrap().is_none());
+        assert!(py_reader.try_wait().unwrap().is_none());
 
-        // Finish write cleanly and release LOCK_EX -> both readers observe clean snapshot.
+        // Finish write cleanly and release LOCK_EX -> both readers unblock and observe the clean snapshot.
         fs::remove_file(ws.join(".lenrek/WAL")).unwrap();
         fs::write(ws.join("a.txt"), "v1\n").unwrap();
         drop(writer_lock);
 
-        let r_out = rust_reader.wait_with_output().unwrap();
-        let p_out = py_reader.wait_with_output().unwrap();
+        let r_out = wait_for_child_with_timeout(rust_reader, guard_timeout);
+        let p_out = wait_for_child_with_timeout(py_reader, guard_timeout);
         assert_eq!(
             r_out.status.code(),
             Some(0),
@@ -3441,7 +3513,7 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
         assert!(String::from_utf8_lossy(&r_out.stdout).contains(&expected_banner));
         assert!(String::from_utf8_lossy(&p_out.stdout).contains(&expected_banner));
 
-        // Reverse direction: reader holding LOCK_SH blocks concurrent writer (`lenrek run`) until released.
+        // Reverse direction: reader holding LOCK_SH blocks concurrent writer (`lenrek run`) at flock(LOCK_EX).
         let reader_lock = lock_shared_existing(&store, "LOCK")
             .unwrap()
             .expect("LOCK must exist");
@@ -3463,15 +3535,18 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             .write_all(b"y\n")
             .unwrap();
 
-        std::thread::sleep(std::time::Duration::from_millis(80));
-        assert!(
-            writer_child.try_wait().unwrap().is_none(),
-            "writer must wait while reader holds LOCK_SH"
-        );
+        wait_for_flock_waiter(&mut writer_child, lock_ino, "WRITE", guard_timeout);
+        assert!(writer_child.try_wait().unwrap().is_none());
         assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v1\n");
+        assert!(!ws.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_dir(ws.join(".lenrek/tmp")).unwrap().count(),
+            0,
+            "writer must not advance to shadow/staging while blocked on LOCK_SH"
+        );
 
         drop(reader_lock);
-        let w_out = writer_child.wait_with_output().unwrap();
+        let w_out = wait_for_child_with_timeout(writer_child, guard_timeout);
         assert_eq!(
             w_out.status.code(),
             Some(0),
@@ -3514,6 +3589,7 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             .unwrap()
             .trim()
             .to_string();
+        let lock_ino = fs::metadata(ws.join(".lenrek/LOCK")).unwrap().ino();
 
         // Arm the probe gate and spawn `lenrek verify --replay`.
         fs::write(&hold_f, "1").unwrap();
@@ -3529,7 +3605,7 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             .spawn()
             .expect("spawn verify --replay");
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + guard_timeout;
         while !started_f.exists() {
             assert!(
                 std::time::Instant::now() < deadline,
@@ -3538,7 +3614,12 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
 
-        // Disarm gate for the concurrent writer, then commit v2 WHILE verify --replay is inside probes!
+        // Verify in /proc/locks that LOCK_SH is ALREADY released before probes execute,
+        // and confirm a concurrent `lenrek run` writer commits v2 without blocking.
+        assert!(
+            !has_active_flock(lock_ino),
+            "verify --replay must release LOCK_SH before running probes"
+        );
         fs::remove_file(&hold_f).unwrap();
         let run_out = run_lenrek(
             &ws,
@@ -3561,7 +3642,7 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
 
         // Release replay probe and verify it completed against the verified v1 snapshot.
         fs::write(&release_f, "1").unwrap();
-        let replay_out = replay_child.wait_with_output().unwrap();
+        let replay_out = wait_for_child_with_timeout(replay_child, guard_timeout);
         assert_eq!(
             replay_out.status.code(),
             Some(0),
