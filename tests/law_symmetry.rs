@@ -1488,3 +1488,107 @@ fn redteam_ticket2_actor_isolated_from_probe_allowlists() {
     );
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
+
+#[test]
+fn redteam_ticket3_ansi_safe_confirmation_previews() {
+    let (_tmp, ws, cache, home) = setup_ws(
+        "[law]\nprotect = [\"tests\"]\n\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n",
+    );
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::write(ws.join("tests/spec.rs"), "fn check() { assert!(true); }\n").unwrap();
+    fs::write(ws.join("src.txt"), "clean\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Attack 3A: amend protected-file poisoning with embedded ANSI escape spoofing
+    let amend_poison = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "amend",
+            "--",
+            "sh",
+            "-c",
+            "printf 'fn check() { /* \\033[2J\\033[H */ return; }\\n' > tests/spec.rs",
+        ],
+        Some("n\n"),
+    );
+    assert_eq!(amend_poison.status.code(), Some(1));
+    let amend_err = String::from_utf8_lossy(&amend_poison.stderr);
+    assert!(amend_err.contains("tests/spec.rs"), "{amend_err}");
+    assert!(amend_err.contains("return;"), "{amend_err}");
+    assert!(amend_err.contains("\\x1b"), "{amend_err}");
+    assert!(!amend_err.contains('\x1b'), "raw ESC leaked: {amend_err}");
+    assert_eq!(
+        fs::read_to_string(ws.join("tests/spec.rs")).unwrap(),
+        "fn check() { assert!(true); }\n"
+    );
+
+    // Attack 3B: 0 -> 0 silent backdoor with ANSI escape in WorldStep
+    let run_backdoor = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--",
+            "sh",
+            "-c",
+            "printf 'BACKDOOR_\\033[31mPAYLOAD\\n' >> src.txt",
+        ],
+        Some("n\n"),
+    );
+    assert_eq!(run_backdoor.status.code(), Some(1));
+    let run_err = String::from_utf8_lossy(&run_backdoor.stderr);
+    assert!(run_err.contains("src.txt"), "{run_err}");
+    assert!(run_err.contains("BACKDOOR_"), "{run_err}");
+    assert!(run_err.contains("PAYLOAD"), "{run_err}");
+    assert!(run_err.contains("\\x1b"), "{run_err}");
+    assert!(!run_err.contains('\x1b'), "raw ESC leaked: {run_err}");
+    let prompt_pos = run_err.find("Commit WorldStep").unwrap();
+    let payload_pos = run_err.find("PAYLOAD").unwrap();
+    assert!(
+        payload_pos < prompt_pos,
+        "diff printed after prompt: {run_err}"
+    );
+    assert_eq!(fs::read_to_string(ws.join("src.txt")).unwrap(), "clean\n");
+
+    // Attack 3C: revert confirmation preview before prompt
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--", "sh", "-c", "echo hi > added.txt"],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let rev = run_lenrek(&ws, &cache, &home, &["revert"], Some("n\n"));
+    assert_eq!(rev.status.code(), Some(1));
+    let rev_err = String::from_utf8_lossy(&rev.stderr);
+    assert!(rev_err.contains("added.txt"), "{rev_err}");
+    assert!(rev_err.contains("World"), "{rev_err}");
+    assert!(rev_err.find("added.txt").unwrap() < rev_err.find("Revert HEAD").unwrap());
+    assert!(ws.join("added.txt").exists());
+
+    // Attack 3D: init ANSI/C1 CSI sanitization (TOML allows UTF-8 C1 CSI \u{009b} in comments)
+    let (_tmp_i, wsi, ci, hi) = setup_ws(
+        "# spoof \u{009b}2J\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n",
+    );
+    let init_spoof = run_lenrek(&wsi, &ci, &hi, &["init"], Some("n\n"));
+    assert_eq!(init_spoof.status.code(), Some(1));
+    let init_err = String::from_utf8_lossy(&init_spoof.stderr);
+    assert!(init_err.contains("\\x9b"), "{init_err}");
+    assert!(
+        !init_err.contains('\u{009b}'),
+        "raw C1 CSI leaked: {init_err}"
+    );
+}

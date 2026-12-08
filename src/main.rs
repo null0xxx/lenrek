@@ -2,10 +2,10 @@
 
 use lenrek::fs::{BlobSource, SafeDir, materialize_tree};
 use lenrek::kernel::{
-    CONFIG_FILE, CollapseMode, Entry, LenrekError, ProofNode, Result, STORE_DIR, WorldOutcome,
-    admit_genesis, admit_law_step, admit_world_step, authorize_law_amend, authorize_world_law,
-    check_law_orthogonality, check_world_orthogonality, diff, hash_blob, hash_law, hash_world,
-    project,
+    CONFIG_FILE, CollapseMode, DeltaEntry, Entry, LenrekError, ProofNode, Result, STORE_DIR,
+    WorldOutcome, admit_genesis, admit_law_step, admit_world_step, authorize_law_amend,
+    authorize_world_law, check_law_orthogonality, check_world_orthogonality, diff, hash_blob,
+    hash_law, hash_world, project,
 };
 use lenrek::sandbox::{self, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
@@ -50,6 +50,147 @@ name = \"check\"
 cmd = [\"true\"]
 weight = 10
 ";
+
+const MAX_PREVIEW_FILE_BYTES: usize = 64 * 1024;
+const MAX_PREVIEW_LINES_PER_FILE: usize = 80;
+const MAX_PREVIEW_LINES_TOTAL: usize = 400;
+
+fn sanitize_terminal(s: &str, keep_newlines: bool) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        if c.is_control() && c != '\t' && !(keep_newlines && c == '\n') {
+            let code = u32::from(c);
+            if code <= 0xff {
+                out.push_str(&format!("\\x{code:02x}"));
+            } else {
+                out.push_str(&format!("\\u{{{code:04x}}}"));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn sanitize_terminal_str(s: &str) -> String {
+    sanitize_terminal(s, true)
+}
+
+fn sanitize_terminal_line(s: &str) -> String {
+    sanitize_terminal(s, false)
+}
+
+fn read_entry_bytes(src: &BlobSource<'_>, entry: &Entry, path: &str) -> Result<Option<Vec<u8>>> {
+    match entry {
+        Entry::File { sha256, .. } => match src {
+            BlobSource::Cas(objs) => Ok(Some(objs.read_file_bytes(sha256)?)),
+            BlobSource::Dir(dir) => Ok(Some(dir.read_file_bytes(path)?)),
+        },
+        Entry::Symlink { .. } => Ok(None),
+    }
+}
+
+fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) {
+    let old_lines: Vec<&str> = old_s.lines().collect();
+    let new_lines: Vec<&str> = new_s.lines().collect();
+    let mut pref = 0usize;
+    while pref < old_lines.len() && pref < new_lines.len() && old_lines[pref] == new_lines[pref] {
+        pref += 1;
+    }
+    let mut suff = 0usize;
+    while suff < old_lines.len().saturating_sub(pref)
+        && suff < new_lines.len().saturating_sub(pref)
+        && old_lines[old_lines.len() - 1 - suff] == new_lines[new_lines.len() - 1 - suff]
+    {
+        suff += 1;
+    }
+    let removed = &old_lines[pref..old_lines.len() - suff];
+    let added = &new_lines[pref..new_lines.len() - suff];
+    let mut file_lines = 0usize;
+    for (prefix, slice) in [("-", removed), ("+", added)] {
+        for line in slice {
+            if file_lines >= MAX_PREVIEW_LINES_PER_FILE || *budget == 0 {
+                eprintln!("  ... (preview truncated)");
+                return;
+            }
+            eprintln!("  {prefix} {}", sanitize_terminal_line(line));
+            file_lines += 1;
+            *budget -= 1;
+        }
+    }
+}
+
+fn print_delta_preview(
+    delta: &[DeltaEntry],
+    old_src: &BlobSource<'_>,
+    new_src: &BlobSource<'_>,
+) -> Result<()> {
+    let mut budget = MAX_PREVIEW_LINES_TOTAL;
+    for d in delta {
+        let tag = match (&d.old, &d.new) {
+            (None, Some(_)) => "+",
+            (Some(_), None) => "-",
+            _ => "~",
+        };
+        eprintln!("  delta {tag} {}", sanitize_terminal_line(&d.path));
+        if budget == 0 {
+            continue;
+        }
+        match (&d.old, &d.new) {
+            (Some(Entry::File { exec: e1, .. }), Some(Entry::File { exec: e2, .. }))
+                if e1 != e2 =>
+            {
+                let m1 = if *e1 { "0755" } else { "0644" };
+                let m2 = if *e2 { "0755" } else { "0644" };
+                eprintln!("  mode {m1} -> {m2}");
+            }
+            _ => {}
+        }
+        if let Some(Entry::Symlink { target }) = &d.old {
+            eprintln!("  - symlink -> {}", sanitize_terminal_line(target));
+            budget = budget.saturating_sub(1);
+        }
+        if let Some(Entry::Symlink { target }) = &d.new {
+            eprintln!("  + symlink -> {}", sanitize_terminal_line(target));
+            budget = budget.saturating_sub(1);
+        }
+        let old_b = match &d.old {
+            Some(e @ Entry::File { .. }) => read_entry_bytes(old_src, e, &d.path)?,
+            _ => Some(Vec::new()),
+        };
+        let new_b = match &d.new {
+            Some(e @ Entry::File { .. }) => read_entry_bytes(new_src, e, &d.path)?,
+            _ => Some(Vec::new()),
+        };
+        if let (Some(ob), Some(nb)) = (old_b, new_b) {
+            if ob.is_empty() && nb.is_empty() {
+                continue;
+            }
+            if ob.len() <= MAX_PREVIEW_FILE_BYTES
+                && nb.len() <= MAX_PREVIEW_FILE_BYTES
+                && let (Ok(os), Ok(ns)) = (std::str::from_utf8(&ob), std::str::from_utf8(&nb))
+            {
+                print_line_diff(os, ns, &mut budget);
+            } else {
+                let oh = match &d.old {
+                    Some(Entry::File { sha256, .. }) => &sha256[..12],
+                    _ => "none",
+                };
+                let nh = match &d.new {
+                    Some(Entry::File { sha256, .. }) => &sha256[..12],
+                    _ => "none",
+                };
+                eprintln!(
+                    "  binary/large: {}B ({oh}) -> {}B ({nh})",
+                    ob.len(),
+                    nb.len()
+                );
+                budget = budget.saturating_sub(1);
+            }
+        }
+    }
+    Ok(())
+}
 
 fn confirm_tty(prompt: &str) -> bool {
     eprint!("{prompt} [y/N]: ");
@@ -108,7 +249,10 @@ fn cmd_init(args: &[String]) -> Result<()> {
             "{CONFIG_FILE} modified during init"
         )));
     }
-    eprintln!("=== {CONFIG_FILE} ===\n{raw_cfg}===================");
+    eprintln!(
+        "=== {CONFIG_FILE} ===\n{}===================",
+        sanitize_terminal_str(raw_cfg)
+    );
     let confirmed = confirm_tty("Execute genesis invariants under this Law?");
     let auth = authorize_law_amend(&spec, confirmed)?;
     let rep = run_probes(&ws, &BlobSource::Dir(&ws_dir), &u0, &auth, false)?;
@@ -255,6 +399,11 @@ fn cmd_run(args: &[String]) -> Result<()> {
         rep2.metrics,
         col,
         || {
+            let _ = print_delta_preview(
+                &d_pre,
+                &BlobSource::Cas(&objs),
+                &BlobSource::Dir(&actor_dir),
+            );
             confirm_tty(&format!(
                 "Commit WorldStep (E {e_before} -> {e_after}, {} files)?",
                 d_pre.len()
@@ -389,19 +538,11 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let delta = diff(&base.tree, &u2);
 
     check_law_orthogonality(&delta, &base.law.law, &spec2.law)?;
-    if base.tree.get(CONFIG_FILE) != u2.get(CONFIG_FILE) {
-        let old_cfg = String::from_utf8_lossy(&ws_dir.read_file_bytes(CONFIG_FILE)?).into_owned();
-        let new_cfg = String::from_utf8_lossy(&cfg2_bytes).into_owned();
-        eprintln!("--- old {CONFIG_FILE}\n{old_cfg}+++ new {CONFIG_FILE}\n{new_cfg}");
-    }
-    for d in &delta {
-        let tag = match (&d.old, &d.new) {
-            (None, Some(_)) => "+",
-            (Some(_), None) => "-",
-            _ => "~",
-        };
-        eprintln!("  law-delta {tag} {}", d.path);
-    }
+    print_delta_preview(
+        &delta,
+        &BlobSource::Cas(&objs),
+        &BlobSource::Dir(&actor_dir),
+    )?;
 
     // Typestate invariant: authorize_law_amend requires confirmation EVEN when col == CollapseMode::Never!
     let confirmed = confirm_tty("Execute invariants under amended Law?");
@@ -619,6 +760,23 @@ fn cmd_revert(args: &[String]) -> Result<()> {
     }
     let ws = PathBuf::from(".");
     let rev = revert_head(&ws, dry_run, |h| {
+        eprintln!(
+            "  revert {:?} {} -> {}",
+            h.kind,
+            &h.node_hash[..12],
+            h.parent.as_deref().map_or("none", |p| &p[..12])
+        );
+        for d in h.delta.iter().take(40) {
+            let tag = match (&d.old, &d.new) {
+                (None, Some(_)) => "-",
+                (Some(_), None) => "+",
+                _ => "~",
+            };
+            eprintln!("  revert {tag} {}", sanitize_terminal_line(&d.path));
+        }
+        if h.delta.len() > 40 {
+            eprintln!("  ... ({} more files)", h.delta.len() - 40);
+        }
         confirm_tty(&format!("Revert HEAD {}?", &h.node_hash[..12]))
     })?;
     if dry_run {
