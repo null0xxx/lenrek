@@ -2,10 +2,14 @@
 
 use lenrek::fs::{SafeDir, write_atomic_fsync};
 use lenrek::kernel::{
-    Confirmation, DeltaEntry, Entry, LawConfig, LenrekError, Metrics, ProofNode, SCHEMA_VERSION,
-    StepKind, Tree, admit_genesis, authorize_law_amend, hash_blob, hash_law, hash_world, project,
+    CollapseMode, Confirmation, DeltaEntry, Entry, LawConfig, LenrekError, Metrics, ProofNode,
+    SCHEMA_VERSION, StepKind, Tree, WorldOutcome, admit_genesis, admit_world_step,
+    authorize_law_amend, authorize_world_law, hash_blob, hash_law, hash_world, project,
 };
-use lenrek::store::{WalEntry, commit_admitted, recover_wal_if_present, scan_workspace};
+use lenrek::store::{
+    WalEntry, commit_admitted, load_node, load_verified_baseline, recover_wal_if_present,
+    scan_workspace,
+};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
@@ -2864,5 +2868,492 @@ fn t3_revert_toctou_unlocks_for_confirm_and_rejects_stale_confirmation() {
             Some(0)
         );
         assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+    }
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target);
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                let _ = fs::set_permissions(&target, meta.permissions());
+            }
+        } else if ty.is_symlink() {
+            let link_target = fs::read_link(entry.path()).unwrap();
+            std::os::unix::fs::symlink(link_target, &target).unwrap();
+        } else {
+            if let Ok(m) = fs::symlink_metadata(&target) {
+                let mut p = m.permissions();
+                p.set_mode(0o644);
+                let _ = fs::set_permissions(&target, p);
+            }
+            fs::copy(entry.path(), &target).unwrap();
+            if let Ok(meta) = fs::symlink_metadata(entry.path()) {
+                let _ = fs::set_permissions(&target, meta.permissions());
+            }
+        }
+    }
+}
+
+#[test]
+fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
+    let toml_v1 = "[law]\nignore_names = [\"ign.txt\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let toml_v3 = "[law]\nignore_names = [\"ign.txt\", \"extra_ign.txt\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+
+    let (base_tmp, ws, cache, home) = setup_ws(toml_v1);
+    fs::write(ws.join("ign.txt"), "keep_v1\n").unwrap();
+    fs::write(ws.join("flip"), "was_file\n").unwrap();
+    fs::write(ws.join("extra_ign.txt"), "tracked_v1\n").unwrap();
+    fs::write(ws.join("a.txt"), "v1\n").unwrap();
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let snap_v1 = base_tmp.path().join("snap_v1");
+    copy_dir_all(&ws, &snap_v1);
+
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--",
+                "sh",
+                "-c",
+                "rm flip && mkdir -p flip deep/sub && printf 'nested\\n' > flip/leaf.txt && chmod 755 flip/leaf.txt && printf 'deep\\n' > deep/sub/file.txt && printf 'v2\\n' > a.txt"
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let nodes_v2 = SafeDir::open_root(&ws)
+        .unwrap()
+        .open_subdir(".lenrek/nodes")
+        .unwrap();
+    let node_v2 = load_node(&nodes_v2, &head_v2).unwrap();
+    let snap_v2 = base_tmp.path().join("snap_v2");
+    copy_dir_all(&ws, &snap_v2);
+
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "amend",
+                "--",
+                "sh",
+                "-c",
+                "printf '[law]\\nignore_names = [\"ign.txt\", \"extra_ign.txt\"]\\n[[invariant]]\\nname = \"ok\"\\ncmd = [\"true\"]\\nweight = 1\\n' > lenrek.toml"
+            ],
+            Some("y\n")
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+    let head_v3 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let nodes_v3 = SafeDir::open_root(&ws)
+        .unwrap()
+        .open_subdir(".lenrek/nodes")
+        .unwrap();
+    let node_v3 = load_node(&nodes_v3, &head_v3).unwrap();
+    let snap_v3 = base_tmp.path().join("snap_v3");
+    copy_dir_all(&ws, &snap_v3);
+    assert_eq!(fs::read_to_string(ws.join("lenrek.toml")).unwrap(), toml_v3);
+
+    let write_wal = |case_ws: &Path, wal: &WalEntry| {
+        let store = SafeDir::open_root(case_ws)
+            .unwrap()
+            .open_subdir(".lenrek")
+            .unwrap();
+        let bytes = serde_json::to_vec_pretty(wal).unwrap();
+        write_atomic_fsync(&store.fd, "WAL", &bytes, 0o600).unwrap();
+    };
+
+    // Case A (F2/F3/F5 + F8 rollback): HEAD == head_v1, active WAL(target = head_v2), partial disk + keep-ignored.
+    {
+        let tmp = TempDir::new().unwrap();
+        let cws = tmp.path().join("ws");
+        copy_dir_all(&snap_v1, &cws);
+        // Copy objects + node_v2 so WAL delta is backed by local store as during real commit.
+        copy_dir_all(
+            &snap_v2.join(".lenrek/objects"),
+            &cws.join(".lenrek/objects"),
+        );
+        copy_dir_all(&snap_v2.join(".lenrek/nodes"), &cws.join(".lenrek/nodes"));
+
+        // Partial mid-apply workspace (F3): dir/file flip halfway done + partial edits + keep-ignored intact.
+        fs::remove_file(cws.join("flip")).unwrap();
+        fs::create_dir_all(cws.join("flip")).unwrap();
+        fs::write(cws.join("flip/leaf.txt"), "nested\n").unwrap();
+        fs::create_dir_all(cws.join("deep/sub")).unwrap();
+        fs::write(cws.join("deep/sub/file.txt"), "deep\n").unwrap();
+        fs::write(cws.join("a.txt"), "partial\n").unwrap();
+
+        let wal = WalEntry {
+            target_head: Some(head_v2.clone()),
+            delta: node_v2.delta.clone(),
+        };
+        write_wal(&cws, &wal);
+
+        let safe = SafeDir::open_root(&cws).unwrap();
+        assert!(recover_wal_if_present(&cws, &safe).unwrap());
+        assert!(!cws.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(cws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v1
+        );
+        assert_eq!(fs::read_to_string(cws.join("flip")).unwrap(), "was_file\n");
+        assert!(!cws.join("deep").exists());
+        assert_eq!(fs::read_to_string(cws.join("a.txt")).unwrap(), "v1\n");
+        assert_eq!(
+            fs::read_to_string(cws.join("ign.txt")).unwrap(),
+            "keep_v1\n"
+        );
+        assert_eq!(
+            run_lenrek(&cws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&cws).status.code(), Some(0));
+
+        // F8: repeated recovery when clean returns Ok(false), and repeated active-WAL rollback is idempotent.
+        assert!(!recover_wal_if_present(&cws, &safe).unwrap());
+        write_wal(&cws, &wal);
+        assert!(recover_wal_if_present(&cws, &safe).unwrap());
+        assert!(!cws.join(".lenrek/WAL").exists());
+        assert_eq!(fs::read_to_string(cws.join("flip")).unwrap(), "was_file\n");
+        assert_eq!(
+            fs::read_to_string(cws.join("ign.txt")).unwrap(),
+            "keep_v1\n"
+        );
+        assert_eq!(run_verify_py(&cws).status.code(), Some(0));
+    }
+
+    // Case B (F6a/F7 + F8 forward replay): HEAD persisted at head_v2, WAL still present (unlink/dir fsync failed).
+    {
+        let tmp = TempDir::new().unwrap();
+        let cws = tmp.path().join("ws");
+        copy_dir_all(&snap_v2, &cws);
+        fs::write(cws.join("a.txt"), "stale_before_replay\n").unwrap();
+        fs::remove_file(cws.join("deep/sub/file.txt")).unwrap();
+        fs::write(cws.join("ign.txt"), "keep_v2\n").unwrap();
+
+        let wal = WalEntry {
+            target_head: Some(head_v2.clone()),
+            delta: node_v2.delta.clone(),
+        };
+        write_wal(&cws, &wal);
+
+        let safe = SafeDir::open_root(&cws).unwrap();
+        assert!(recover_wal_if_present(&cws, &safe).unwrap());
+        assert!(!cws.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(cws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v2
+        );
+        assert_eq!(fs::read_to_string(cws.join("a.txt")).unwrap(), "v2\n");
+        assert_eq!(
+            fs::read_to_string(cws.join("flip/leaf.txt")).unwrap(),
+            "nested\n"
+        );
+        assert_eq!(
+            fs::symlink_metadata(cws.join("flip/leaf.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_to_string(cws.join("deep/sub/file.txt")).unwrap(),
+            "deep\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cws.join("ign.txt")).unwrap(),
+            "keep_v2\n"
+        );
+        assert_eq!(
+            run_lenrek(&cws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&cws).status.code(), Some(0));
+
+        // F8 forward idempotency.
+        assert!(!recover_wal_if_present(&cws, &safe).unwrap());
+        write_wal(&cws, &wal);
+        assert!(recover_wal_if_present(&cws, &safe).unwrap());
+        assert_eq!(
+            fs::read_to_string(cws.join("ign.txt")).unwrap(),
+            "keep_v2\n"
+        );
+        assert_eq!(run_verify_py(&cws).status.code(), Some(0));
+    }
+
+    // Case C (F6b): W is at U_2, HEAD rename dropped (still head_v1), WAL(target = head_v2) -> rolls back to U_1.
+    {
+        let tmp = TempDir::new().unwrap();
+        let cws = tmp.path().join("ws");
+        copy_dir_all(&snap_v2, &cws);
+        fs::write(cws.join(".lenrek/HEAD"), format!("{head_v1}\n")).unwrap();
+        fs::write(cws.join("ign.txt"), "keep_f6b\n").unwrap();
+
+        let wal = WalEntry {
+            target_head: Some(head_v2.clone()),
+            delta: node_v2.delta.clone(),
+        };
+        write_wal(&cws, &wal);
+
+        let safe = SafeDir::open_root(&cws).unwrap();
+        assert!(recover_wal_if_present(&cws, &safe).unwrap());
+        assert!(!cws.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(cws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v1
+        );
+        assert_eq!(fs::read_to_string(cws.join("flip")).unwrap(), "was_file\n");
+        assert!(!cws.join("deep").exists());
+        assert_eq!(fs::read_to_string(cws.join("a.txt")).unwrap(), "v1\n");
+        assert_eq!(
+            fs::read_to_string(cws.join("ign.txt")).unwrap(),
+            "keep_f6b\n"
+        );
+        assert_eq!(
+            run_lenrek(&cws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&cws).status.code(), Some(0));
+    }
+
+    // Case D: keep-ignored across LawStep (head_v2 -> head_v3) in BOTH recovery directions.
+    {
+        // D1: Forward replay (HEAD == head_v3) preserves newly-ignored extra_ign.txt and ign.txt.
+        let tmp_fwd = TempDir::new().unwrap();
+        let cws_fwd = tmp_fwd.path().join("ws");
+        copy_dir_all(&snap_v3, &cws_fwd);
+        fs::write(cws_fwd.join("ign.txt"), "keep_fwd\n").unwrap();
+        fs::write(cws_fwd.join("extra_ign.txt"), "user_kept_ignored\n").unwrap();
+        write_wal(
+            &cws_fwd,
+            &WalEntry {
+                target_head: Some(head_v3.clone()),
+                delta: node_v3.delta.clone(),
+            },
+        );
+        let safe_fwd = SafeDir::open_root(&cws_fwd).unwrap();
+        assert!(recover_wal_if_present(&cws_fwd, &safe_fwd).unwrap());
+        assert_eq!(
+            fs::read_to_string(cws_fwd.join("ign.txt")).unwrap(),
+            "keep_fwd\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cws_fwd.join("extra_ign.txt")).unwrap(),
+            "user_kept_ignored\n"
+        );
+        assert_eq!(
+            run_lenrek(&cws_fwd, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&cws_fwd).status.code(), Some(0));
+
+        // D2: Rollback (HEAD == head_v2) restores newly-unignored extra_ign.txt while leaving ign.txt untouched.
+        let tmp_back = TempDir::new().unwrap();
+        let cws_back = tmp_back.path().join("ws");
+        copy_dir_all(&snap_v2, &cws_back);
+        copy_dir_all(
+            &snap_v3.join(".lenrek/objects"),
+            &cws_back.join(".lenrek/objects"),
+        );
+        copy_dir_all(
+            &snap_v3.join(".lenrek/nodes"),
+            &cws_back.join(".lenrek/nodes"),
+        );
+        fs::write(cws_back.join("lenrek.toml"), toml_v3).unwrap();
+        fs::remove_file(cws_back.join("extra_ign.txt")).unwrap();
+        fs::write(cws_back.join("ign.txt"), "keep_back\n").unwrap();
+        write_wal(
+            &cws_back,
+            &WalEntry {
+                target_head: Some(head_v3.clone()),
+                delta: node_v3.delta.clone(),
+            },
+        );
+        let safe_back = SafeDir::open_root(&cws_back).unwrap();
+        assert!(recover_wal_if_present(&cws_back, &safe_back).unwrap());
+        assert_eq!(
+            fs::read_to_string(cws_back.join(".lenrek/HEAD"))
+                .unwrap()
+                .trim(),
+            head_v2
+        );
+        assert_eq!(
+            fs::read_to_string(cws_back.join("extra_ign.txt")).unwrap(),
+            "tracked_v1\n"
+        );
+        assert_eq!(
+            fs::read_to_string(cws_back.join("ign.txt")).unwrap(),
+            "keep_back\n"
+        );
+        assert_eq!(
+            run_lenrek(&cws_back, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&cws_back).status.code(), Some(0));
+    }
+
+    // Case E: target_head: None guard (no false forward when HEAD missing) + F4 post-apply mismatch rollback.
+    {
+        // E1: target_head: None with missing HEAD must invert delta (not match None == None).
+        let tmp = TempDir::new().unwrap();
+        let cws = tmp.path().join("ws");
+        copy_dir_all(&snap_v1, &cws);
+        fs::remove_file(cws.join(".lenrek/HEAD")).unwrap();
+        fs::write(cws.join("a.txt"), "dirty_v2\n").unwrap();
+        fs::write(cws.join("extra.txt"), "should_be_removed\n").unwrap();
+        fs::write(cws.join("ign.txt"), "keep_none\n").unwrap();
+
+        let (_, u1, _) = scan_workspace(&snap_v1).unwrap();
+        let mut u2 = u1.clone();
+        u2.insert(
+            "extra.txt".into(),
+            Entry::File {
+                sha256: hash_blob(b"should_be_removed\n"),
+                exec: false,
+            },
+        );
+        let entry_a = Entry::File {
+            sha256: hash_blob(b"v1\n"),
+            exec: false,
+        };
+        let entry_dirty = Entry::File {
+            sha256: hash_blob(b"dirty_v2\n"),
+            exec: false,
+        };
+        let wal = WalEntry {
+            target_head: None,
+            delta: vec![
+                DeltaEntry {
+                    path: "a.txt".into(),
+                    old: Some(entry_a),
+                    new: Some(entry_dirty),
+                },
+                DeltaEntry {
+                    path: "extra.txt".into(),
+                    old: None,
+                    new: u2.get("extra.txt").cloned(),
+                },
+            ],
+        };
+        write_wal(&cws, &wal);
+
+        let safe = SafeDir::open_root(&cws).unwrap();
+        assert!(recover_wal_if_present(&cws, &safe).unwrap());
+        assert!(!cws.join(".lenrek/WAL").exists());
+        assert_eq!(fs::read_to_string(cws.join("a.txt")).unwrap(), "v1\n");
+        assert!(!cws.join("extra.txt").exists());
+        assert_eq!(
+            fs::read_to_string(cws.join("ign.txt")).unwrap(),
+            "keep_none\n"
+        );
+
+        // E2: F4 post-commit world mismatch triggers inline rollback and cleans WAL.
+        let tmp_f4 = TempDir::new().unwrap();
+        let cws_f4 = tmp_f4.path().join("ws");
+        copy_dir_all(&snap_v1, &cws_f4);
+        fs::write(cws_f4.join("ign.txt"), "keep_f4\n").unwrap();
+
+        let cand = tmp_f4.path().join("cand");
+        copy_dir_all(&snap_v1, &cand);
+        fs::write(cand.join("a.txt"), "candidate_v2\n").unwrap();
+
+        let (_, _, _, verified) = load_verified_baseline(&cws_f4).unwrap();
+        let (_, u_cand, law_cand) = scan_workspace(&cand).unwrap();
+        let auth = authorize_world_law(&verified.baseline.law, &law_cand).unwrap();
+        let outcome = admit_world_step(
+            &verified.baseline,
+            &u_cand,
+            &auth,
+            Metrics {
+                energy: 0,
+                passed: vec!["ok".into()],
+            },
+            CollapseMode::Ask,
+            || true,
+            Some("f4".into()),
+        )
+        .unwrap();
+        let mut admitted = match outcome {
+            WorldOutcome::Admitted(step) => *step,
+            other => panic!("expected Admitted, got {other:?}"),
+        };
+        admitted.next_tree.remove("a.txt");
+
+        let cand_dir = SafeDir::open_root(&cand).unwrap();
+        let err = commit_admitted(
+            &cws_f4,
+            &cand_dir,
+            &admitted,
+            Some((
+                &verified.baseline.world_hash,
+                &verified.baseline.law_hash,
+                &head_v1,
+            )),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, LenrekError::Tampered(ref m) if m.contains("post-commit world mismatch")),
+            "unexpected F4 error: {err:?}"
+        );
+        assert!(!cws_f4.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(cws_f4.join(".lenrek/HEAD"))
+                .unwrap()
+                .trim(),
+            head_v1
+        );
+        assert_eq!(fs::read_to_string(cws_f4.join("a.txt")).unwrap(), "v1\n");
+        assert_eq!(
+            fs::read_to_string(cws_f4.join("ign.txt")).unwrap(),
+            "keep_f4\n"
+        );
+        assert_eq!(
+            run_lenrek(&cws_f4, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&cws_f4).status.code(), Some(0));
     }
 }

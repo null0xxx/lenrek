@@ -345,6 +345,86 @@ fn derive_target_law(objs: &SafeDir, delta: &[DeltaEntry]) -> Result<Option<LawC
     Ok(Some(parse_law_toml(raw)?.law))
 }
 
+fn fsync_dir(fd: &OwnedFd, label: &str) -> Result<()> {
+    rustix::fs::fsync(fd).map_err(|e| LenrekError::Io(format!("fsync {label}: {e}")))
+}
+
+struct WalCommitTarget<'a> {
+    next_head: &'a str,
+    delta: &'a [DeltaEntry],
+    target_law: Option<&'a LawConfig>,
+    expected_tree: &'a Tree,
+    expected_w2: &'a str,
+    expected_l2: &'a str,
+}
+
+fn try_rollback_and_cleanup_wal(
+    ws: &SafeDir,
+    store: &SafeDir,
+    objs: &SafeDir,
+    tmp_dir: &SafeDir,
+    delta: &[DeltaEntry],
+) {
+    let inv = invert(delta);
+    let rollback_ok = derive_target_law(objs, &inv)
+        .and_then(|law| apply_delta_disk(ws, objs, tmp_dir, &inv, law.as_ref()))
+        .is_ok();
+    if rollback_ok && unlinkat(&store.fd, "WAL", AtFlags::empty()).is_ok() {
+        let _ = fsync_dir(&store.fd, "store");
+    }
+}
+
+fn apply_wal_commit_locked(
+    ws_path: &Path,
+    ws: &SafeDir,
+    store: &SafeDir,
+    objs: &SafeDir,
+    tmp_dir: &SafeDir,
+    target: WalCommitTarget<'_>,
+) -> Result<()> {
+    let wal = WalEntry {
+        target_head: Some(target.next_head.to_string()),
+        delta: target.delta.to_vec(),
+    };
+    let wal_bytes = serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?;
+    write_atomic_fsync(&store.fd, "WAL", &wal_bytes, 0o600)?;
+
+    if let Err(e) = apply_delta_disk(ws, objs, tmp_dir, target.delta, target.target_law) {
+        try_rollback_and_cleanup_wal(ws, store, objs, tmp_dir, target.delta);
+        return Err(e);
+    }
+
+    let post_check = (|| -> Result<bool> {
+        let (_, check_u, check_law) = scan_workspace(ws_path)?;
+        let (w2_t, p2_t) = project(&check_u, &check_law.law);
+        Ok(&check_u == target.expected_tree
+            && crate::kernel::hash_world(&w2_t)? == target.expected_w2
+            && crate::kernel::hash_law(&p2_t)? == target.expected_l2)
+    })();
+    match post_check {
+        Ok(true) => {}
+        Ok(false) => {
+            try_rollback_and_cleanup_wal(ws, store, objs, tmp_dir, target.delta);
+            return Err(LenrekError::Tampered("post-commit world mismatch".into()));
+        }
+        Err(e) => {
+            try_rollback_and_cleanup_wal(ws, store, objs, tmp_dir, target.delta);
+            return Err(e);
+        }
+    }
+
+    write_atomic_fsync(
+        &store.fd,
+        "HEAD",
+        format!("{}\n", target.next_head).as_bytes(),
+        0o644,
+    )?;
+    unlinkat(&store.fd, "WAL", AtFlags::empty())
+        .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
+    fsync_dir(&store.fd, "store")?;
+    Ok(())
+}
+
 fn recover_wal_locked(
     ws_path: &Path,
     ws: &SafeDir,
@@ -360,7 +440,7 @@ fn recover_wal_locked(
     let wal: WalEntry = serde_json::from_slice(&bytes)
         .map_err(|e| LenrekError::Tampered(format!("corrupt WAL: {e}")))?;
     let head = read_head_from_store(store)?;
-    if head == wal.target_head {
+    if wal.target_head.is_some() && head == wal.target_head {
         let target_law = derive_target_law(objs, &wal.delta)?;
         apply_delta_disk(ws, objs, tmp_dir, &wal.delta, target_law.as_ref())?;
     } else {
@@ -370,7 +450,7 @@ fn recover_wal_locked(
     }
     unlinkat(&store.fd, "WAL", AtFlags::empty())
         .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
-    let _ = rustix::fs::fsync(&store.fd);
+    fsync_dir(&store.fd, "store")?;
     Ok(true)
 }
 
@@ -450,49 +530,27 @@ pub fn commit_admitted(
             format!("{}\n", admitted.node.node_hash).as_bytes(),
             0o644,
         )?;
-        let _ = rustix::fs::fsync(&store.fd);
+        fsync_dir(&store.fd, "store")?;
         return Ok(());
     }
 
     let target_law = derive_target_law(&objs, &admitted.node.delta)?;
     preflight_delta_disk(&ws, &admitted.node.delta, target_law.as_ref())?;
-    let wal = WalEntry {
-        target_head: Some(admitted.node.node_hash.clone()),
-        delta: admitted.node.delta.clone(),
-    };
-    let wal_bytes = serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?;
-    write_atomic_fsync(&store.fd, "WAL", &wal_bytes, 0o600)?;
-
-    apply_delta_disk(
+    apply_wal_commit_locked(
+        ws_path,
         &ws,
+        &store,
         &objs,
         &tmp_dir,
-        &admitted.node.delta,
-        target_law.as_ref(),
-    )?;
-
-    let (_, check_u, check_law) = scan_workspace(ws_path)?;
-    let (w2_t, p2_t) = project(&check_u, &check_law.law);
-    if check_u != admitted.next_tree
-        || crate::kernel::hash_world(&w2_t)? != admitted.node.w2
-        || crate::kernel::hash_law(&p2_t)? != admitted.node.l2
-    {
-        let inv = invert(&admitted.node.delta);
-        let rollback_law = derive_target_law(&objs, &inv)?;
-        apply_delta_disk(&ws, &objs, &tmp_dir, &inv, rollback_law.as_ref())?;
-        let _ = unlinkat(&store.fd, "WAL", AtFlags::empty());
-        return Err(LenrekError::Tampered("post-commit world mismatch".into()));
-    }
-
-    write_atomic_fsync(
-        &store.fd,
-        "HEAD",
-        format!("{}\n", admitted.node.node_hash).as_bytes(),
-        0o644,
-    )?;
-    unlinkat(&store.fd, "WAL", AtFlags::empty()).map_err(|e| LenrekError::Io(e.to_string()))?;
-    let _ = rustix::fs::fsync(&store.fd);
-    Ok(())
+        WalCommitTarget {
+            next_head: &admitted.node.node_hash,
+            delta: &admitted.node.delta,
+            target_law: target_law.as_ref(),
+            expected_tree: &admitted.next_tree,
+            expected_w2: &admitted.node.w2,
+            expected_l2: &admitted.node.l2,
+        },
+    )
 }
 
 fn validate_revert_plan(
@@ -619,26 +677,24 @@ pub fn revert_head(
                 .into(),
         ));
     }
+    let parent_node = load_node(&nodes_dir, &parent_id)?;
+    let parent_tree = crate::kernel::apply(&base.tree, &inv)?;
     let head = base.head;
 
-    let wal = WalEntry {
-        target_head: Some(parent_id.clone()),
-        delta: inv.clone(),
-    };
-    write_atomic_fsync(
-        &store.fd,
-        "WAL",
-        &serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?,
-        0o600,
+    apply_wal_commit_locked(
+        ws_path,
+        &ws,
+        &store,
+        &objs,
+        &tmp_dir,
+        WalCommitTarget {
+            next_head: &parent_id,
+            delta: &inv,
+            target_law: target_law.as_ref(),
+            expected_tree: &parent_tree,
+            expected_w2: &parent_node.w2,
+            expected_l2: &parent_node.l2,
+        },
     )?;
-    apply_delta_disk(&ws, &objs, &tmp_dir, &inv, target_law.as_ref())?;
-    write_atomic_fsync(
-        &store.fd,
-        "HEAD",
-        format!("{parent_id}\n").as_bytes(),
-        0o644,
-    )?;
-    unlinkat(&store.fd, "WAL", AtFlags::empty()).map_err(|e| LenrekError::Io(e.to_string()))?;
-    let _ = rustix::fs::fsync(&store.fd);
     Ok(head)
 }

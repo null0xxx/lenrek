@@ -65,16 +65,22 @@ impl SafeDir {
         let norm = normalize_rel_path(rel)?;
         let mut cur = self.dup_fd()?;
         for seg in norm.split('/') {
+            let mut created = false;
             match mkdirat(&cur, seg, Mode::from_bits_truncate(mode)) {
-                Ok(()) | Err(Errno::EXIST) => {}
+                Ok(()) => created = true,
+                Err(Errno::EXIST) => {}
                 Err(Errno::ACCESS) => {
                     ensure_dir_writable(&cur);
                     match mkdirat(&cur, seg, Mode::from_bits_truncate(mode)) {
-                        Ok(()) | Err(Errno::EXIST) => {}
+                        Ok(()) => created = true,
+                        Err(Errno::EXIST) => {}
                         Err(e) => return Err(io_err(e)),
                     }
                 }
                 Err(e) => return Err(io_err(e)),
+            }
+            if created {
+                fsync(&cur).map_err(io_err)?;
             }
             let next = openat(
                 &cur,
@@ -387,7 +393,7 @@ pub fn store_blob_streaming(
         return Err(e);
     }
     renameat_with(&objs.fd, &tmp, &objs.fd, expected_sha, RenameFlags::empty()).map_err(io_err)?;
-    let _ = fsync(&objs.fd);
+    fsync(&objs.fd).map_err(io_err)?;
     Ok(())
 }
 
@@ -482,7 +488,7 @@ pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u3
         return Err(e);
     }
     renameat_with(dir_fd, &tmp, dir_fd, leaf, RenameFlags::empty()).map_err(io_err)?;
-    let _ = fsync(dir_fd);
+    fsync(dir_fd).map_err(io_err)?;
     Ok(())
 }
 
@@ -677,7 +683,8 @@ fn remove_empty_dir_tree(ws: &SafeDir, root_rel: &str) -> Result<()> {
         let (pfd, leaf) = ws.open_parent(&dir_rel)?;
         ensure_dir_writable(&pfd);
         match unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR) {
-            Ok(()) | Err(Errno::NOENT) => {}
+            Ok(()) => fsync(&pfd).map_err(io_err)?,
+            Err(Errno::NOENT) => {}
             Err(e) => return Err(io_err(e)),
         }
     }
@@ -710,10 +717,10 @@ pub fn apply_delta_disk(
         if let Ok((pfd, leaf)) = ws.open_parent(&d.path) {
             ensure_dir_writable(&pfd);
             match unlinkat(&pfd, &leaf, AtFlags::empty()) {
-                Ok(()) | Err(Errno::NOENT | Errno::ISDIR) => {}
+                Ok(()) => fsync(&pfd).map_err(io_err)?,
+                Err(Errno::NOENT | Errno::ISDIR) => {}
                 Err(e) => return Err(io_err(e)),
             }
-            let _ = fsync(&pfd);
             let mut cur = d.path.as_str();
             while let Some((par, _)) = cur.rsplit_once('/') {
                 parents_to_prune.insert(par.to_string());
@@ -731,7 +738,9 @@ pub fn apply_delta_disk(
     for dir in prune_vec {
         if let Ok((pfd, leaf)) = ws.open_parent(&dir) {
             ensure_dir_writable(&pfd);
-            let _ = unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR);
+            if unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR).is_ok() {
+                fsync(&pfd).map_err(io_err)?;
+            }
         }
     }
 
@@ -791,7 +800,7 @@ pub fn apply_delta_disk(
             let _ = unlinkat(&tmp_dir.fd, &tmp, AtFlags::empty());
             return Err(io_err(e));
         }
-        let _ = fsync(&pfd);
+        fsync(&pfd).map_err(io_err)?;
     }
     Ok(())
 }
