@@ -1026,9 +1026,33 @@ where
     let (head, law, _p, wh, lh) = prev.unwrap();
     let (lw, lp) = project(live_u, &live_law.law);
     if live_u != &u || live_law != &law || hash_world(&lw)? != wh || hash_law(&lp)? != lh {
-        return Err(LenrekError::Tampered(
-            "live workspace diverged from HEAD".into(),
-        ));
+        let d = diff(&u, live_u);
+        let mut msg = format!("live workspace diverged from HEAD ({} path(s))", d.len());
+        for de in d.iter().take(20) {
+            let tag = match (&de.old, &de.new) {
+                (None, Some(_)) => "+",
+                (Some(_), None) => "-",
+                _ => "~",
+            };
+            let mut safe_p = String::with_capacity(de.path.len());
+            for c in de.path.chars() {
+                if c.is_control() && c != '\t' {
+                    let code = u32::from(c);
+                    if code <= 0xff {
+                        safe_p.push_str(&format!("\\x{code:02x}"));
+                    } else {
+                        safe_p.push_str(&format!("\\u{{{code:04x}}}"));
+                    }
+                } else {
+                    safe_p.push(c);
+                }
+            }
+            msg.push_str(&format!("\n  {tag} {safe_p}"));
+        }
+        if d.len() > 20 {
+            msg.push_str(&format!("\n  ... ({} more)", d.len() - 20));
+        }
+        return Err(LenrekError::Tampered(msg));
     }
     Ok(VerifiedChain {
         baseline: VerifiedBaseline {

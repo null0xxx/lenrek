@@ -1828,3 +1828,30 @@ fn redteam_probe_tail_sanitized_and_json_clean() {
     assert!(run_err.contains("DIAG_MARKER_"), "{run_err}");
     assert!(!run_err.contains('\x1b'), "raw ESC leaked in run stderr");
 }
+
+#[test]
+fn diag_verify_live_drift_lists_changed_paths() {
+    let (_tmp, ws, cache, home) =
+        setup_ws("[law]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n");
+    fs::write(ws.join("a.py"), "v1\n").unwrap();
+    fs::write(ws.join("b.py"), "v1\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Mutate live disk outside lenrek (external drift)
+    fs::write(ws.join("a.py"), "v2\n").unwrap();
+    fs::remove_file(ws.join("b.py")).unwrap();
+    fs::write(ws.join("extra.py"), "new\n").unwrap();
+
+    let v = run_lenrek(&ws, &cache, &home, &["verify"], None);
+    assert_eq!(v.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&v.stderr);
+    assert!(err.contains("live workspace diverged from HEAD"), "{err}");
+    assert!(err.contains("~ a.py"), "{err}");
+    assert!(err.contains("- b.py"), "{err}");
+    assert!(err.contains("+ extra.py"), "{err}");
+}
