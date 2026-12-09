@@ -19,5 +19,14 @@ jobs:
         run: cargo clippy --all-targets -- -D warnings
       - name: Enable unprivileged user namespaces on Ubuntu runner
         run: sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
-      - name: Run unit & integration test suite
+      - name: Run unit & integration test suite (pass 1)
         run: cargo test
+      - name: Run unit & integration test suite (pass 2)
+        run: cargo test
+      - name: Verify self-equilibrium without creating .lenrek/
+        run: |
+          cargo build
+          out=$(./target/debug/lenrek status --trust-law)
+          printf '%s\n' "$out"
+          printf '%s\n' "$out" | grep -qx 'EQUILIBRIUM (E=0)'
+          test ! -e .lenrek

@@ -5,8 +5,8 @@ use crate::kernel::{
 use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, RawDir, RenameFlags, ResolveFlags, Stat,
-    copy_file_range, fchmod, flock, fstat, fsync, ioctl_ficlone, mkdirat, open, openat, openat2,
-    readlinkat, renameat_with, statat, symlinkat, unlinkat,
+    fchmod, flock, fstat, fsync, mkdirat, open, openat, openat2, readlinkat, renameat_with, statat,
+    symlinkat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::getuid;
@@ -453,7 +453,7 @@ impl SafeDir {
                     )));
                 }
                 Err(SegOpenErr::CrossDev) => {
-                    return Err(LenrekError::Invalid(format!(
+                    return Err(LenrekError::Tampered(format!(
                         "cross-device directory `{parent}`"
                     )));
                 }
@@ -631,7 +631,7 @@ pub fn store_blob_streaming(
         if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
             objs.verify_blob_file(expected_sha)?;
             let (bfd, _) = objs.open_file_ro(expected_sha)?;
-            fsync(&bfd).map_err(io_err)?;
+            fsync_labeled(&bfd, "store_blob:existing_file")?;
             fsync_dir_fd(&objs.fd, "store_blob")?;
             return Ok(());
         }
@@ -662,7 +662,7 @@ pub fn store_blob_streaming(
             )));
         }
         fchmod(&dfd, Mode::from_bits_truncate(0o444)).map_err(io_err)?;
-        fsync(&dfd).map_err(io_err)?;
+        fsync_labeled(&dfd, "store_blob:file")?;
         Ok(())
     })();
     drop(dfd);
@@ -748,31 +748,6 @@ pub fn read_all_fd(fd: &impl AsFd, hint: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
-pub fn copy_fd(src: &impl AsFd, dst: &impl AsFd) -> Result<()> {
-    if ioctl_ficlone(dst, src).is_ok() {
-        return Ok(());
-    }
-    loop {
-        match copy_file_range(src, None, dst, None, 1 << 20) {
-            Ok(0) => return Ok(()),
-            Ok(_) => continue,
-            Err(Errno::INTR) => continue,
-            Err(Errno::XDEV | Errno::NOSYS | Errno::INVAL) => break,
-            Err(e) => return Err(io_err(e)),
-        }
-    }
-    let mut buf = [0u8; 32768];
-    loop {
-        let n = match rustix::io::read(src, &mut buf) {
-            Ok(0) => return Ok(()),
-            Ok(n) => n,
-            Err(Errno::INTR | Errno::AGAIN) => continue,
-            Err(e) => return Err(io_err(e)),
-        };
-        write_all_fd(dst, &buf[..n])?;
-    }
-}
-
 pub fn write_all_fd(fd: &impl AsFd, mut data: &[u8]) -> Result<()> {
     while !data.is_empty() {
         match rustix::io::write(fd, data) {
@@ -830,7 +805,7 @@ pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u3
     let res = (|| {
         write_all_fd(&fd, bytes)?;
         let _ = fchmod(&fd, Mode::from_bits_truncate(mode));
-        fsync(&fd).map_err(io_err)
+        fsync_labeled(&fd, "write_atomic:file")
     })();
     drop(fd);
     if let Err(e) = res {
@@ -1015,13 +990,18 @@ fn match_live_entry(
             {
                 return Ok(None);
             }
-            let fd = openat(
+            let fd = match openat(
                 pfd,
                 leaf,
                 OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
                 Mode::empty(),
-            )
-            .map_err(io_err)?;
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT | Errno::LOOP | Errno::NOTDIR | Errno::ISDIR | Errno::NXIO) => {
+                    return Ok(None);
+                }
+                Err(e) => return Err(io_err(e)),
+            };
             let fst = fstat(&fd).map_err(io_err)?;
             if FileType::from_raw_mode(fst.st_mode as _) != FileType::RegularFile
                 || fst.st_dev != root_dev
@@ -1038,7 +1018,11 @@ fn match_live_entry(
             if ft != FileType::Symlink {
                 return Ok(None);
             }
-            let raw = readlinkat(pfd, leaf, Vec::new()).map_err(io_err)?;
+            let raw = match readlinkat(pfd, leaf, Vec::new()) {
+                Ok(raw) => raw,
+                Err(Errno::NOENT | Errno::INVAL) => return Ok(None),
+                Err(e) => return Err(io_err(e)),
+            };
             if raw.into_bytes() != target.as_bytes() {
                 return Ok(None);
             }
@@ -1366,9 +1350,9 @@ pub fn apply_delta_disk(
                 let mode = if *exec { 0o755 } else { 0o644 };
                 let (name, dfd) = stage_create_file(tmp_dir, mode)?;
                 let prep = (|| {
-                    copy_fd(&sfd, &dfd)?;
+                    copy_fd_verify_sha(&sfd, &dfd, sha256, &d.path)?;
                     fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
-                    fsync(&dfd).map_err(io_err)
+                    fsync_labeled(&dfd, "apply_delta:stage_file")
                 })();
                 drop(dfd);
                 if let Err(e) = prep {
@@ -2373,6 +2357,8 @@ mod tests {
         );
 
         // Once active lock is released, subsequent reap cleans up `active_dir` + lease.
+        // Unlock explicitly before drop so concurrent test forks cannot retain the open file description lock.
+        flock(&active_lock_fd, FlockOperation::Unlock).unwrap();
         drop(active_lock_fd);
         reap_dead_leased_dirs_in(&parent.fd);
         assert!(!active_dir.exists());
@@ -3316,11 +3302,14 @@ mod tests {
         let lock_p = store_p.join("LOCK");
 
         // 1. FIFO LOCK must NOT hang and must return Tampered (both exclusive and shared).
-        let mk = std::process::Command::new("mkfifo")
-            .arg(&lock_p)
-            .status()
-            .expect("run mkfifo");
-        assert!(mk.success());
+        rustix::fs::mknodat(
+            &store.fd,
+            "LOCK",
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
         assert!(matches!(
             lock_exclusive(&store, "LOCK"),
             Err(LenrekError::Tampered(ref m)) if m.contains("non-regular lock file")
@@ -3368,5 +3357,218 @@ mod tests {
             "lock_exclusive must tighten LOCK permissions to 0600"
         );
         drop(fd);
+    }
+
+    #[test]
+    fn l5_fsync_labeled_covers_store_blob_write_atomic_and_stage_file() {
+        let tmp = TempDir::new().unwrap();
+        let ws_p = tmp.path().join("ws");
+        let objs_p = tmp.path().join("objs");
+        let stage_p = tmp.path().join("stage");
+        let src_p = tmp.path().join("src");
+        for d in [&ws_p, &objs_p, &stage_p, &src_p] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let payload = b"durable-blob-bytes\n";
+        let sha = crate::kernel::hash_blob(payload);
+        fs::write(src_p.join("f.txt"), payload).unwrap();
+
+        let ws = SafeDir::open_root(&ws_p).unwrap();
+        let objs = SafeDir::open_root(&objs_p).unwrap();
+        let stage = SafeDir::open_root(&stage_p).unwrap();
+        let src = SafeDir::open_root(&src_p).unwrap();
+
+        // 1. store_blob:file fault blocks publish and unlinks temp file.
+        let guard = fsync_fault::arm("store_blob:file", 1);
+        let err = store_blob_streaming(&objs, &src, "f.txt", &sha).unwrap_err();
+        drop(guard);
+        assert!(matches!(err, LenrekError::Io(ref m) if m.contains("store_blob:file")));
+        assert!(!objs_p.join(&sha).exists());
+        assert_eq!(fs::read_dir(&objs_p).unwrap().count(), 0);
+
+        // Clean publish logs store_blob:file strictly before store_blob dir fsync.
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        store_blob_streaming(&objs, &src, "f.txt", &sha).unwrap();
+        let log_new = fsync_fault::take_log();
+        drop(guard_ok);
+        assert_eq!(log_new, vec!["store_blob:file", "store_blob"]);
+
+        // 2. store_blob:existing_file fault blocks re-store on already-existing blob.
+        let guard = fsync_fault::arm("store_blob:existing_file", 1);
+        let err = store_blob_streaming(&objs, &src, "f.txt", &sha).unwrap_err();
+        drop(guard);
+        assert!(matches!(err, LenrekError::Io(ref m) if m.contains("store_blob:existing_file")));
+
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        store_blob_streaming(&objs, &src, "f.txt", &sha).unwrap();
+        let log_exist = fsync_fault::take_log();
+        drop(guard_ok);
+        assert_eq!(log_exist, vec!["store_blob:existing_file", "store_blob"]);
+
+        // 3. write_atomic:file fault prevents target rename and cleans up temp file.
+        let guard = fsync_fault::arm("write_atomic:file", 1);
+        let err = write_atomic_fsync(&ws.fd, "meta.txt", b"v1\n", 0o644).unwrap_err();
+        drop(guard);
+        assert!(matches!(err, LenrekError::Io(ref m) if m.contains("write_atomic:file")));
+        assert!(!ws_p.join("meta.txt").exists());
+        assert_eq!(fs::read_dir(&ws_p).unwrap().count(), 0);
+
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        write_atomic_fsync(&ws.fd, "meta.txt", b"v1\n", 0o644).unwrap();
+        let log_atom = fsync_fault::take_log();
+        drop(guard_ok);
+        assert_eq!(log_atom, vec!["write_atomic:file", "write_atomic:meta.txt"]);
+
+        // 4. apply_delta:stage_file fault prevents rename into live ws and unlinks stage file.
+        let delta = [DeltaEntry {
+            path: "out.txt".into(),
+            old: None,
+            new: Some(Entry::File {
+                sha256: sha.clone(),
+                exec: false,
+            }),
+        }];
+        let guard = fsync_fault::arm("apply_delta:stage_file", 1);
+        let err = apply_delta_disk(
+            &ws,
+            &objs,
+            &stage,
+            &delta,
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap_err();
+        drop(guard);
+        assert!(matches!(err, LenrekError::Io(ref m) if m.contains("apply_delta:stage_file")));
+        assert!(!ws_p.join("out.txt").exists());
+        assert_eq!(fs::read_dir(&stage_p).unwrap().count(), 0);
+
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        apply_delta_disk(
+            &ws,
+            &objs,
+            &stage,
+            &delta,
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap();
+        let log_stage = fsync_fault::take_log();
+        drop(guard_ok);
+        assert_eq!(
+            log_stage,
+            vec!["apply_delta:stage_file", "apply_delta:rename"]
+        );
+        assert_eq!(fs::read(ws_p.join("out.txt")).unwrap(), payload);
+    }
+
+    #[test]
+    fn l7_match_live_entry_maps_toctou_errnos_to_none() {
+        let tmp = TempDir::new().unwrap();
+        let ws_p = tmp.path().join("ws");
+        fs::create_dir(&ws_p).unwrap();
+        let ws = SafeDir::open_root(&ws_p).unwrap();
+
+        let data = b"hello\n";
+        let expected_file = Entry::File {
+            sha256: crate::kernel::hash_blob(data),
+            exec: false,
+        };
+        let expected_sym = Entry::Symlink {
+            target: "target.txt".into(),
+        };
+
+        // Capture valid regular-file Stat before mutating leaf to simulate TOCTOU races.
+        let file_p = ws_p.join("race_file");
+        fs::write(&file_p, data).unwrap();
+        let st_reg = statat(&ws.fd, "race_file", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+
+        // Sanity: matching file returns Ok(Some(Some(fd))).
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_file", st_reg, &expected_file)
+                .unwrap()
+                .is_some()
+        );
+
+        // 1. openat ENOENT (file deleted after statat) -> Ok(None).
+        fs::remove_file(&file_p).unwrap();
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_file", st_reg, &expected_file)
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. openat ELOOP (file replaced by symlink after statat) -> Ok(None).
+        symlink("target.txt", &file_p).unwrap();
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_file", st_reg, &expected_file)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_file(&file_p).unwrap();
+
+        // 3. Directory replacement after statat (ISDIR / non-regular) -> Ok(None).
+        fs::create_dir(&file_p).unwrap();
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_file", st_reg, &expected_file)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_dir(&file_p).unwrap();
+
+        // 4. FIFO replacement after statat (non-blocking, non-regular) -> Ok(None).
+        rustix::fs::mknodat(
+            &ws.fd,
+            "race_file",
+            FileType::Fifo,
+            Mode::from_bits_truncate(0o600),
+            0,
+        )
+        .unwrap();
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_file", st_reg, &expected_file)
+                .unwrap()
+                .is_none()
+        );
+        fs::remove_file(&file_p).unwrap();
+
+        // 5. EACCES (0000 regular file) is NOT a TOCTOU mismatch -> still propagates Err(Io).
+        fs::write(&file_p, data).unwrap();
+        fs::set_permissions(&file_p, fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_file", st_reg, &expected_file),
+            Err(LenrekError::Io(_))
+        ));
+        fs::set_permissions(&file_p, fs::Permissions::from_mode(0o644)).unwrap();
+
+        // Capture valid symlink Stat before mutating leaf to simulate readlinkat TOCTOU races.
+        let sym_p = ws_p.join("race_sym");
+        symlink("target.txt", &sym_p).unwrap();
+        let st_sym = statat(&ws.fd, "race_sym", AtFlags::SYMLINK_NOFOLLOW).unwrap();
+
+        // Sanity: matching symlink returns Ok(Some(None)).
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_sym", st_sym, &expected_sym)
+                .unwrap()
+                .is_some()
+        );
+
+        // 6. readlinkat ENOENT (symlink deleted after statat) -> Ok(None).
+        fs::remove_file(&sym_p).unwrap();
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_sym", st_sym, &expected_sym)
+                .unwrap()
+                .is_none()
+        );
+
+        // 7. readlinkat EINVAL (symlink replaced by regular file after statat) -> Ok(None).
+        fs::write(&sym_p, data).unwrap();
+        assert!(
+            match_live_entry(ws.root_dev, &ws.fd, "race_sym", st_sym, &expected_sym)
+                .unwrap()
+                .is_none()
+        );
     }
 }

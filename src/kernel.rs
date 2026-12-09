@@ -561,6 +561,13 @@ pub struct ProofNode {
     pub node_hash: String,
 }
 
+fn invalid_to_tampered(e: LenrekError) -> LenrekError {
+    match e {
+        LenrekError::Invalid(m) => LenrekError::Tampered(m),
+        other => other,
+    }
+}
+
 impl ProofNode {
     pub fn canonical_bytes(&self) -> Result<Vec<u8>> {
         let mut buf = Vec::from(&b"lenrek:node:v1\0"[..]);
@@ -603,8 +610,8 @@ impl ProofNode {
     }
 
     pub fn verify_hash(&self) -> Result<()> {
-        if self.version != SCHEMA_VERSION || sha256_hex(&self.canonical_bytes()?) != self.node_hash
-        {
+        let canon = self.canonical_bytes().map_err(invalid_to_tampered)?;
+        if self.version != SCHEMA_VERSION || sha256_hex(&canon) != self.node_hash {
             return Err(LenrekError::Tampered(format!(
                 "node_hash mismatch `{}`",
                 self.node_hash
@@ -851,6 +858,11 @@ pub fn admit_genesis(
     message: Option<String>,
 ) -> Result<AdmittedStep> {
     verify_metrics_shape(auth.spec(), &after)?;
+    if !matches!(u0.get(CONFIG_FILE), Some(Entry::File { .. })) {
+        return Err(LenrekError::Invalid(
+            "genesis tree must contain regular lenrek.toml".into(),
+        ));
+    }
     for k in u0.keys() {
         if is_ignored(&auth.spec().law, k) {
             return Err(LenrekError::Invalid(format!(
@@ -860,11 +872,6 @@ pub fn admit_genesis(
     }
     let (w2_t, p2_t) = project(u0, &auth.spec().law);
     let delta = diff(&Tree::new(), u0);
-    if delta.is_empty() {
-        return Err(LenrekError::Invalid(
-            "missing lenrek.toml for genesis".into(),
-        ));
-    }
     let node = ProofNode {
         version: SCHEMA_VERSION,
         kind: StepKind::Genesis,
@@ -896,6 +903,18 @@ pub fn admit_world_step(
     confirm_zz: impl FnOnce() -> Result<bool>,
     message: Option<String>,
 ) -> Result<WorldOutcome> {
+    if auth.spec() != &base.law {
+        return Err(LenrekError::Rejected(
+            "WorldStep AuthorizedLaw does not match baseline law".into(),
+        ));
+    }
+    for k in u2.keys() {
+        if is_ignored(&base.law.law, k) {
+            return Err(LenrekError::Invalid(format!(
+                "WorldStep tree contains ignored path `{k}`"
+            )));
+        }
+    }
     verify_metrics_shape(auth.spec(), &after)?;
     let delta = diff(&base.tree, u2);
     let (_, p1) = project(&base.tree, &base.law.law);
@@ -976,6 +995,18 @@ pub fn admit_law_step(
     message: Option<String>,
 ) -> Result<AdmittedStep> {
     verify_metrics_shape(auth.spec(), &after)?;
+    if !matches!(u2.get(CONFIG_FILE), Some(Entry::File { .. })) {
+        return Err(LenrekError::Invalid(
+            "LawStep tree must contain regular lenrek.toml".into(),
+        ));
+    }
+    for k in u2.keys() {
+        if is_ignored(&auth.spec().law, k) {
+            return Err(LenrekError::Invalid(format!(
+                "LawStep tree contains ignored path `{k}`"
+            )));
+        }
+    }
     let delta = diff(&base.tree, u2);
     check_law_orthogonality(&delta, &base.law.law, &auth.spec().law)?;
     let (w2_t, p2_t) = project(u2, &auth.spec().law);
@@ -1093,17 +1124,17 @@ where
     let mut prev: Option<(&ProofNode, LawSpec, Tree, String, String)> = None;
 
     for (i, n) in nodes.iter().enumerate() {
-        n.verify_hash()?;
+        n.verify_hash().map_err(invalid_to_tampered)?;
         for d in &n.delta {
             for e in [&d.old, &d.new].into_iter().flatten() {
                 if let Entry::File { sha256, .. } = e
                     && verified_blobs.insert(sha256.clone())
                 {
-                    verify_blob(sha256)?;
+                    verify_blob(sha256).map_err(invalid_to_tampered)?;
                 }
             }
         }
-        apply_in_place_checked(&mut u, &n.delta)?;
+        apply_in_place_checked(&mut u, &n.delta).map_err(invalid_to_tampered)?;
         let cfg_entry = u
             .get(CONFIG_FILE)
             .ok_or_else(|| LenrekError::Tampered("missing lenrek.toml".into()))?;
@@ -1112,10 +1143,10 @@ where
                 "lenrek.toml cannot be symlink".into(),
             ));
         };
-        let cfg_bytes = load_config_blob(sha256)?;
+        let cfg_bytes = load_config_blob(sha256).map_err(invalid_to_tampered)?;
         let cfg_str = std::str::from_utf8(&cfg_bytes)
             .map_err(|_| LenrekError::Tampered("non-UTF-8 config".into()))?;
-        let law_next = parse_law(cfg_str)?;
+        let law_next = parse_law(cfg_str).map_err(invalid_to_tampered)?;
         for k in u.keys() {
             if is_ignored(&law_next.law, k) {
                 return Err(LenrekError::Tampered(format!(
@@ -1123,9 +1154,12 @@ where
                 )));
             }
         }
-        verify_metrics_shape(&law_next, &n.after)?;
+        verify_metrics_shape(&law_next, &n.after).map_err(invalid_to_tampered)?;
         let (w_next, p_next) = project(&u, &law_next.law);
-        let (wh_next, lh_next) = (hash_world(&w_next)?, hash_law(&p_next)?);
+        let (wh_next, lh_next) = (
+            hash_world(&w_next).map_err(invalid_to_tampered)?,
+            hash_law(&p_next).map_err(invalid_to_tampered)?,
+        );
         if n.w2 != wh_next || n.l2 != lh_next {
             return Err(LenrekError::Tampered(format!(
                 "post-state hash mismatch at `{}`",
@@ -1138,8 +1172,8 @@ where
                 if n.parent.is_some()
                     || n.before.is_some()
                     || n.confirmation != Confirmation::LawAmend
-                    || n.w1 != hash_world(&Tree::new())?
-                    || n.l1 != hash_law(&Tree::new())?
+                    || n.w1 != hash_world(&Tree::new()).map_err(invalid_to_tampered)?
+                    || n.l1 != hash_law(&Tree::new()).map_err(invalid_to_tampered)?
                 {
                     return Err(LenrekError::Tampered("invalid genesis node".into()));
                 }
@@ -1586,6 +1620,219 @@ mod tests {
         assert!(matches!(
             verify_newly_unignored_sources(&delta, &c1, &live_extra),
             Err(LenrekError::Rejected(_))
+        ));
+    }
+
+    #[test]
+    fn l1_admit_contracts_reject_missing_symlink_config_mismatched_auth_and_ignored_paths() {
+        let spec = mk_law(&["tests"], &["target"]);
+        let auth = authorize_law_amend(&spec, true).unwrap();
+        let ok_metrics = compute_energy(&spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap();
+
+        let reg_file = |b: &[u8]| Entry::File {
+            sha256: hash_blob(b),
+            exec: false,
+        };
+
+        // 1. admit_genesis: missing lenrek.toml (non-empty tree) and symlinked lenrek.toml -> Invalid.
+        let mut u_no_cfg = Tree::new();
+        u_no_cfg.insert("src/a.rs".into(), reg_file(b"a"));
+        assert!(matches!(
+            admit_genesis(&u_no_cfg, &auth, ok_metrics.clone(), None),
+            Err(LenrekError::Invalid(_))
+        ));
+
+        let mut u_sym_cfg = Tree::new();
+        u_sym_cfg.insert(
+            CONFIG_FILE.into(),
+            Entry::Symlink {
+                target: "other.toml".into(),
+            },
+        );
+        u_sym_cfg.insert("src/a.rs".into(), reg_file(b"a"));
+        assert!(matches!(
+            admit_genesis(&u_sym_cfg, &auth, ok_metrics.clone(), None),
+            Err(LenrekError::Invalid(_))
+        ));
+
+        // Valid genesis baseline.
+        let mut u0 = Tree::new();
+        u0.insert(CONFIG_FILE.into(), reg_file(b"cfg0"));
+        u0.insert("src/a.rs".into(), reg_file(b"v1"));
+        let g = admit_genesis(
+            &u0,
+            &auth,
+            compute_energy(&spec, &BTreeSet::from(["a".into()])).unwrap(),
+            None,
+        )
+        .unwrap();
+        let base = VerifiedBaseline {
+            world_hash: g.node.w2.clone(),
+            law_hash: g.node.l2.clone(),
+            head: g.node,
+            tree: u0.clone(),
+            law: spec.clone(),
+        };
+
+        // 2. admit_world_step: AuthorizedLaw with changed [[invariant]] (or [law]) -> Rejected.
+        let mut alt_inv_spec = spec.clone();
+        alt_inv_spec.invariant[1].cmd = vec!["false".into()];
+        let alt_auth = authorize_law_amend(&alt_inv_spec, true).unwrap();
+        let mut u1 = u0.clone();
+        u1.insert("src/a.rs".into(), reg_file(b"v2"));
+        assert!(matches!(
+            admit_world_step(
+                &base,
+                &u1,
+                &alt_auth,
+                compute_energy(&alt_inv_spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap(),
+                CollapseMode::Auto,
+                || Ok(true),
+                None,
+            ),
+            Err(LenrekError::Rejected(_))
+        ));
+
+        let mut alt_law_spec = spec.clone();
+        alt_law_spec.law.timeout_secs += 1;
+        let alt_law_auth = authorize_law_amend(&alt_law_spec, true).unwrap();
+        assert!(matches!(
+            admit_world_step(
+                &base,
+                &u1,
+                &alt_law_auth,
+                ok_metrics.clone(),
+                CollapseMode::Auto,
+                || Ok(true),
+                None,
+            ),
+            Err(LenrekError::Rejected(_))
+        ));
+
+        // 3. admit_world_step: ignored path in u2 -> Invalid.
+        let mut u1_ign = u1.clone();
+        u1_ign.insert("target/out.o".into(), reg_file(b"obj"));
+        assert!(matches!(
+            admit_world_step(
+                &base,
+                &u1_ign,
+                &auth,
+                ok_metrics.clone(),
+                CollapseMode::Auto,
+                || Ok(true),
+                None,
+            ),
+            Err(LenrekError::Invalid(_))
+        ));
+
+        // 4. admit_law_step: missing lenrek.toml, symlinked lenrek.toml, and ignored path -> Invalid.
+        let mut u_law_missing = u0.clone();
+        u_law_missing.remove(CONFIG_FILE);
+        assert!(matches!(
+            admit_law_step(&base, &u_law_missing, &auth, ok_metrics.clone(), None),
+            Err(LenrekError::Invalid(_))
+        ));
+
+        let mut u_law_sym = u0.clone();
+        u_law_sym.insert(
+            CONFIG_FILE.into(),
+            Entry::Symlink {
+                target: "real.toml".into(),
+            },
+        );
+        assert!(matches!(
+            admit_law_step(&base, &u_law_sym, &auth, ok_metrics.clone(), None),
+            Err(LenrekError::Invalid(_))
+        ));
+
+        let mut u_law_ign = u0.clone();
+        u_law_ign.insert(CONFIG_FILE.into(), reg_file(b"cfg1"));
+        u_law_ign.insert("target/leak.bin".into(), reg_file(b"x"));
+        assert!(matches!(
+            admit_law_step(&base, &u_law_ign, &auth, ok_metrics, None),
+            Err(LenrekError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn l2_verify_hash_and_verify_chain_map_invalid_stored_artifacts_to_tampered() {
+        let spec = mk_law(&[], &[]);
+        let auth = authorize_law_amend(&spec, true).unwrap();
+        let ok_metrics = compute_energy(&spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap();
+
+        let cfg_sha = hash_blob(b"cfg");
+        let mut u0 = Tree::new();
+        u0.insert(
+            CONFIG_FILE.into(),
+            Entry::File {
+                sha256: cfg_sha.clone(),
+                exec: false,
+            },
+        );
+        let good = admit_genesis(&u0, &auth, ok_metrics.clone(), None).unwrap();
+
+        // 1. Forged node with bad delta path (`../escape`) -> verify_hash & verify_chain return Tampered.
+        let mut bad_path_node = good.node.clone();
+        bad_path_node.delta.push(DeltaEntry {
+            path: "../escape".into(),
+            old: None,
+            new: Some(Entry::File {
+                sha256: hash_blob(b"x"),
+                exec: false,
+            }),
+        });
+        assert!(matches!(
+            bad_path_node.verify_hash(),
+            Err(LenrekError::Tampered(_))
+        ));
+        assert!(matches!(
+            verify_chain(
+                &[bad_path_node],
+                |_| Ok(()),
+                |_| Ok(b"cfg".to_vec()),
+                |_| Ok(spec.clone()),
+                &u0,
+                &spec,
+            ),
+            Err(LenrekError::Tampered(_))
+        ));
+
+        // 2. Forged node with NUL in symlink target -> verify_hash & verify_chain return Tampered.
+        let mut bad_sym_node = good.node.clone();
+        bad_sym_node.delta.push(DeltaEntry {
+            path: "link".into(),
+            old: None,
+            new: Some(Entry::Symlink {
+                target: "a\0b".into(),
+            }),
+        });
+        assert!(matches!(
+            bad_sym_node.verify_hash(),
+            Err(LenrekError::Tampered(_))
+        ));
+        assert!(matches!(
+            verify_chain(
+                &[bad_sym_node],
+                |_| Ok(()),
+                |_| Ok(b"cfg".to_vec()),
+                |_| Ok(spec.clone()),
+                &u0,
+                &spec,
+            ),
+            Err(LenrekError::Tampered(_))
+        ));
+
+        // 3. Stored config blob failing parse_law with LenrekError::Invalid -> verify_chain returns Tampered.
+        assert!(matches!(
+            verify_chain(
+                &[good.node],
+                |_| Ok(()),
+                |_| Ok(b"[[bad".to_vec()),
+                |_| Err(LenrekError::Invalid("invalid lenrek.toml".into())),
+                &u0,
+                &spec,
+            ),
+            Err(LenrekError::Tampered(_))
         ));
     }
 }

@@ -97,6 +97,36 @@ pub fn ensure_store_dirs(ws: &SafeDir) -> Result<(SafeDir, SafeDir, SafeDir, Saf
     Ok((store, objs, nodes, tmp))
 }
 
+fn open_store_readonly(ws: &SafeDir) -> Result<SafeDir> {
+    match ws.open_subdir(STORE_DIR) {
+        Ok(d) => Ok(d),
+        Err(e) => {
+            if ws.leaf_kind_nofollow(STORE_DIR)?.is_none() {
+                return Err(LenrekError::Invalid(
+                    "missing .lenrek/ store (run `lenrek init`)".into(),
+                ));
+            }
+            Err(LenrekError::Tampered(format!(
+                "invalid .lenrek/ store: {e}"
+            )))
+        }
+    }
+}
+
+pub fn open_store_dirs(ws: &SafeDir) -> Result<(SafeDir, SafeDir, SafeDir, SafeDir)> {
+    let store = open_store_readonly(ws)?;
+    let objs = store
+        .open_subdir("objects")
+        .map_err(|e| LenrekError::Tampered(format!("invalid .lenrek/objects/: {e}")))?;
+    let nodes = store
+        .open_subdir("nodes")
+        .map_err(|e| LenrekError::Tampered(format!("invalid .lenrek/nodes/: {e}")))?;
+    let tmp = store
+        .open_subdir("tmp")
+        .map_err(|e| LenrekError::Tampered(format!("invalid .lenrek/tmp/: {e}")))?;
+    Ok((store, objs, nodes, tmp))
+}
+
 pub fn has_store(ws_path: &Path) -> bool {
     ws_path.join(STORE_DIR).is_dir()
 }
@@ -327,24 +357,23 @@ pub fn walk_chronological(store: &SafeDir, nodes: &SafeDir) -> Result<Vec<ProofN
     Ok(rev)
 }
 
-pub fn load_verified_snapshot(
-    ws_path: &Path,
-) -> Result<(SafeDir, SafeDir, SafeDir, Vec<ProofNode>, VerifiedChain)> {
-    let ws = SafeDir::open_root(ws_path)?;
-    let store = ws
-        .open_subdir(STORE_DIR)
-        .map_err(|_| LenrekError::Invalid("missing .lenrek/ store (run `lenrek init`)".into()))?;
-    // Hold LOCK_SH on existing LOCK (O_RDONLY, no-create) across the entire snapshot.
-    let _shared_lock = lock_shared_existing(&store, "LOCK")?;
+fn load_verified_snapshot_locked(
+    ws: &SafeDir,
+    store: &SafeDir,
+) -> Result<(SafeDir, SafeDir, Vec<ProofNode>, VerifiedChain)> {
     if rustix::fs::statat(&store.fd, "WAL", AtFlags::SYMLINK_NOFOLLOW).is_ok() {
         return Err(LenrekError::Tampered(
             "unresolved .lenrek/WAL present".into(),
         ));
     }
-    let objs = store.open_subdir("objects")?;
-    let nodes_dir = store.open_subdir("nodes")?;
-    let (live_u, live_law) = scan_workspace_dir(&ws)?;
-    let chain = walk_chronological(&store, &nodes_dir)?;
+    let objs = store
+        .open_subdir("objects")
+        .map_err(|e| LenrekError::Tampered(format!("invalid .lenrek/objects/: {e}")))?;
+    let nodes_dir = store
+        .open_subdir("nodes")
+        .map_err(|e| LenrekError::Tampered(format!("invalid .lenrek/nodes/: {e}")))?;
+    let (live_u, live_law) = scan_workspace_dir(ws)?;
+    let chain = walk_chronological(store, &nodes_dir)?;
     let verified = verify_chain(
         &chain,
         |sha| objs.verify_blob_file(sha),
@@ -361,6 +390,17 @@ pub fn load_verified_snapshot(
         &live_u,
         &live_law,
     )?;
+    Ok((objs, nodes_dir, chain, verified))
+}
+
+pub fn load_verified_snapshot(
+    ws_path: &Path,
+) -> Result<(SafeDir, SafeDir, SafeDir, Vec<ProofNode>, VerifiedChain)> {
+    let ws = SafeDir::open_root(ws_path)?;
+    let store = open_store_readonly(&ws)?;
+    // Hold LOCK_SH on existing LOCK (O_RDONLY, no-create) across the entire snapshot.
+    let _shared_lock = lock_shared_existing(&store, "LOCK")?;
+    let (objs, nodes_dir, chain, verified) = load_verified_snapshot_locked(&ws, &store)?;
     Ok((ws, objs, nodes_dir, chain, verified))
 }
 
@@ -380,9 +420,19 @@ fn parse_config_blob(objs: &SafeDir, entry: &Option<Entry>, which: &str) -> Resu
     let bytes = objs
         .read_file_bytes_limited(sha256, MAX_CONFIG_BYTES)
         .map_err(|e| LenrekError::Tampered(format!("reading {which} lenrek.toml blob: {e}")))?;
+    if hash_blob(&bytes) != *sha256 {
+        return Err(LenrekError::Tampered(format!(
+            "corrupt {which} lenrek.toml blob `{}`",
+            &sha256[..12.min(sha256.len())]
+        )));
+    }
     let raw = std::str::from_utf8(&bytes)
         .map_err(|_| LenrekError::Tampered(format!("non-UTF-8 {which} lenrek.toml")))?;
-    Ok(parse_law_toml(raw)?.law)
+    let spec = parse_law_toml(raw).map_err(|e| match e {
+        LenrekError::Invalid(m) => LenrekError::Tampered(m),
+        other => other,
+    })?;
+    Ok(spec.law)
 }
 
 fn derive_delta_laws(
@@ -469,7 +519,6 @@ fn try_rollback_and_cleanup_wal(
 }
 
 fn apply_wal_commit_locked(
-    ws_path: &Path,
     ws: &SafeDir,
     store: &SafeDir,
     objs: &SafeDir,
@@ -497,7 +546,7 @@ fn apply_wal_commit_locked(
     }
 
     let post_check = (|| -> Result<bool> {
-        let (_, check_u, check_law) = scan_workspace(ws_path)?;
+        let (check_u, check_law) = scan_workspace_dir(ws)?;
         let (w2_t, p2_t) = project(&check_u, &check_law.law);
         Ok(&check_u == target.expected_tree
             && crate::kernel::hash_world(&w2_t)? == target.expected_w2
@@ -579,7 +628,7 @@ fn recover_wal_locked(
 }
 
 pub fn recover_wal_if_present(ws_path: &Path, ws: &SafeDir) -> Result<bool> {
-    let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(ws)?;
+    let (store, objs, nodes_dir, tmp_dir) = open_store_dirs(ws)?;
     let lock = lock_exclusive(&store, "LOCK")?;
     recover_wal_locked(ws_path, ws, &store, &objs, &nodes_dir, &tmp_dir, &lock)
 }
@@ -602,9 +651,14 @@ pub fn commit_admitted(
     let ws = SafeDir::open_root(ws_path)?;
     let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
     let lock = lock_exclusive(&store, "LOCK")?;
+    if expected_cas.is_none() && store.leaf_kind_nofollow("WAL")?.is_some() {
+        return Err(LenrekError::Tampered(
+            "unresolved .lenrek/WAL during genesis".into(),
+        ));
+    }
     recover_wal_locked(ws_path, &ws, &store, &objs, &nodes_dir, &tmp_dir, &lock)?;
 
-    let (_, live_u, live_law) = scan_workspace(ws_path)?;
+    let (live_u, live_law) = scan_workspace_dir(&ws)?;
     let live_head = read_head_from_store(&store)?;
     match expected_cas {
         None => verify_genesis_cas(admitted, &live_u, &live_law, live_head.as_deref())?,
@@ -648,7 +702,7 @@ pub fn commit_admitted(
     )?;
 
     if expected_cas.is_none() {
-        let (_, check_u, check_law) = scan_workspace(ws_path)?;
+        let (check_u, check_law) = scan_workspace_dir(&ws)?;
         let check_head = read_head_from_store(&store)?;
         verify_genesis_cas(admitted, &check_u, &check_law, check_head.as_deref())?;
         // Genesis does not rewrite live disk (`U_0` is already on disk), so durably fsync
@@ -675,7 +729,6 @@ pub fn commit_admitted(
     let (source_law, target_law) = derive_delta_laws(&objs, &admitted.node.delta)?;
     preflight_delta_disk(&ws, &admitted.node.delta, target_law.as_ref())?;
     apply_wal_commit_locked(
-        ws_path,
         &ws,
         &store,
         &objs,
@@ -720,10 +773,17 @@ fn validate_revert_plan(
                     .map_err(|e| {
                         LenrekError::Tampered(format!("reading parent config blob: {e}"))
                     })?;
+                if hash_blob(&raw_cfg) != *sha256 {
+                    return Err(LenrekError::Tampered("corrupt parent config blob".into()));
+                }
                 parse_law_toml(
                     std::str::from_utf8(&raw_cfg)
                         .map_err(|_| LenrekError::Tampered("bad cfg".into()))?,
-                )?
+                )
+                .map_err(|e| match e {
+                    LenrekError::Invalid(m) => LenrekError::Tampered(m),
+                    other => other,
+                })?
             }
             _ => return Err(LenrekError::Tampered("missing parent config".into())),
         };
@@ -746,13 +806,12 @@ fn validate_revert_plan(
 }
 
 fn load_and_validate_revert(
-    ws_path: &Path,
     ws: &SafeDir,
     store: &SafeDir,
     objs: &SafeDir,
     nodes_dir: &SafeDir,
 ) -> Result<(crate::kernel::VerifiedBaseline, RevertPlan)> {
-    let (_, live_u, live_law) = scan_workspace(ws_path)?;
+    let (live_u, live_law) = scan_workspace_dir(ws)?;
     let chain = walk_chronological(store, nodes_dir)?;
     let verified = verify_chain(
         &chain,
@@ -786,7 +845,11 @@ pub fn revert_head(
     confirm: impl FnOnce(&ProofNode, &LawConfig, &LawConfig) -> bool,
 ) -> Result<ProofNode> {
     if dry_run {
-        let (ws, objs, _nodes_dir, verified) = load_verified_baseline(ws_path)?;
+        let ws = SafeDir::open_root(ws_path)?;
+        let store = open_store_readonly(&ws)?;
+        // Hold LOCK_SH across the entire dry-run revert (snapshot verification + revert preflight).
+        let _shared_lock = lock_shared_existing(&store, "LOCK")?;
+        let (objs, _nodes_dir, _chain, verified) = load_verified_snapshot_locked(&ws, &store)?;
         validate_revert_plan(
             &ws,
             &objs,
@@ -798,12 +861,12 @@ pub fn revert_head(
     }
 
     let ws = SafeDir::open_root(ws_path)?;
-    let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
+    let (store, objs, nodes_dir, tmp_dir) = open_store_dirs(&ws)?;
     let (expected_head, expected_parent, expected_w, expected_l, cur_law, parent_law) = {
         let lock = lock_exclusive(&store, "LOCK")?;
         recover_wal_locked(ws_path, &ws, &store, &objs, &nodes_dir, &tmp_dir, &lock)?;
         let (base, (parent_id, _, _, target_law)) =
-            load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
+            load_and_validate_revert(&ws, &store, &objs, &nodes_dir)?;
         let expected_w = base.world_hash().to_string();
         let expected_l = base.law_hash().to_string();
         let cur_law = base.law().law.clone();
@@ -829,7 +892,7 @@ pub fn revert_head(
         ));
     }
     let (base, (parent_id, inv, source_law, target_law)) =
-        load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
+        load_and_validate_revert(&ws, &store, &objs, &nodes_dir)?;
     if base.head().node_hash != expected_head.node_hash
         || parent_id != expected_parent
         || base.world_hash() != expected_w
@@ -845,7 +908,6 @@ pub fn revert_head(
     let head = base.into_head();
 
     apply_wal_commit_locked(
-        ws_path,
         &ws,
         &store,
         &objs,
@@ -2314,5 +2376,246 @@ mod tests {
                 .node_hash,
             head_v1
         );
+    }
+
+    #[test]
+    fn l5_genesis_write_atomic_faults_and_corrupt_cas_blob_in_wal_recovery() {
+        // Part 1: Genesis write_atomic:file fault blocks HEAD creation; write_atomic:HEAD fault
+        // propagates Io; clean Genesis logs write_atomic:file before write_atomic:HEAD.
+        {
+            let tmp = TempDir::new().unwrap();
+            let ws = tmp.path().join("ws");
+            fs::create_dir_all(&ws).unwrap();
+            fs::write(ws.join("lenrek.toml"), TEST_TOML).unwrap();
+            fs::write(ws.join("a.txt"), "v1\n").unwrap();
+
+            let (ws_safe, u0, law0) = scan_workspace(&ws).unwrap();
+            let genesis = admit_genesis(
+                &u0,
+                &authorize_law_amend(&law0, true).unwrap(),
+                test_metrics(),
+                None,
+            )
+            .unwrap();
+
+            // First write_atomic:file in Genesis is the node JSON; arm fail_count=1 on
+            // write_atomic:file (blocking node + HEAD), then fail_count=1 on write_atomic:HEAD.
+            let guard_node = fsync_fault::arm("write_atomic:file", 1);
+            let e_node = commit_admitted(&ws, &ws_safe, &genesis, None).unwrap_err();
+            drop(guard_node);
+            assert!(matches!(e_node, LenrekError::Io(ref m) if m.contains("write_atomic:file")));
+            assert!(!ws.join(".lenrek/HEAD").exists());
+            assert!(
+                !ws.join(format!(".lenrek/nodes/{}.json", genesis.node.node_hash))
+                    .exists()
+            );
+
+            // Fail on Genesis write_atomic:HEAD dir fsync: reports Io error.
+            let guard_head = fsync_fault::arm("write_atomic:HEAD", 1);
+            let e_head = commit_admitted(&ws, &ws_safe, &genesis, None).unwrap_err();
+            let log_head = fsync_fault::take_log();
+            drop(guard_head);
+            assert!(matches!(e_head, LenrekError::Io(ref m) if m.contains("write_atomic:HEAD")));
+            let last_file_pos = log_head
+                .iter()
+                .rposition(|x| x == "write_atomic:file")
+                .expect("expected write_atomic:file before HEAD");
+            let head_pos = log_head
+                .iter()
+                .position(|x| x == "write_atomic:HEAD")
+                .expect("expected write_atomic:HEAD");
+            assert!(last_file_pos < head_pos);
+            assert_eq!(
+                fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+                genesis.node.node_hash
+            );
+            assert!(load_verified_baseline(&ws).is_ok());
+
+            // Fresh workspace: clean Genesis orders write_atomic:file < write_atomic:HEAD.
+            let ws2 = tmp.path().join("ws2");
+            fs::create_dir_all(&ws2).unwrap();
+            fs::write(ws2.join("lenrek.toml"), TEST_TOML).unwrap();
+            fs::write(ws2.join("a.txt"), "v1\n").unwrap();
+            let (ws2_safe, u0_2, law0_2) = scan_workspace(&ws2).unwrap();
+            let g2 = admit_genesis(
+                &u0_2,
+                &authorize_law_amend(&law0_2, true).unwrap(),
+                test_metrics(),
+                None,
+            )
+            .unwrap();
+            let guard_ok = fsync_fault::arm("__none__", 0);
+            commit_admitted(&ws2, &ws2_safe, &g2, None).unwrap();
+            let log_ok = fsync_fault::take_log();
+            drop(guard_ok);
+            let pos_node_dir = log_ok
+                .iter()
+                .position(|x| x == &format!("write_atomic:{}.json", g2.node.node_hash))
+                .expect("missing node dir sync");
+            let pos_head_file = log_ok[pos_node_dir..]
+                .iter()
+                .position(|x| x == "write_atomic:file")
+                .map(|off| pos_node_dir + off)
+                .expect("missing HEAD write_atomic:file");
+            let pos_head_dir = log_ok
+                .iter()
+                .position(|x| x == "write_atomic:HEAD")
+                .expect("missing HEAD dir sync");
+            assert!(pos_node_dir < pos_head_file && pos_head_file < pos_head_dir);
+        }
+
+        // Part 2: Corrupt CAS blob during recover_wal_locked returns Tampered, retains WAL,
+        // and NEVER overwrites or corrupts the live file!
+        {
+            let (tmp, ws, head_v1) = init_ws_genesis();
+            let cand = tmp.path().join("cand");
+            let (verified, admitted_v2) = prepare_v2_step(&ws, &cand);
+            let head_v2 = admitted_v2.node.node_hash.clone();
+            let cand_safe = SafeDir::open_root(&cand).unwrap();
+
+            // Commit v2 with fault on HEAD dir sync so HEAD=v2 and WAL remains active.
+            let guard = fsync_fault::arm("write_atomic:HEAD", 1);
+            let _ = commit_admitted(
+                &ws,
+                &cand_safe,
+                &admitted_v2,
+                Some((
+                    verified.baseline().world_hash(),
+                    verified.baseline().law_hash(),
+                    &head_v1,
+                )),
+            )
+            .unwrap_err();
+            drop(guard);
+            assert!(ws.join(".lenrek/WAL").exists());
+            assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v2\n");
+
+            // Simulate rollback path (HEAD still at v1) AND corrupt v1's CAS blob for `a.txt`!
+            fs::write(ws.join(".lenrek/HEAD"), format!("{head_v1}\n")).unwrap();
+            let v1_sha = hash_blob(b"v1\n");
+            let blob_p = ws.join(".lenrek/objects").join(&v1_sha);
+            fs::set_permissions(&blob_p, fs::Permissions::from_mode(0o644)).unwrap();
+            fs::write(&blob_p, b"CORRUPT_PAYLOAD\n").unwrap();
+
+            let ws_safe = SafeDir::open_root(&ws).unwrap();
+            let err = recover_wal_if_present(&ws, &ws_safe).unwrap_err();
+            assert!(
+                matches!(err, LenrekError::Tampered(ref m) if m.contains("hash mismatch")),
+                "expected Tampered on corrupt CAS blob in WAL recovery, got {err:?}"
+            );
+            assert!(
+                ws.join(".lenrek/WAL").exists(),
+                "WAL must remain intact when CAS blob verification fails"
+            );
+            assert_eq!(
+                fs::read_to_string(ws.join("a.txt")).unwrap(),
+                "v2\n",
+                "live file must NOT be overwritten with corrupt CAS bytes"
+            );
+            assert_eq!(
+                fs::read_dir(ws.join(".lenrek/tmp")).unwrap().count(),
+                0,
+                "failed staged file must be unlinked"
+            );
+            let _ = head_v2;
+        }
+    }
+
+    #[test]
+    fn l6_genesis_refuses_preexisting_wal_and_non_creating_store_open() {
+        use std::os::unix::fs::symlink;
+
+        // 1. Uninitialized workspace: open_store_dirs, recover_wal_if_present, and revert_head
+        //    (both dry_run and non-dry_run) all fail WITHOUT creating `.lenrek/`.
+        let tmp_uninit = TempDir::new().unwrap();
+        let ws_uninit = tmp_uninit.path().join("ws");
+        fs::create_dir_all(&ws_uninit).unwrap();
+        fs::write(ws_uninit.join("lenrek.toml"), TEST_TOML).unwrap();
+        let ws_uninit_safe = SafeDir::open_root(&ws_uninit).unwrap();
+
+        assert!(matches!(
+            open_store_dirs(&ws_uninit_safe),
+            Err(LenrekError::Invalid(_))
+        ));
+        assert!(matches!(
+            recover_wal_if_present(&ws_uninit, &ws_uninit_safe),
+            Err(LenrekError::Invalid(_))
+        ));
+        assert!(matches!(
+            revert_head(&ws_uninit, true, |_, _, _| true),
+            Err(LenrekError::Invalid(_))
+        ));
+        assert!(matches!(
+            revert_head(&ws_uninit, false, |_, _, _| true),
+            Err(LenrekError::Invalid(_))
+        ));
+        assert!(
+            !ws_uninit.join(".lenrek").exists(),
+            "read-only/revert/WAL-recovery calls must never create .lenrek/"
+        );
+
+        // 2. Genesis commit_admitted refuses pre-existing `.lenrek/WAL` (both regular WAL whose
+        //    rollback would delete/clobber live files, and dangling symlink WAL) without modifying disk.
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join(".lenrek/objects")).unwrap();
+        fs::create_dir_all(ws.join(".lenrek/nodes")).unwrap();
+        fs::create_dir_all(ws.join(".lenrek/tmp")).unwrap();
+        fs::write(ws.join("lenrek.toml"), TEST_TOML).unwrap();
+        fs::write(ws.join("precious.txt"), "do-not-delete\n").unwrap();
+
+        let (ws_safe, u0, law0) = scan_workspace(&ws).unwrap();
+        let genesis = admit_genesis(
+            &u0,
+            &authorize_law_amend(&law0, true).unwrap(),
+            test_metrics(),
+            None,
+        )
+        .unwrap();
+
+        // Plant a regular WAL whose inverse would DELETE `precious.txt`!
+        let evil_wal = WalEntry {
+            target_head: Some("a".repeat(64)),
+            delta: vec![DeltaEntry {
+                path: "precious.txt".into(),
+                old: None,
+                new: Some(Entry::File {
+                    sha256: hash_blob(b"do-not-delete\n"),
+                    exec: false,
+                }),
+            }],
+        };
+        fs::write(
+            ws.join(".lenrek/WAL"),
+            serde_json::to_vec_pretty(&evil_wal).unwrap(),
+        )
+        .unwrap();
+
+        let err_reg = commit_admitted(&ws, &ws_safe, &genesis, None).unwrap_err();
+        assert!(
+            matches!(err_reg, LenrekError::Tampered(ref m) if m.contains("unresolved .lenrek/WAL during genesis")),
+            "expected Tampered genesis WAL refusal, got {err_reg:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("precious.txt")).unwrap(),
+            "do-not-delete\n",
+            "Genesis must NEVER roll back a pre-existing WAL against live disk"
+        );
+        assert!(ws.join(".lenrek/WAL").exists());
+        assert!(!ws.join(".lenrek/HEAD").exists());
+
+        // Also refuse a dangling symlink at `.lenrek/WAL` during Genesis.
+        fs::remove_file(ws.join(".lenrek/WAL")).unwrap();
+        symlink("/nonexistent/wal_target", ws.join(".lenrek/WAL")).unwrap();
+        let err_sym = commit_admitted(&ws, &ws_safe, &genesis, None).unwrap_err();
+        assert!(
+            matches!(err_sym, LenrekError::Tampered(ref m) if m.contains("unresolved .lenrek/WAL during genesis")),
+            "expected Tampered on symlinked WAL during genesis, got {err_sym:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("precious.txt")).unwrap(),
+            "do-not-delete\n"
+        );
+        assert!(!ws.join(".lenrek/HEAD").exists());
     }
 }

@@ -25,6 +25,15 @@ fn verify_py() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("verify.py")
 }
 
+fn write_stdin_ignore_epipe(child: &mut std::process::Child, data: &str) {
+    if let Some(mut sin) = child.stdin.take()
+        && let Err(e) = sin.write_all(data.as_bytes())
+        && e.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        panic!("write stdin: {e}");
+    }
+}
+
 fn run_lenrek_with_env(
     ws: &Path,
     cache: &Path,
@@ -50,10 +59,8 @@ fn run_lenrek_with_env(
         cmd.env(k, v);
     }
     let mut child = cmd.spawn().expect("spawn lenrek");
-    if let Some(data) = stdin_data
-        && let Some(mut sin) = child.stdin.take()
-    {
-        sin.write_all(data.as_bytes()).unwrap();
+    if let Some(data) = stdin_data {
+        write_stdin_ignore_epipe(&mut child, data);
     }
     child.wait_with_output().expect("wait lenrek")
 }
@@ -5954,10 +5961,8 @@ fn run_lenrek_home_env(
         }
     }
     let mut child = cmd.spawn().expect("spawn lenrek");
-    if let Some(data) = stdin_data
-        && let Some(mut sin) = child.stdin.take()
-    {
-        sin.write_all(data.as_bytes()).unwrap();
+    if let Some(data) = stdin_data {
+        write_stdin_ignore_epipe(&mut child, data);
     }
     child.wait_with_output().expect("wait lenrek")
 }
@@ -8010,10 +8015,8 @@ fn p2_h9b_actor_deep_0000_cleanup_and_tracked_over_path_max_under_ulimit_256() {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().expect("spawn under ulimit -n 256");
-        if let Some(data) = stdin_data
-            && let Some(mut sin) = child.stdin.take()
-        {
-            sin.write_all(data.as_bytes()).unwrap();
+        if let Some(data) = stdin_data {
+            write_stdin_ignore_epipe(&mut child, data);
         }
         child.wait_with_output().expect("wait under ulimit -n 256")
     };
@@ -9011,10 +9014,8 @@ os.execv(cmd[0], cmd)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         let mut child = cmd.spawn().expect("spawn seccomp helper");
-        if let Some(data) = stdin_data
-            && let Some(mut sin) = child.stdin.take()
-        {
-            sin.write_all(data.as_bytes()).unwrap();
+        if let Some(data) = stdin_data {
+            write_stdin_ignore_epipe(&mut child, data);
         }
         child.wait_with_output().expect("wait seccomp helper")
     };
@@ -9820,4 +9821,856 @@ weight = 10
         Some(0)
     );
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}
+
+#[test]
+fn p4_m17_verify_py_passes_with_and_without_fcntl() {
+    let cfg = r#"
+[law]
+collapse = "auto"
+
+[[invariant]]
+name = "ok"
+cmd = ["test", "-f", "ready.txt"]
+weight = 5
+"#;
+    let (_tmp, ws, cache, home) = setup_ws(cfg);
+    fs::write(ws.join("a.txt"), "v1\n").unwrap();
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--trust-law", "--", "touch", "ready.txt"],
+            None,
+        )
+        .status
+        .code(),
+        Some(0)
+    );
+
+    // 1. Normal verify.py run passes.
+    let v_norm = run_verify_py(&ws);
+    assert_eq!(
+        v_norm.status.code(),
+        Some(0),
+        "verify.py normal stderr: {}",
+        String::from_utf8_lossy(&v_norm.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&v_norm.stdout).starts_with("VERIFIED 2 nodes "),
+        "stdout: {}",
+        String::from_utf8_lossy(&v_norm.stdout)
+    );
+
+    // 2. Imported and executed with `sys.modules["fcntl"] = None` degrades cleanly and passes.
+    let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let py_no_fcntl = Command::new("python3")
+        .arg("-B")
+        .arg("-c")
+        .arg(
+            r#"
+import pathlib, sys
+sys.modules["fcntl"] = None
+sys.path.insert(0, sys.argv[1])
+import verify
+assert verify.fcntl is None, f"expected fcntl=None, got {verify.fcntl!r}"
+verify.verify_workspace(pathlib.Path(sys.argv[2]))
+"#,
+        )
+        .arg(&repo_dir)
+        .arg(&ws)
+        .output()
+        .expect("run python3 without fcntl");
+    assert_eq!(
+        py_no_fcntl.status.code(),
+        Some(0),
+        "verify.py without fcntl failed: stderr={}",
+        String::from_utf8_lossy(&py_no_fcntl.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&py_no_fcntl.stdout).starts_with("VERIFIED 2 nodes "),
+        "stdout: {}",
+        String::from_utf8_lossy(&py_no_fcntl.stdout)
+    );
+    assert!(
+        py_no_fcntl.stderr.is_empty(),
+        "unexpected stderr: {}",
+        String::from_utf8_lossy(&py_no_fcntl.stderr)
+    );
+}
+
+#[test]
+fn p4_l2_worldstep_config_tamper_rejected_and_forged_node_tampered_symmetry() {
+    let cfg = r#"
+[law]
+collapse = "auto"
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 10
+"#;
+    let (_tmp, ws, cache, home) = setup_ws(cfg);
+    fs::write(ws.join("src.txt"), "v1\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Part A: Actor tampering with lenrek.toml in `lenrek run` MUST return exit 1 (REJECTED:), never exit 2.
+    for (label, script) in [
+        ("rm lenrek.toml", "rm lenrek.toml"),
+        (
+            "symlink lenrek.toml",
+            "rm lenrek.toml && ln -s src.txt lenrek.toml",
+        ),
+        ("dir lenrek.toml", "rm lenrek.toml && mkdir lenrek.toml"),
+        ("broken TOML lenrek.toml", "echo '[[bad' > lenrek.toml"),
+        ("modified lenrek.toml", "echo '# extra' >> lenrek.toml"),
+    ] {
+        let out = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--trust-law", "--", "sh", "-c", script],
+            Some("y\n"),
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: expected exit 1 (REJECTED), got {:?}; stderr={stderr}",
+            out.status.code()
+        );
+        assert!(
+            stderr.contains("REJECTED:"),
+            "{label}: expected REJECTED: on stderr, got: {stderr}"
+        );
+    }
+    assert_eq!(fs::read_to_string(ws.join("lenrek.toml")).unwrap(), cfg);
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Part B: Forged nodes (bad delta path, NUL symlink target, malformed stored config TOML)
+    // MUST return Tampered (exit 1, TAMPERED:) on BOTH `lenrek verify` and `verify.py` (and `load_node`).
+    let head_id = fs::read_to_string(ws.join(".lenrek/HEAD"))
+        .unwrap()
+        .trim()
+        .to_string();
+    let node_path = ws.join(format!(".lenrek/nodes/{head_id}.json"));
+    let orig_node_bytes = fs::read(&node_path).unwrap();
+    let orig_node: ProofNode = serde_json::from_slice(&orig_node_bytes).unwrap();
+    let nodes_dir = SafeDir::open_root(&ws)
+        .unwrap()
+        .open_subdir(".lenrek/nodes")
+        .unwrap();
+
+    // Case 1: Bad delta path (`../escape`).
+    {
+        let mut forged = orig_node.clone();
+        forged.delta.push(DeltaEntry {
+            path: "../escape".into(),
+            old: None,
+            new: Some(Entry::File {
+                sha256: hash_blob(b"x"),
+                exec: false,
+            }),
+        });
+        fs::set_permissions(&node_path, fs::Permissions::from_mode(0o644)).unwrap();
+        fs::write(&node_path, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
+        assert!(matches!(
+            load_node(&nodes_dir, &head_id),
+            Err(LenrekError::Tampered(_))
+        ));
+        let rv = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        let pv = run_verify_py(&ws);
+        assert_eq!(rv.status.code(), Some(1), "rust verify bad-path");
+        assert!(String::from_utf8_lossy(&rv.stderr).contains("TAMPERED:"));
+        assert_eq!(pv.status.code(), Some(1), "verify.py bad-path");
+        assert!(String::from_utf8_lossy(&pv.stderr).contains("TAMPERED:"));
+    }
+
+    // Case 2: NUL in symlink target (`a\0b`).
+    {
+        let mut forged = orig_node.clone();
+        forged.delta.push(DeltaEntry {
+            path: "bad_link".into(),
+            old: None,
+            new: Some(Entry::Symlink {
+                target: "a\0b".into(),
+            }),
+        });
+        fs::write(&node_path, serde_json::to_vec_pretty(&forged).unwrap()).unwrap();
+        assert!(matches!(
+            load_node(&nodes_dir, &head_id),
+            Err(LenrekError::Tampered(_))
+        ));
+        let rv = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        let pv = run_verify_py(&ws);
+        assert_eq!(rv.status.code(), Some(1), "rust verify NUL-symlink");
+        assert!(String::from_utf8_lossy(&rv.stderr).contains("TAMPERED:"));
+        assert_eq!(pv.status.code(), Some(1), "verify.py NUL-symlink");
+        assert!(String::from_utf8_lossy(&pv.stderr).contains("TAMPERED:"));
+    }
+
+    // Restore original node and confirm valid again.
+    fs::write(&node_path, &orig_node_bytes).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Case 3: Sealed Genesis node whose CAS `lenrek.toml` blob is malformed TOML (`[[bad`) ->
+    // BOTH `lenrek verify` and `verify.py` exit 1 with `TAMPERED:` (never exit 2!).
+    {
+        let bad_cfg = b"[[bad\n";
+        let bad_cfg_sha = hash_blob(bad_cfg);
+        fs::write(ws.join(".lenrek/objects").join(&bad_cfg_sha), bad_cfg).unwrap();
+        let bad_cfg_entry = Entry::File {
+            sha256: bad_cfg_sha,
+            exec: false,
+        };
+        let mut bad_p = Tree::new();
+        bad_p.insert("lenrek.toml".into(), bad_cfg_entry.clone());
+        let bad_node = ProofNode {
+            version: SCHEMA_VERSION,
+            kind: StepKind::Genesis,
+            parent: None,
+            message: None,
+            w1: hash_world(&Tree::new()).unwrap(),
+            w2: hash_world(&Tree::new()).unwrap(),
+            l1: hash_law(&Tree::new()).unwrap(),
+            l2: hash_law(&bad_p).unwrap(),
+            before: None,
+            after: Metrics {
+                energy: 0,
+                passed: vec![],
+            },
+            confirmation: Confirmation::LawAmend,
+            delta: vec![DeltaEntry {
+                path: "lenrek.toml".into(),
+                old: None,
+                new: Some(bad_cfg_entry),
+            }],
+            node_hash: String::new(),
+        }
+        .seal()
+        .unwrap();
+        let bad_id = bad_node.node_hash.clone();
+        fs::write(
+            ws.join(format!(".lenrek/nodes/{bad_id}.json")),
+            serde_json::to_vec_pretty(&bad_node).unwrap(),
+        )
+        .unwrap();
+        fs::write(ws.join(".lenrek/HEAD"), format!("{bad_id}\n")).unwrap();
+
+        let rv = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        let pv = run_verify_py(&ws);
+        assert_eq!(
+            rv.status.code(),
+            Some(1),
+            "rust verify malformed stored TOML: stderr={}",
+            String::from_utf8_lossy(&rv.stderr)
+        );
+        assert!(String::from_utf8_lossy(&rv.stderr).contains("TAMPERED:"));
+        assert_eq!(
+            pv.status.code(),
+            Some(1),
+            "verify.py malformed stored TOML: stderr={}",
+            String::from_utf8_lossy(&pv.stderr)
+        );
+        assert!(String::from_utf8_lossy(&pv.stderr).contains("TAMPERED:"));
+    }
+}
+
+#[test]
+fn p4_l3_cross_device_tmpfs_store_artifacts_rejected_by_both_verifiers() {
+    if std::env::var_os("LENREK_TEST_L3_XDEV_NS").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new("unshare")
+            .args([
+                "-Urm",
+                "--",
+                exe.to_str().unwrap(),
+                "--exact",
+                "p4_l3_cross_device_tmpfs_store_artifacts_rejected_by_both_verifiers",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LENREK_TEST_L3_XDEV_NS", "1")
+            .output()
+            .expect("unshare -Urm failed");
+        assert!(
+            out.status.success(),
+            "xdev mountns subtest failed (rc={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    struct UmountGuard(PathBuf);
+    impl Drop for UmountGuard {
+        fn drop(&mut self) {
+            let _ = Command::new("umount").arg(&self.0).status();
+        }
+    }
+
+    let cfg = r#"
+[law]
+collapse = "ask"
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 1
+"#;
+    let (tmp, ws, cache, home) = setup_ws(cfg);
+    fs::write(ws.join("a.txt"), "payload\n").unwrap();
+
+    // Initialize store via library calls (no nested userns needed inside unshare -Urm).
+    let (ws_safe, u0, law0) = scan_workspace(&ws).unwrap();
+    let auth = authorize_law_amend(&law0, true).unwrap();
+    let genesis = admit_genesis(
+        &u0,
+        &auth,
+        Metrics {
+            energy: 0,
+            passed: vec!["ok".into()],
+        },
+        Some("genesis".into()),
+    )
+    .unwrap();
+    let head_id = genesis.node.node_hash.clone();
+    commit_admitted(&ws, &ws_safe, &genesis, None).unwrap();
+
+    // Baseline check: both verifiers exit 0.
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+    let ws_dev = fs::symlink_metadata(&ws).unwrap().dev();
+    let xdev = tmp.path().join("xdev_tmpfs");
+    fs::create_dir(&xdev).unwrap();
+    assert!(
+        Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&xdev)
+            .status()
+            .expect("mount tmpfs")
+            .success(),
+        "mount -t tmpfs failed"
+    );
+    let _xdev_guard = UmountGuard(xdev.clone());
+    let xdev_dev = fs::symlink_metadata(&xdev).unwrap().dev();
+    assert_ne!(ws_dev, xdev_dev, "tmpfs must have a distinct st_dev");
+
+    let blob_sha = hash_blob(b"payload\n");
+    let cases = [
+        (".lenrek/HEAD", ws.join(".lenrek/HEAD"), xdev.join("HEAD")),
+        (
+            ".lenrek/nodes/<h>.json",
+            ws.join(format!(".lenrek/nodes/{head_id}.json")),
+            xdev.join("node.json"),
+        ),
+        (
+            ".lenrek/objects/<sha>",
+            ws.join(format!(".lenrek/objects/{blob_sha}")),
+            xdev.join("blob"),
+        ),
+    ];
+
+    for (label, target, staging) in cases {
+        fs::copy(&target, &staging).unwrap();
+        assert!(
+            Command::new("mount")
+                .args(["--bind"])
+                .arg(&staging)
+                .arg(&target)
+                .status()
+                .expect("mount --bind file")
+                .success(),
+            "mount --bind failed for {label}"
+        );
+        let _file_guard = UmountGuard(target.clone());
+        assert_eq!(
+            fs::symlink_metadata(&target).unwrap().dev(),
+            xdev_dev,
+            "{label} must reside on cross-device tmpfs"
+        );
+
+        let rv = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        let r_err = String::from_utf8_lossy(&rv.stderr);
+        assert_eq!(
+            rv.status.code(),
+            Some(1),
+            "{label}: lenrek verify expected exit 1, got {:?}; stderr={r_err}",
+            rv.status.code()
+        );
+        assert!(
+            r_err.contains("TAMPERED:"),
+            "{label}: lenrek verify stderr missing TAMPERED:: {r_err}"
+        );
+
+        let pv = run_verify_py(&ws);
+        let p_err = String::from_utf8_lossy(&pv.stderr);
+        assert_eq!(
+            pv.status.code(),
+            Some(1),
+            "{label}: verify.py expected exit 1, got {:?}; stderr={p_err}",
+            pv.status.code()
+        );
+        assert!(
+            p_err.contains("TAMPERED:"),
+            "{label}: verify.py stderr missing TAMPERED:: {p_err}"
+        );
+
+        drop(_file_guard);
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0),
+            "{label}: lenrek verify should pass after umount"
+        );
+        assert_eq!(
+            run_verify_py(&ws).status.code(),
+            Some(0),
+            "{label}: verify.py should pass after umount"
+        );
+    }
+
+    // Bonus: cross-device directory mount on `.lenrek/nodes/` also returns exit 1 TAMPERED on both.
+    let nodes_dir = ws.join(".lenrek/nodes");
+    let saved_node = fs::read(nodes_dir.join(format!("{head_id}.json"))).unwrap();
+    assert!(
+        Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&nodes_dir)
+            .status()
+            .expect("mount tmpfs on nodes/")
+            .success()
+    );
+    let _nodes_guard = UmountGuard(nodes_dir.clone());
+    fs::write(nodes_dir.join(format!("{head_id}.json")), &saved_node).unwrap();
+    assert_ne!(fs::symlink_metadata(&nodes_dir).unwrap().dev(), ws_dev);
+
+    let rv_dir = run_lenrek(&ws, &cache, &home, &["verify"], None);
+    let pv_dir = run_verify_py(&ws);
+    assert_eq!(rv_dir.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&rv_dir.stderr).contains("TAMPERED:"));
+    assert_eq!(pv_dir.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&pv_dir.stderr).contains("TAMPERED:"));
+
+    drop(_nodes_guard);
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}
+
+#[test]
+fn p4_l4_verify_py_rust_blank_and_fd_pinned_store_and_blob_checks() {
+    use std::os::unix::fs::symlink;
+
+    let repo_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+
+    // Part A: RUST_BLANK (U+001C..=U+001F) rejected in lockstep by Rust & verify.py across all 5 fields.
+    for cp in ["\\u001c", "\\u001d", "\\u001e", "\\u001f"] {
+        let cases = [
+            (
+                "read_allow",
+                format!(
+                    "[law]\nread_allow = [\"{cp}\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n"
+                ),
+            ),
+            (
+                "rw_allow",
+                format!(
+                    "[law]\nrw_allow = [\"{cp}\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n"
+                ),
+            ),
+            (
+                "env_allow",
+                format!(
+                    "[law]\nenv_allow = [\"{cp}\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n"
+                ),
+            ),
+            (
+                "invariant.name",
+                format!("[[invariant]]\nname = \"{cp}\"\ncmd = [\"true\"]\nweight = 1\n"),
+            ),
+            (
+                "cmd[0]",
+                format!("[[invariant]]\nname = \"ok\"\ncmd = [\"{cp}\"]\nweight = 1\n"),
+            ),
+        ];
+        for (field, toml_src) in cases {
+            assert!(
+                matches!(
+                    lenrek::store::parse_law_toml(&toml_src),
+                    Err(LenrekError::Invalid(_))
+                ),
+                "Rust should reject {cp} in {field}"
+            );
+            let py = Command::new("python3")
+                .arg("-B")
+                .arg("-c")
+                .arg(
+                    r#"
+import sys
+sys.path.insert(0, sys.argv[1])
+import verify
+verify.validate_law(verify.load_toml_strict(sys.argv[2].encode("utf-8")))
+"#,
+                )
+                .arg(&repo_dir)
+                .arg(&toml_src)
+                .output()
+                .expect("run verify.py validate_law");
+            let stderr = String::from_utf8_lossy(&py.stderr);
+            assert_eq!(
+                py.status.code(),
+                Some(1),
+                "verify.py should reject {cp} in {field}: stderr={stderr}"
+            );
+            assert!(
+                stderr.contains("TAMPERED:") && !stderr.contains("Traceback"),
+                "verify.py {cp} in {field}: unexpected stderr={stderr}"
+            );
+        }
+    }
+
+    // Part B: FD-pinned check_store_dir and check_blob on dangling symlink, live symlink, FIFO, and wrong type.
+    let cfg = r#"
+[law]
+collapse = "ask"
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 1
+"#;
+    let (tmp, ws, cache, home) = setup_ws(cfg);
+    fs::write(ws.join("a.txt"), "blob-bytes\n").unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+    let timeout = std::time::Duration::from_secs(5);
+    let run_verify_py_bounded = || -> Output {
+        let child = Command::new("python3")
+            .arg(verify_py())
+            .arg(&ws)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn verify.py");
+        wait_for_child_with_timeout(child, timeout)
+    };
+    let assert_py_tampered_clean = |label: &str| {
+        let out = run_verify_py_bounded();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "{label}: expected exit 1, got {:?}; stderr={stderr}",
+            out.status.code()
+        );
+        assert!(
+            stderr.contains("TAMPERED:") && !stderr.contains("Traceback"),
+            "{label}: expected clean TAMPERED: without Traceback; stderr={stderr}"
+        );
+    };
+
+    // B1: Blob checks (dangling symlink, live symlink to valid bytes, FIFO, directory).
+    let blob_sha = hash_blob(b"blob-bytes\n");
+    let blob_p = ws.join(".lenrek/objects").join(&blob_sha);
+    let saved_blob = fs::read(&blob_p).unwrap();
+    let real_copy = tmp.path().join("valid_blob_copy");
+    fs::write(&real_copy, &saved_blob).unwrap();
+
+    fs::remove_file(&blob_p).unwrap();
+    symlink("/nonexistent/blob_target", &blob_p).unwrap();
+    assert_py_tampered_clean("blob dangling symlink");
+    fs::remove_file(&blob_p).unwrap();
+
+    symlink(&real_copy, &blob_p).unwrap();
+    assert_py_tampered_clean("blob live symlink");
+    fs::remove_file(&blob_p).unwrap();
+
+    assert!(
+        Command::new("mkfifo")
+            .arg(&blob_p)
+            .status()
+            .expect("mkfifo blob")
+            .success()
+    );
+    assert_py_tampered_clean("blob FIFO");
+    fs::remove_file(&blob_p).unwrap();
+
+    fs::create_dir(&blob_p).unwrap();
+    assert_py_tampered_clean("blob dir");
+    fs::remove_dir(&blob_p).unwrap();
+
+    // Restore valid blob and confirm clean pass.
+    fs::write(&blob_p, &saved_blob).unwrap();
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+    // B2: Store dir checks (.lenrek/objects): dangling symlink, live symlink, FIFO, regular file.
+    let objs_p = ws.join(".lenrek/objects");
+    let objs_backup = tmp.path().join("objects_backup");
+    fs::rename(&objs_p, &objs_backup).unwrap();
+
+    symlink("/nonexistent/objs_dir", &objs_p).unwrap();
+    assert_py_tampered_clean("store dir dangling symlink");
+    fs::remove_file(&objs_p).unwrap();
+
+    symlink(&objs_backup, &objs_p).unwrap();
+    assert_py_tampered_clean("store dir live symlink");
+    fs::remove_file(&objs_p).unwrap();
+
+    assert!(
+        Command::new("mkfifo")
+            .arg(&objs_p)
+            .status()
+            .expect("mkfifo store dir")
+            .success()
+    );
+    assert_py_tampered_clean("store dir FIFO");
+    fs::remove_file(&objs_p).unwrap();
+
+    fs::write(&objs_p, b"not-a-dir").unwrap();
+    assert_py_tampered_clean("store dir regular file");
+    fs::remove_file(&objs_p).unwrap();
+
+    fs::rename(&objs_backup, &objs_p).unwrap();
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}
+
+#[test]
+fn p4_l6_revert_non_creating_reader_lock_sh_and_genesis_wal_refusal() {
+    let cfg = r#"
+[law]
+collapse = "auto"
+
+[[invariant]]
+name = "ok"
+cmd = ["test", "-f", "done.txt"]
+weight = 5
+"#;
+
+    // 1. `lenrek revert` (and `--collapse never`) in uninitialized dir fails WITHOUT creating `.lenrek/`.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(cfg);
+        for args in [&["revert"][..], &["revert", "--collapse", "never"][..]] {
+            let out = run_lenrek(&ws, &cache, &home, args, Some("y\n"));
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "{args:?} expected exit 2, stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                !ws.join(".lenrek").exists(),
+                "{args:?} must NEVER create .lenrek/ in uninitialized workspace"
+            );
+        }
+    }
+
+    // 2. `cmd_log`, `cmd_show`, and dry-run `cmd_revert` block on active `LOCK_EX` (proved via /proc/locks)
+    //    AND succeed cleanly on read-only `0555 .lenrek/`.
+    {
+        struct RestoreDirs(Vec<PathBuf>);
+        impl Drop for RestoreDirs {
+            fn drop(&mut self) {
+                for p in &self.0 {
+                    let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+                }
+            }
+        }
+
+        let (_tmp, ws, cache, home) = setup_ws(cfg);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &["run", "--trust-law", "--", "touch", "done.txt"],
+                None,
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+
+        let store = SafeDir::open_root(&ws)
+            .unwrap()
+            .open_subdir(".lenrek")
+            .unwrap();
+        let ex_lock = lock_exclusive(&store, "LOCK").unwrap();
+        let lock_ino = fs::symlink_metadata(ws.join(".lenrek/LOCK")).unwrap().ino();
+        let timeout = std::time::Duration::from_secs(5);
+
+        let spawn_reader = |args: &[&str]| {
+            Command::new(bin())
+                .args(args)
+                .current_dir(&ws)
+                .env("XDG_RUNTIME_DIR", &cache)
+                .env("XDG_CACHE_HOME", &cache)
+                .env("HOME", &home)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn reader")
+        };
+
+        let mut c_log = spawn_reader(&["log"]);
+        let mut c_show = spawn_reader(&["show"]);
+        let mut c_rev = spawn_reader(&["revert", "--collapse", "never"]);
+
+        wait_for_flock_waiter(&mut c_log, lock_ino, "READ", timeout);
+        wait_for_flock_waiter(&mut c_show, lock_ino, "READ", timeout);
+        wait_for_flock_waiter(&mut c_rev, lock_ino, "READ", timeout);
+
+        // Release LOCK_EX -> all three readers unblock and exit 0.
+        drop(ex_lock);
+        let o_log = wait_for_child_with_timeout(c_log, timeout);
+        let o_show = wait_for_child_with_timeout(c_show, timeout);
+        let o_rev = wait_for_child_with_timeout(c_rev, timeout);
+        assert_eq!(
+            o_log.status.code(),
+            Some(0),
+            "log stderr: {}",
+            String::from_utf8_lossy(&o_log.stderr)
+        );
+        assert_eq!(
+            o_show.status.code(),
+            Some(0),
+            "show stderr: {}",
+            String::from_utf8_lossy(&o_show.stderr)
+        );
+        assert_eq!(
+            o_rev.status.code(),
+            Some(0),
+            "dry-run revert stderr: {}",
+            String::from_utf8_lossy(&o_rev.stderr)
+        );
+        assert!(String::from_utf8_lossy(&o_rev.stdout).starts_with("DRY-RUN REVERT "));
+
+        // Now freeze `.lenrek/` tree as 0555 read-only -> all three still succeed cleanly.
+        let ro_dirs = vec![
+            ws.join(".lenrek/objects"),
+            ws.join(".lenrek/nodes"),
+            ws.join(".lenrek/tmp"),
+            ws.join(".lenrek"),
+        ];
+        let _restore = RestoreDirs(vec![
+            ws.join(".lenrek"),
+            ws.join(".lenrek/objects"),
+            ws.join(".lenrek/nodes"),
+            ws.join(".lenrek/tmp"),
+        ]);
+        for d in &ro_dirs {
+            fs::set_permissions(d, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+        for (label, args) in [
+            ("log on 0555", &["log"][..]),
+            ("show on 0555", &["show"][..]),
+            (
+                "dry-run revert on 0555",
+                &["revert", "--collapse", "never"][..],
+            ),
+        ] {
+            let out = run_lenrek(&ws, &cache, &home, args, None);
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{label} failed: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    // 3. CLI `lenrek init` refuses pre-existing `.lenrek/WAL` without modifying live disk.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(cfg);
+        fs::write(ws.join("precious.txt"), "keep-me\n").unwrap();
+        fs::create_dir_all(ws.join(".lenrek/objects")).unwrap();
+        fs::create_dir_all(ws.join(".lenrek/nodes")).unwrap();
+        fs::create_dir_all(ws.join(".lenrek/tmp")).unwrap();
+        let evil_wal = WalEntry {
+            target_head: Some("b".repeat(64)),
+            delta: vec![DeltaEntry {
+                path: "precious.txt".into(),
+                old: None,
+                new: Some(Entry::File {
+                    sha256: hash_blob(b"keep-me\n"),
+                    exec: false,
+                }),
+            }],
+        };
+        fs::write(
+            ws.join(".lenrek/WAL"),
+            serde_json::to_vec_pretty(&evil_wal).unwrap(),
+        )
+        .unwrap();
+
+        let out = run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "init with preexisting WAL expected exit 1, stderr={stderr}"
+        );
+        assert!(
+            stderr.contains("TAMPERED:")
+                && stderr.contains("unresolved .lenrek/WAL during genesis"),
+            "unexpected stderr: {stderr}"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("precious.txt")).unwrap(),
+            "keep-me\n",
+            "live disk must not be rolled back or modified during refused Genesis"
+        );
+        assert!(ws.join(".lenrek/WAL").exists());
+        assert!(!ws.join(".lenrek/HEAD").exists());
+    }
 }

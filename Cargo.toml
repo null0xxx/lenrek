@@ -16,3 +16,6 @@ toml = "0.8"
 
 [dev-dependencies]
 tempfile = "3.19"
+
+[profile.release]
+strip = true

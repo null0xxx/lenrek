@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
-"""Independent zero-dependency proof verifier for lenrek (implements LAW.md Schema v1)."""
+"""Independent zero-dependency proof verifier for lenrek (implements LAW.md Schema v1).
 
-import fcntl
+Requires Python 3.11+ stdlib on POSIX systems with dir_fd (O_NOFOLLOW/O_DIRECTORY)
+traversal (avoiding PATH_MAX and path-based TOCTOU); degrades safely without advisory
+LOCK_SH when fcntl is unavailable.
+"""
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import os
@@ -30,6 +38,11 @@ RUST_WS = (
     "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
     "\u2007\u2008\u2009\u200a\u2028\u2029\u202f\u205f\u3000"
 )
+RUST_BLANK = RUST_WS + "\x1c\x1d\x1e\x1f"
+O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
+O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
+O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 
 def fail(msg: str) -> None:
@@ -85,14 +98,6 @@ def enc_opt_e(e: dict | None) -> bytes:
 
 def hash_blob(data: bytes) -> str:
     return h256(b"lenrek:blob:v1\0" + data)
-
-
-def hash_blob_file(path: pathlib.Path) -> str:
-    h = hashlib.sha256(b"lenrek:blob:v1\0")
-    with open(path, "rb") as f:
-        while chunk := f.read(BUF_SIZE):
-            h.update(chunk)
-    return h.hexdigest()
 
 
 def hash_blob_fd(fd: int) -> str:
@@ -195,12 +200,12 @@ def validate_law(spec: object) -> dict:
             canon_law[k] = sorted(set(vals))
         elif k in ("read_allow", "rw_allow"):
             for p in vals:
-                if not isinstance(p, str) or not p.strip() or "\0" in p:
+                if not isinstance(p, str) or not p.strip(RUST_BLANK) or "\0" in p:
                     fail(f"invalid {k} `{p}`")
             canon_law[k] = list(vals)
         elif k == "env_allow":
             for e in vals:
-                if not isinstance(e, str) or not e.strip() or "=" in e or "\0" in e:
+                if not isinstance(e, str) or not e.strip(RUST_BLANK) or "=" in e or "\0" in e:
                     fail(f"invalid env_allow `{e}`")
             canon_law[k] = sorted(set(vals))
     invs = spec.get("invariant", [])
@@ -211,10 +216,10 @@ def validate_law(spec: object) -> dict:
         if not isinstance(inv, dict) or set(inv.keys()) != {"name", "cmd", "weight"}:
             fail("invalid [[invariant]] fields")
         name, cmd, w = inv["name"], inv["cmd"], inv["weight"]
-        if not isinstance(name, str) or not name.strip() or "\0" in name or name in seen:
+        if not isinstance(name, str) or not name.strip(RUST_BLANK) or "\0" in name or name in seen:
             fail(f"invalid or duplicate invariant `{name}`")
         seen.add(name)
-        if not isinstance(cmd, list) or not cmd or any(not isinstance(c, str) or "\0" in c for c in cmd) or not cmd[0].strip():
+        if not isinstance(cmd, list) or not cmd or any(not isinstance(c, str) or "\0" in c for c in cmd) or not cmd[0].strip(RUST_BLANK):
             fail(f"invalid cmd for `{name}`")
         if type(w) is not int or w <= 0:
             fail(f"invalid weight for `{name}`")
@@ -274,7 +279,7 @@ def verify_energy(spec: dict, m: dict) -> None:
 
 
 def open_dir_segments(root_fd: int, segs: list[str], root_dev: int) -> int:
-    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    dir_flags = os.O_RDONLY | O_DIRECTORY | O_CLOEXEC
     if not segs:
         fd = os.open(".", dir_flags, dir_fd=root_fd)
         try:
@@ -284,7 +289,7 @@ def open_dir_segments(root_fd: int, segs: list[str], root_dev: int) -> int:
         except BaseException:
             os.close(fd)
             raise
-    step_flags = dir_flags | os.O_NOFOLLOW
+    step_flags = dir_flags | O_NOFOLLOW
     cur: int | None = None
     try:
         for seg in segs:
@@ -304,10 +309,12 @@ def open_dir_segments(root_fd: int, segs: list[str], root_dev: int) -> int:
         raise
 
 
-def scan_live_disk(ws: pathlib.Path, law: dict) -> dict[str, dict]:
-    root_fd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+def scan_live_disk(ws: pathlib.Path, law: dict, expected_root_dev: int | None = None) -> dict[str, dict]:
+    root_fd = os.open(ws, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
     try:
         root_dev = os.fstat(root_fd).st_dev
+        if expected_root_dev is not None and root_dev != expected_root_dev:
+            fail("cross-device workspace root")
         out: dict[str, dict] = {}
         stack: list[list[str]] = [[]]
         while stack:
@@ -344,7 +351,7 @@ def scan_live_disk(ws: pathlib.Path, law: dict) -> dict[str, dict]:
                             fail(f"cross-device file `{rel}`")
                         ffd = os.open(
                             name,
-                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                            os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC,
                             dir_fd=cur_fd,
                         )
                         try:
@@ -505,9 +512,7 @@ def load_toml_strict(raw: bytes) -> object:
 
 
 def read_bytes_limited(path: pathlib.Path, root_dev: int, max_bytes: int, label: str) -> bytes:
-    flags = os.O_RDONLY | os.O_CLOEXEC
-    for opt in ("O_NOFOLLOW", "O_NONBLOCK"):
-        flags |= getattr(os, opt, 0)
+    flags = os.O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
     try:
         fd = os.open(path, flags)
     except FileNotFoundError:
@@ -538,21 +543,26 @@ def read_bytes_limited(path: pathlib.Path, root_dev: int, max_bytes: int, label:
 
 
 def check_store_dir(path: pathlib.Path, root_dev: int, label: str) -> None:
+    flags = os.O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
     try:
-        st = os.lstat(path)
-    except OSError:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
         fail(f"missing {label}")
-    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
-        fail(f"invalid or symlinked {label}")
-    if st.st_dev != root_dev:
-        fail(f"cross-device {label}")
+    except OSError as exc:
+        fail(f"invalid or symlinked {label}: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISDIR(st.st_mode):
+            fail(f"invalid or symlinked {label}")
+        if st.st_dev != root_dev:
+            fail(f"cross-device {label}")
+    finally:
+        os.close(fd)
 
 
 def acquire_shared_lock_existing(store: pathlib.Path, root_dev: int) -> int | None:
     lock_p = store / "LOCK"
-    flags = os.O_RDONLY | os.O_CLOEXEC
-    for opt in ("O_NOFOLLOW", "O_NONBLOCK"):
-        flags |= getattr(os, opt, 0)
+    flags = os.O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK
     try:
         fd = os.open(lock_p, flags)
     except FileNotFoundError:
@@ -565,7 +575,8 @@ def acquire_shared_lock_existing(store: pathlib.Path, root_dev: int) -> int | No
             fail("non-regular .lenrek/LOCK")
         if st.st_dev != root_dev:
             fail("cross-device .lenrek/LOCK")
-        fcntl.flock(fd, fcntl.LOCK_SH)
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_SH)
         return fd
     except BaseException:
         os.close(fd)
@@ -573,7 +584,14 @@ def acquire_shared_lock_existing(store: pathlib.Path, root_dev: int) -> int | No
 
 
 def verify_workspace(ws: pathlib.Path) -> None:
-    root_dev = os.lstat(ws).st_dev
+    try:
+        ws_fd = os.open(ws, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+    except OSError as exc:
+        fail(f"invalid workspace: {exc}")
+    try:
+        root_dev = os.fstat(ws_fd).st_dev
+    finally:
+        os.close(ws_fd)
     store = ws / ".lenrek"
     check_store_dir(store, root_dev, ".lenrek/")
     lock_fd = acquire_shared_lock_existing(store, root_dev)
@@ -615,14 +633,25 @@ def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: in
 
     def check_blob(sha: str) -> pathlib.Path:
         bp = objs_dir / raw32(sha).hex()
-        if bp.is_symlink() or not bp.is_file():
+        flags = os.O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC
+        try:
+            fd = os.open(bp, flags)
+        except FileNotFoundError:
             fail(f"missing blob {sha[:12]}")
-        if os.lstat(bp).st_dev != root_dev:
-            fail(f"cross-device blob {sha[:12]}")
-        if sha not in verified_blobs:
-            if hash_blob_file(bp) != sha:
-                fail(f"corrupt blob {sha[:12]}")
-            verified_blobs.add(sha)
+        except OSError as exc:
+            fail(f"invalid or symlinked blob {sha[:12]}: {exc}")
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode):
+                fail(f"non-regular blob {sha[:12]}")
+            if st.st_dev != root_dev:
+                fail(f"cross-device blob {sha[:12]}")
+            if sha not in verified_blobs:
+                if hash_blob_fd(fd) != sha:
+                    fail(f"corrupt blob {sha[:12]}")
+                verified_blobs.add(sha)
+        finally:
+            os.close(fd)
         return bp
 
     u: dict[str, dict] = {}
@@ -641,6 +670,8 @@ def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: in
             fail("missing regular lenrek.toml")
         cfg_bp = check_blob(cfg_e["sha256"])
         cfg_raw = read_bytes_limited(cfg_bp, root_dev, MAX_CONFIG_BYTES, f"config blob {cfg_e['sha256'][:12]}")
+        if hash_blob(cfg_raw) != cfg_e["sha256"]:
+            fail(f"corrupt config blob {cfg_e['sha256'][:12]}")
         spec = validate_law(load_toml_strict(cfg_raw))
         law_next = spec.get("law", {})
         for k in u:
@@ -697,7 +728,7 @@ def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: in
     cfg_live_raw = read_bytes_limited(ws / "lenrek.toml", root_dev, MAX_CONFIG_BYTES, "live lenrek.toml")
     live_spec = validate_law(load_toml_strict(cfg_live_raw))
     live_law = live_spec.get("law", {})
-    live_u = scan_live_disk(ws, live_law)
+    live_u = scan_live_disk(ws, live_law, expected_root_dev=root_dev)
     lw, lp = project(live_u, live_law)
     if live_u != u or hash_map(b"lenrek:world:v1\0", lw) != head_w or hash_map(b"lenrek:law:v1\0", lp) != head_l or live_spec != head_spec:
         fail("live workspace diverged from HEAD")

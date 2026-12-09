@@ -1,6 +1,8 @@
 #![forbid(unsafe_code)]
 
-use lenrek::fs::{BlobSource, LeafKind, MAX_CONFIG_BYTES, SafeDir, materialize_tree};
+use lenrek::fs::{
+    BlobSource, LeafKind, MAX_CONFIG_BYTES, SafeDir, lock_shared_existing, materialize_tree,
+};
 use lenrek::kernel::{
     CONFIG_FILE, CollapseMode, DeltaEntry, Entry, LawConfig, LenrekError, ProofNode, Result,
     STORE_DIR, Tree, WorldOutcome, admit_genesis, admit_law_step, admit_world_step,
@@ -902,14 +904,29 @@ fn cmd_run(args: &[String]) -> Result<()> {
     materialize_tree(&BlobSource::Cas(&objs), base.tree(), &actor_dir)?;
     run_actor(&ws, &actor_sh.path, &base.law().law, host_access, &child)?;
 
+    if actor_dir.leaf_kind_nofollow(CONFIG_FILE)? != Some(LeafKind::RegularFile) {
+        return Err(LenrekError::Rejected(format!(
+            "WorldStep cannot remove or replace {CONFIG_FILE} (use `lenrek amend`)"
+        )));
+    }
     let cfg_a_bytes = actor_dir.read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)?;
+    let expected_cfg_sha = match base.tree().get(CONFIG_FILE) {
+        Some(Entry::File { sha256, .. }) => sha256.as_str(),
+        _ => {
+            return Err(LenrekError::Tampered(format!(
+                "baseline missing regular {CONFIG_FILE}"
+            )));
+        }
+    };
+    if hash_blob(&cfg_a_bytes) != expected_cfg_sha {
+        return Err(LenrekError::Rejected(format!(
+            "WorldStep cannot modify {CONFIG_FILE} (use `lenrek amend`)"
+        )));
+    }
     let u2 = actor_dir.scan_tree(&base.law().law)?;
-    let law_a = parse_law_toml(
-        std::str::from_utf8(&cfg_a_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
-    )?;
     let d_pre = diff(base.tree(), &u2);
     let (_, p1) = project(base.tree(), &base.law().law);
-    check_world_orthogonality(&d_pre, &base.law().law, &p1, &u2, &law_a.law)?;
+    check_world_orthogonality(&d_pre, &base.law().law, &p1, &u2, &base.law().law)?;
 
     let rep2 = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
     print_failed_probes(&rep2.outcomes);
@@ -1174,6 +1191,7 @@ fn cmd_log(args: &[String]) -> Result<()> {
     }
     let ws_dir = SafeDir::open_root(&PathBuf::from("."))?;
     let store = ws_dir.open_subdir(STORE_DIR)?;
+    let _lock = lock_shared_existing(&store, "LOCK")?;
     let nodes = store.open_subdir("nodes")?;
     let mut chain = walk_chronological(&store, &nodes)?;
     chain.reverse();
@@ -1212,6 +1230,7 @@ fn cmd_show(args: &[String]) -> Result<()> {
     }
     let ws_dir = SafeDir::open_root(&PathBuf::from("."))?;
     let store = ws_dir.open_subdir(STORE_DIR)?;
+    let _lock = lock_shared_existing(&store, "LOCK")?;
     let nodes = store.open_subdir("nodes")?;
     let head =
         read_head_from_store(&store)?.ok_or_else(|| LenrekError::Invalid("missing HEAD".into()))?;
@@ -1322,7 +1341,11 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 let spec = parse_law_toml(
                     std::str::from_utf8(&cfg_bytes)
                         .map_err(|_| LenrekError::Tampered("bad cfg".into()))?,
-                )?;
+                )
+                .map_err(|e| match e {
+                    LenrekError::Invalid(m) => LenrekError::Tampered(m),
+                    other => other,
+                })?;
                 let confirmed = if trust_law {
                     true
                 } else {
