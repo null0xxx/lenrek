@@ -8044,23 +8044,26 @@ weight = 10
         let pad = "x".repeat(196);
         let deep_actor_script = format!(
             r#"
-mk_deep() {{
-  base="$1"
-  (
-    cd "$base" || exit 1
-    i=0
-    while [ "$i" -lt 25 ]; do
-      d="s$(printf '%02d' "$i")_{pad}"
-      mkdir "$d" && cd "$d" || exit 1
-      i=$((i + 1))
-    done
-    printf 'deep-junk\n' > leaf.txt
-    chmod 0000 leaf.txt .
-  )
-}}
-mk_deep "." || exit 2
-mk_deep "$TMPDIR" || exit 2
-exit 1
+import os, sys
+
+pad = {pad:?}
+root_fd = os.open(".", os.O_RDONLY)
+try:
+    for base in (".", os.environ["TMPDIR"]):
+        os.fchdir(root_fd)
+        os.chdir(base)
+        for i in range(25):
+            d = f"s{{i:02d}}_{{pad}}"
+            os.mkdir(d)
+            os.chdir(d)
+        with open("leaf.txt", "w", encoding="utf-8") as f:
+            f.write("deep-junk\n")
+        os.chmod("leaf.txt", 0)
+        os.chmod(".", 0)
+finally:
+    os.fchdir(root_fd)
+    os.close(root_fd)
+sys.exit(42)
 "#
         );
         let r = run_ulimit_256(
@@ -8068,14 +8071,25 @@ exit 1
             &cache,
             &home,
             &bin(),
-            &["run", "--trust-law", "--", "sh", "-c", &deep_actor_script],
+            &[
+                "run",
+                "--trust-law",
+                "--",
+                "/usr/bin/python3",
+                "-c",
+                &deep_actor_script,
+            ],
             None,
         );
+        let r_err = String::from_utf8_lossy(&r.stderr);
         assert_eq!(
             r.status.code(),
             Some(1),
-            "expected actor exit 1 rejection, stderr={}",
-            String::from_utf8_lossy(&r.stderr)
+            "expected actor exit 42 rejection, stderr={r_err}"
+        );
+        assert!(
+            r_err.contains("exited with 42"),
+            "expected actor to complete both 25-level 0000 trees (exit 42), stderr={r_err}"
         );
         let tmp_rem: Vec<_> = fs::read_dir(ws.join(".lenrek/tmp"))
             .unwrap()
@@ -8178,23 +8192,31 @@ exit 1
         String::from_utf8_lossy(&r_py1.stderr)
     );
 
-    // 3. `lenrek amend` with heredoc TOML AND editing the >= 5200 B protected file under ulimit -n 256.
-    let cd_deep_steps = deep_segs
-        .iter()
-        .map(|s| format!("cd '{s}' || exit 1"))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let amend_script = format!(
-        "cat <<'LENREK_H9B_EOF' > lenrek.toml\n{cfg_v2}LENREK_H9B_EOF\n(\n{cd_deep_steps}\nprintf 'deep-v2\\n' > deep.txt\n)\n"
-    );
-    let r_amend = run_ulimit_256(
-        &ws,
-        &cache,
-        &home,
-        &bin(),
-        &["amend", "--", "sh", "-c", &amend_script],
-        Some("y\n"),
-    );
+    // 3. `lenrek amend` updating `lenrek.toml` AND editing the >= 5200 B protected file under ulimit -n 256.
+    //    Use Python `os.chdir` (direct kernel `chdir(2)`) rather than `sh` `cd`, because Ubuntu `dash`
+    //    caps logical `$PWD` at `PATH_MAX` (4096 B).
+    let amend_script = r#"
+import os, sys
+
+cfg_v2 = sys.argv[1]
+segs = sys.argv[2:]
+with open("lenrek.toml", "w", encoding="utf-8") as f:
+    f.write(cfg_v2)
+for s in segs:
+    os.chdir(s)
+with open("deep.txt", "w", encoding="utf-8") as f:
+    f.write("deep-v2\n")
+"#;
+    let mut amend_args: Vec<&str> = vec![
+        "amend",
+        "--",
+        "/usr/bin/python3",
+        "-c",
+        amend_script,
+        &cfg_v2,
+    ];
+    amend_args.extend(deep_segs.iter().map(String::as_str));
+    let r_amend = run_ulimit_256(&ws, &cache, &home, &bin(), &amend_args, Some("y\n"));
     assert_eq!(
         r_amend.status.code(),
         Some(0),
