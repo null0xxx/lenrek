@@ -1,4 +1,4 @@
-use crate::fs::{BlobSource, SafeDir, materialize_tree, remove_tree_force};
+use crate::fs::{BlobSource, SafeDir, materialize_tree, remove_tree_force_in};
 use crate::kernel::{
     AuthorizedLaw, LawConfig, LenrekError, Metrics, Result, STORE_DIR, Tree, compute_energy,
 };
@@ -6,14 +6,16 @@ use landlock::{
     ABI, Access, AccessFs, CompatLevel, Compatible, PathBeneath, PathFd, Ruleset, RulesetAttr,
     RulesetCreated, RulesetCreatedAttr, RulesetStatus,
 };
-use rustix::fs::{FileType, fstat};
+use rustix::fd::OwnedFd;
+use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, open, openat2};
+use rustix::io::Errno;
 use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
 use rustix::process::{Signal, getgid, getppid, getuid, set_parent_process_death_signal, setsid};
 use rustix::thread::{UnshareFlags, set_no_new_privs};
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
@@ -48,37 +50,61 @@ impl Profile {
     }
 }
 
+const MAX_TEMP_CREATE_ATTEMPTS: usize = 64;
+
 pub struct TempDirGuard {
     pub path: PathBuf,
+    parent_fd: OwnedFd,
+    name: String,
+    root_dev: u64,
+    root_ino: u64,
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = remove_tree_force(&self.path);
+        let _ = remove_tree_force_in(
+            &self.parent_fd,
+            &self.name,
+            Some((self.root_dev, self.root_ino)),
+        );
     }
 }
 
-fn ensure_private_0700(dir: &Path) -> Result<()> {
+fn open_private_0700_dir(dir: &Path) -> Result<(OwnedFd, PathBuf)> {
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o700)
         .create(dir)?;
-    let meta = fs::symlink_metadata(dir)?;
+    let fd = open(
+        dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| LenrekError::Invalid(format!("unsafe temp dir {}: {e}", dir.display())))?;
+    let st = fstat(&fd)
+        .map_err(|e| LenrekError::Invalid(format!("unsafe temp dir {}: {e}", dir.display())))?;
     let uid = getuid().as_raw();
-    if meta.file_type().is_symlink()
-        || !meta.is_dir()
-        || meta.uid() != uid
-        || (meta.permissions().mode() & 0o077) != 0
+    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
+        || st.st_uid != uid
+        || (st.st_mode & 0o077) != 0
     {
         return Err(LenrekError::Invalid(format!(
             "unsafe temp dir {}",
             dir.display()
         )));
     }
-    Ok(())
+    let canon = fs::canonicalize(dir)?;
+    let cmeta = fs::symlink_metadata(&canon)?;
+    if cmeta.dev() != st.st_dev || cmeta.ino() != st.st_ino {
+        return Err(LenrekError::Invalid(format!(
+            "unsafe temp dir {}",
+            dir.display()
+        )));
+    }
+    Ok((fd, canon))
 }
 
-fn external_base(ws: &Path) -> Result<PathBuf> {
+fn external_base_dir(ws: &Path) -> Result<(OwnedFd, PathBuf)> {
     let uid = getuid().as_raw();
     let root = if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         PathBuf::from(rt).join("lenrek")
@@ -87,40 +113,96 @@ fn external_base(ws: &Path) -> Result<PathBuf> {
     } else {
         std::env::temp_dir().join(format!("lenrek-{uid}"))
     };
-    ensure_private_0700(&root)?;
-    let canon_root = fs::canonicalize(&root)?;
+    let (fd, canon_root) = open_private_0700_dir(&root)?;
     let canon_ws = fs::canonicalize(ws)?;
     if canon_root.starts_with(&canon_ws) || canon_ws.starts_with(&canon_root) {
         return Err(LenrekError::Invalid(
             "external sandbox base overlaps workspace".into(),
         ));
     }
-    Ok(canon_root)
+    Ok((fd, canon_root))
+}
+
+fn create_temp_dir_in(
+    parent_fd: OwnedFd,
+    canon_parent: PathBuf,
+    prefix: &str,
+) -> Result<TempDirGuard> {
+    let pid = std::process::id();
+    let uid = getuid().as_raw();
+    for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let name = format!("{prefix}-{pid}-{n}");
+        match mkdirat(&parent_fd, &name, Mode::from_bits_truncate(0o700)) {
+            Ok(()) => {
+                let child_fd = openat2(
+                    &parent_fd,
+                    &name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                )
+                .map_err(|e| LenrekError::Io(format!("open temp dir `{name}`: {e}")))?;
+                let st = fstat(&child_fd)
+                    .map_err(|e| LenrekError::Io(format!("fstat temp dir `{name}`: {e}")))?;
+                if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
+                    || st.st_uid != uid
+                    || (st.st_mode & 0o077) != 0
+                {
+                    return Err(LenrekError::Invalid(format!(
+                        "unsafe temp dir {}",
+                        canon_parent.join(&name).display()
+                    )));
+                }
+                let root_dev = st.st_dev;
+                let root_ino = st.st_ino;
+                drop(child_fd);
+                return Ok(TempDirGuard {
+                    path: canon_parent.join(&name),
+                    parent_fd,
+                    name,
+                    root_dev,
+                    root_ino,
+                });
+            }
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(LenrekError::Io(format!("mkdirat `{name}`: {e}"))),
+        }
+    }
+    Err(LenrekError::Io(format!(
+        "exhausted `{prefix}-*` temp directory names"
+    )))
 }
 
 pub fn new_work_shadow(ws: &Path, has_store: bool) -> Result<TempDirGuard> {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let dir = if has_store {
-        let base = ws.join(STORE_DIR).join("tmp");
-        ensure_private_0700(&base)?;
-        base.join(format!("work-{pid}-{n}"))
+    let (parent_fd, canon_parent) = if has_store {
+        let ws_dir = SafeDir::open_root(ws)?;
+        let store_dir = ws_dir.open_subdir(STORE_DIR)?;
+        let tmp_dir = store_dir.ensure_subdir("tmp", 0o700)?;
+        let st = fstat(&tmp_dir.fd)
+            .map_err(|e| LenrekError::Invalid(format!("unsafe .lenrek/tmp: {e}")))?;
+        let uid = getuid().as_raw();
+        if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
+            || st.st_uid != uid
+            || (st.st_mode & 0o077) != 0
+        {
+            return Err(LenrekError::Invalid("unsafe .lenrek/tmp".into()));
+        }
+        let canon = fs::canonicalize(ws.join(STORE_DIR).join("tmp"))?;
+        let cmeta = fs::symlink_metadata(&canon)?;
+        if cmeta.dev() != st.st_dev || cmeta.ino() != st.st_ino {
+            return Err(LenrekError::Invalid("unsafe .lenrek/tmp".into()));
+        }
+        (tmp_dir.fd, canon)
     } else {
-        external_base(ws)?.join(format!("work-{pid}-{n}"))
+        external_base_dir(ws)?
     };
-    ensure_private_0700(&dir)?;
-    Ok(TempDirGuard {
-        path: fs::canonicalize(dir)?,
-    })
+    create_temp_dir_in(parent_fd, canon_parent, "work")
 }
 
 pub fn new_run_tmp(ws: &Path) -> Result<TempDirGuard> {
-    let n = SEQ.fetch_add(1, Ordering::Relaxed);
-    let dir = external_base(ws)?.join(format!("tmp-{}-{n}", std::process::id()));
-    ensure_private_0700(&dir)?;
-    Ok(TempDirGuard {
-        path: fs::canonicalize(dir)?,
-    })
+    let (parent_fd, canon_parent) = external_base_dir(ws)?;
+    create_temp_dir_in(parent_fd, canon_parent, "tmp")
 }
 
 fn scrubbed_env(law: &LawConfig, include_law_env: bool) -> Vec<(String, String)> {

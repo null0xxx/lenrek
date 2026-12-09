@@ -5400,3 +5400,242 @@ fn t5_tempdir_guard_cleans_0000_trees_on_success_error_dryrun_without_following_
     assert_eq!(run_with_xdg(&["verify"], None).status.code(), Some(0));
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
+
+#[test]
+fn t5_remove_tree_force_blocks_same_fs_bind_mounts_and_supports_separate_fs_xdg() {
+    use lenrek::fs::{SafeDir, remove_tree_force_in};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // Re-exec this single test inside an unprivileged user+mount namespace (`unshare -Urm`) so we
+    // can create REAL same-filesystem bind mounts and a REAL separate-filesystem tmpfs XDG dir.
+    if std::env::var_os("LENREK_TEST_IN_MOUNTNS").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new("unshare")
+            .args([
+                "-Urm",
+                "--",
+                exe.to_str().unwrap(),
+                "--exact",
+                "t5_remove_tree_force_blocks_same_fs_bind_mounts_and_supports_separate_fs_xdg",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LENREK_TEST_IN_MOUNTNS", "1")
+            .output()
+            .expect("unshare -Urm failed");
+        assert!(
+            out.status.success(),
+            "mountns subtest failed (rc={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let parent = SafeDir::open_root(tmp.path()).unwrap();
+
+    // 1. Same-filesystem bind mount INSIDE the temp tree (`st_dev == st_dev`):
+    //    must be rejected BEFORE chmod and BEFORE descending, while sibling 0000 subdirs still clean up.
+    let outside = tmp.path().join("outside_bind_target");
+    fs::create_dir_all(&outside).unwrap();
+    let canary = outside.join("precious.txt");
+    fs::write(&canary, "BIND_CANARY_INTACT\n").unwrap();
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let tree = tmp.path().join("tree_with_bind");
+    let bound_sub = tree.join("bound_sub");
+    let sibling_locked = tree.join("sibling_0000/nested");
+    fs::create_dir_all(&bound_sub).unwrap();
+    fs::create_dir_all(&sibling_locked).unwrap();
+    fs::write(sibling_locked.join("junk.txt"), "delete-me\n").unwrap();
+    fs::set_permissions(&sibling_locked, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(tree.join("sibling_0000"), fs::Permissions::from_mode(0o000)).unwrap();
+
+    let mnt = Command::new("mount")
+        .args(["--bind"])
+        .arg(&outside)
+        .arg(&bound_sub)
+        .status()
+        .unwrap();
+    assert!(mnt.success(), "mount --bind failed");
+
+    // Confirm this truly IS a same-filesystem bind mount (`st_dev` identical!).
+    let tree_meta = fs::symlink_metadata(&tree).unwrap();
+    let bound_meta = fs::symlink_metadata(&bound_sub).unwrap();
+    assert_eq!(
+        tree_meta.dev(),
+        bound_meta.dev(),
+        "test requires same-filesystem bind mount"
+    );
+
+    let res_sub = remove_tree_force_in(
+        &parent.fd,
+        "tree_with_bind",
+        Some((tree_meta.dev(), tree_meta.ino())),
+    );
+    assert!(
+        matches!(res_sub, Err(lenrek::kernel::LenrekError::Invalid(ref m)) if m.contains("mount boundary")),
+        "expected mount boundary refusal, got {res_sub:?}"
+    );
+    // Outside target must NOT have been chmod'd (still 0500) and canary must be untouched!
+    assert_eq!(
+        fs::symlink_metadata(&outside).unwrap().mode() & 0o777,
+        0o500,
+        "same-FS bind mount target was chmod'd!"
+    );
+    assert_eq!(fs::read_to_string(&canary).unwrap(), "BIND_CANARY_INTACT\n");
+    // Sibling 0000 subtree was still cleaned up safely.
+    assert!(!tree.join("sibling_0000").exists());
+
+    assert!(
+        Command::new("umount")
+            .arg(&bound_sub)
+            .status()
+            .unwrap()
+            .success()
+    );
+    // Once unmounted, the remaining tree cleans up cleanly.
+    remove_tree_force_in(
+        &parent.fd,
+        "tree_with_bind",
+        Some((tree_meta.dev(), tree_meta.ino())),
+    )
+    .unwrap();
+    assert!(!tree.exists());
+
+    // 2. Same-filesystem bind mount OVER `root_name` itself:
+    //    must be rejected BEFORE chmod and BEFORE entering `outside`.
+    let over_root = tmp.path().join("overmounted_root");
+    fs::create_dir(&over_root).unwrap();
+    let over_meta0 = fs::symlink_metadata(&over_root).unwrap();
+    assert!(
+        Command::new("mount")
+            .args(["--bind"])
+            .arg(&outside)
+            .arg(&over_root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert_eq!(
+        fs::symlink_metadata(&over_root).unwrap().dev(),
+        over_meta0.dev()
+    );
+
+    let res_root = remove_tree_force_in(
+        &parent.fd,
+        "overmounted_root",
+        Some((over_meta0.dev(), over_meta0.ino())),
+    );
+    assert!(
+        matches!(res_root, Err(lenrek::kernel::LenrekError::Invalid(ref m)) if m.contains("mount boundary")),
+        "expected mount boundary refusal on root, got {res_root:?}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&outside).unwrap().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(fs::read_to_string(&canary).unwrap(), "BIND_CANARY_INTACT\n");
+    assert!(
+        Command::new("umount")
+            .arg(&over_root)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&outside, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 3. Separate-filesystem `XDG_RUNTIME_DIR` (`mount -t tmpfs`):
+    //    TempDirGuard and dry-run zero-write MUST work cleanly when XDG_RUNTIME_DIR is on a
+    //    different filesystem (`st_dev`) from the workspace!
+    let xdg_mnt = tmp.path().join("xdg_tmpfs");
+    fs::create_dir(&xdg_mnt).unwrap();
+    assert!(
+        Command::new("mount")
+            .args(["-t", "tmpfs", "tmpfs"])
+            .arg(&xdg_mnt)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&xdg_mnt, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let ws = tmp.path().join("ws");
+    fs::create_dir(&ws).unwrap();
+    assert_ne!(
+        fs::symlink_metadata(&xdg_mnt).unwrap().dev(),
+        fs::symlink_metadata(&ws).unwrap().dev(),
+        "test requires XDG_RUNTIME_DIR on a separate filesystem from workspace"
+    );
+
+    let cfg = "[law]\nignore_names = [\"target\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    fs::write(ws.join("lenrek.toml"), cfg).unwrap();
+
+    let init_out = Command::new(bin())
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &xdg_mnt)
+        .env("HOME", tmp.path())
+        .args(["init"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            let _ = c.stdin.take().unwrap().write_all(b"y\n");
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert_eq!(
+        init_out.status.code(),
+        Some(0),
+        "init on separate-FS XDG failed: {}",
+        String::from_utf8_lossy(&init_out.stderr)
+    );
+
+    // Dry-run on read-only 0500 `.lenrek/` with separate-FS tmpfs `XDG_RUNTIME_DIR` + 0000 subdirs!
+    fs::set_permissions(ws.join(".lenrek"), fs::Permissions::from_mode(0o500)).unwrap();
+    let dry_out = Command::new(bin())
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &xdg_mnt)
+        .env("HOME", tmp.path())
+        .args([
+            "run",
+            "--trust-law",
+            "--collapse",
+            "never",
+            "--",
+            "sh",
+            "-c",
+            "mkdir -p target/x/y \"$TMPDIR/a/b\" && chmod 0000 target/x/y target/x \"$TMPDIR/a/b\" \"$TMPDIR/a\" \"$TMPDIR\" && printf 'hi\\n' > a.txt",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry_out.status.code(),
+        Some(0),
+        "dry-run on separate-FS XDG failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    let xdg_lenrek = xdg_mnt.join("lenrek");
+    let leftovers: Vec<_> = fs::read_dir(&xdg_lenrek)
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "separate-FS XDG temp dir leaked entries: {leftovers:?}"
+    );
+
+    fs::set_permissions(ws.join(".lenrek"), fs::Permissions::from_mode(0o700)).unwrap();
+    assert!(
+        Command::new("umount")
+            .arg(&xdg_mnt)
+            .status()
+            .unwrap()
+            .success()
+    );
+}

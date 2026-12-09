@@ -1038,17 +1038,34 @@ pub fn apply_delta_disk(
     Ok(())
 }
 
-/// Make an inaccessible (`0000`/`0500`) directory at `(parent_fd, leaf)` readable/writable (`0700`)
-/// without following symlinks, by pinning the directory inode with `O_PATH | O_DIRECTORY | O_NOFOLLOW`
-/// and operating on `/proc/self/fd/<fd>`.
-fn chmod_dir_nofollow(parent_fd: &impl AsFd, leaf: &str, expected_dev: Option<u64>) -> Result<()> {
-    let opath = openat(
+fn ensure_single_segment(name: &str) -> Result<()> {
+    if name.is_empty() || name == "." || name == ".." || name.contains('/') || name.contains('\0') {
+        return Err(LenrekError::Invalid(format!(
+            "invalid temp directory segment `{name}`"
+        )));
+    }
+    Ok(())
+}
+
+/// Pin an immediate child directory of `parent_fd` without crossing any mount boundary
+/// (including same-filesystem bind mounts) and without following symlinks.
+fn open_child_dir_opath_noxdev(
+    parent_fd: &impl AsFd,
+    leaf: &str,
+    expected_dev: Option<u64>,
+) -> Result<(OwnedFd, Stat)> {
+    let opath = openat2(
         parent_fd,
         leaf,
-        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     )
-    .map_err(io_err)?;
+    .map_err(|e| match e {
+        Errno::XDEV => LenrekError::Invalid(format!("mount boundary refused at `{leaf}`")),
+        Errno::LOOP => LenrekError::Invalid(format!("symlink refused at `{leaf}`")),
+        other => io_err(other),
+    })?;
     let st = fstat(&opath).map_err(io_err)?;
     if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory {
         return Err(LenrekError::Invalid(format!("not a directory `{leaf}`")));
@@ -1060,6 +1077,12 @@ fn chmod_dir_nofollow(parent_fd: &impl AsFd, leaf: &str, expected_dev: Option<u6
             "cross-device directory `{leaf}`"
         )));
     }
+    Ok((opath, st))
+}
+
+/// Promote a verified `O_PATH` directory fd to owner-RWX (`0700`) via `/proc/self/fd/<fd>`
+/// without touching directory paths or following symlinks.
+fn chmod_opath_0700(opath: &OwnedFd, st: Stat) -> Result<()> {
     if (st.st_mode & 0o700) != 0o700 {
         let proc_fd = format!("/proc/self/fd/{}", opath.as_raw_fd());
         std::fs::set_permissions(proc_fd, std::fs::Permissions::from_mode(st.st_mode | 0o700))?;
@@ -1067,56 +1090,99 @@ fn chmod_dir_nofollow(parent_fd: &impl AsFd, leaf: &str, expected_dev: Option<u6
     Ok(())
 }
 
-/// Remove a temporary directory tree rooted at `root`, including `0000`/read-only subdirectories
-/// and files, strictly confined to `root` without ever following symlinks or crossing mount
-/// boundaries, using O(1) simultaneously open file descriptors.
-pub fn remove_tree_force(root: &Path) -> Result<()> {
-    let Some(parent_path) = root.parent() else {
-        return Err(LenrekError::Invalid("refusing to remove root path".into()));
-    };
-    let Some(root_name) = root.file_name().and_then(|s| s.to_str()) else {
-        return Err(LenrekError::Invalid("invalid temp dir name".into()));
-    };
-    let parent_dir = if parent_path.as_os_str().is_empty() {
-        Path::new(".")
-    } else {
-        parent_path
-    };
-    let base_fd = match open(
-        parent_dir,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+/// Remove a temporary directory `root_name` inside a verified `parent_fd`, including `0000`
+/// and read-only subdirectories/files, using O(1) simultaneously open file descriptors.
+///
+/// Security boundary:
+/// - Bound strictly to `(parent_fd, root_name)` and (when provided) exact `(st_dev, st_ino)`.
+/// - Refuses symlinks (`RESOLVE_NO_SYMLINKS`) and mount boundaries including same-filesystem
+///   bind mounts (`RESOLVE_NO_XDEV`) BEFORE any `chmod` or directory descent, starting from
+///   `parent_fd` so a separate-filesystem `XDG_RUNTIME_DIR` remains supported.
+pub fn remove_tree_force_in(
+    parent_fd: &impl AsFd,
+    root_name: &str,
+    expected_id: Option<(u64, u64)>,
+) -> Result<()> {
+    ensure_single_segment(root_name)?;
+    let parent_dev = fstat(parent_fd).map_err(io_err)?.st_dev;
+
+    // Step 1: Pin `root_name` inside `parent_fd` with NO_SYMLINKS + NO_XDEV BEFORE any chmod.
+    let (root_opath, root_st) = match openat2(
+        parent_fd,
+        root_name,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     ) {
-        Ok(fd) => fd,
+        Ok(opath) => {
+            let st = fstat(&opath).map_err(io_err)?;
+            (opath, st)
+        }
         Err(Errno::NOENT) => return Ok(()),
-        Err(e) => return Err(io_err(e)),
-    };
-    let root_st = match statat(&base_fd, root_name, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(st) => st,
-        Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::XDEV) => {
+            return Err(LenrekError::Invalid(format!(
+                "mount boundary refused at `{root_name}`"
+            )));
+        }
+        Err(Errno::LOOP) => {
+            return Err(LenrekError::Invalid(format!(
+                "symlink refused at `{root_name}`"
+            )));
+        }
+        Err(Errno::NOTDIR) => {
+            return Err(LenrekError::Invalid(format!(
+                "not a directory `{root_name}`"
+            )));
+        }
         Err(e) => return Err(io_err(e)),
     };
     if FileType::from_raw_mode(root_st.st_mode as _) != FileType::Directory {
-        // Never follow a symlink at `root`; unlink the entry itself.
-        match unlinkat(&base_fd, root_name, AtFlags::empty()) {
-            Ok(()) | Err(Errno::NOENT) => return Ok(()),
-            Err(e) => return Err(io_err(e)),
-        }
+        return Err(LenrekError::Invalid(format!(
+            "not a directory `{root_name}`"
+        )));
     }
-    if (root_st.st_mode & 0o700) != 0o700 {
-        chmod_dir_nofollow(&base_fd, root_name, None)?;
+    if root_st.st_dev != parent_dev {
+        return Err(LenrekError::Invalid(format!(
+            "cross-device directory `{root_name}`"
+        )));
     }
-    let root_fd = match openat(
-        &base_fd,
+    if let Some((exp_dev, exp_ino)) = expected_id
+        && (root_st.st_dev != exp_dev || root_st.st_ino != exp_ino)
+    {
+        return Err(LenrekError::Invalid(format!(
+            "temp dir identity mismatch at `{root_name}`"
+        )));
+    }
+    chmod_opath_0700(&root_opath, root_st)?;
+    let root_fd = match openat2(
+        parent_fd,
         root_name,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     ) {
         Ok(fd) => fd,
         Err(Errno::NOENT) => return Ok(()),
+        Err(Errno::XDEV) => {
+            return Err(LenrekError::Invalid(format!(
+                "mount boundary refused at `{root_name}`"
+            )));
+        }
+        Err(Errno::LOOP) => {
+            return Err(LenrekError::Invalid(format!(
+                "symlink refused at `{root_name}`"
+            )));
+        }
         Err(e) => return Err(io_err(e)),
     };
-    let root_dev = fstat(&root_fd).map_err(io_err)?.st_dev;
+    let opened_st = fstat(&root_fd).map_err(io_err)?;
+    if opened_st.st_dev != root_st.st_dev || opened_st.st_ino != root_st.st_ino {
+        return Err(LenrekError::Invalid(format!(
+            "temp dir identity changed at `{root_name}`"
+        )));
+    }
+    drop(root_opath);
+    let root_dev = opened_st.st_dev;
     ensure_dir_writable(&root_fd);
 
     let mut stack = vec![String::new()];
@@ -1137,7 +1203,7 @@ pub fn remove_tree_force(root: &Path) -> Result<()> {
                 &rel,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
             ) {
                 Ok(fd) => match fstat(&fd) {
                     Ok(st) if st.st_dev == root_dev => {
@@ -1156,6 +1222,12 @@ pub fn remove_tree_force(root: &Path) -> Result<()> {
                     }
                 },
                 Err(Errno::NOENT) => continue,
+                Err(Errno::XDEV) => {
+                    record_err(LenrekError::Invalid(format!(
+                        "mount boundary refused at `{rel}`"
+                    )));
+                    continue;
+                }
                 Err(e) => {
                     record_err(io_err(e));
                     continue;
@@ -1180,18 +1252,20 @@ pub fn remove_tree_force(root: &Path) -> Result<()> {
                 }
             };
             if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
-                if st.st_dev != root_dev {
-                    record_err(LenrekError::Invalid(format!(
-                        "cross-device directory `{name}`"
-                    )));
-                    continue;
-                }
-                if (st.st_mode & 0o700) != 0o700
-                    && let Err(e) = chmod_dir_nofollow(dir_fd, &name, Some(root_dev))
-                {
+                // Verify NO_XDEV + NO_SYMLINKS + same st_dev BEFORE any chmod or descent!
+                let (child_opath, child_st) =
+                    match open_child_dir_opath_noxdev(dir_fd, &name, Some(root_dev)) {
+                        Ok(pair) => pair,
+                        Err(e) => {
+                            record_err(e);
+                            continue;
+                        }
+                    };
+                if let Err(e) = chmod_opath_0700(&child_opath, child_st) {
                     record_err(e);
                     continue;
                 }
+                drop(child_opath);
                 let child_rel = if rel.is_empty() {
                     name
                 } else {
@@ -1220,7 +1294,7 @@ pub fn remove_tree_force(root: &Path) -> Result<()> {
                 par,
                 OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
                 Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
             ) {
                 Ok(pfd) => match fstat(&pfd) {
                     Ok(st) if st.st_dev == root_dev => {
@@ -1235,13 +1309,16 @@ pub fn remove_tree_force(root: &Path) -> Result<()> {
                     Err(e) => record_err(io_err(e)),
                 },
                 Err(Errno::NOENT) => {}
+                Err(Errno::XDEV) => record_err(LenrekError::Invalid(format!(
+                    "mount boundary refused at `{par}`"
+                ))),
                 Err(e) => record_err(io_err(e)),
             },
         }
     }
 
     drop(root_fd);
-    match unlinkat(&base_fd, root_name, AtFlags::REMOVEDIR) {
+    match unlinkat(parent_fd, root_name, AtFlags::REMOVEDIR) {
         Ok(()) | Err(Errno::NOENT) => {}
         Err(e) => record_err(io_err(e)),
     }
@@ -1325,6 +1402,7 @@ mod tests {
     #[test]
     fn remove_tree_force_cleans_0000_tree_without_following_symlinks() {
         let tmp = TempDir::new().unwrap();
+        let parent_dir = SafeDir::open_root(tmp.path()).unwrap();
         let outside = tmp.path().join("outside");
         let outside_locked = tmp.path().join("outside_locked");
         fs::create_dir_all(&outside).unwrap();
@@ -1343,6 +1421,7 @@ mod tests {
         let tree = tmp.path().join("temp_tree");
         let deep = tree.join("a/b/c");
         fs::create_dir_all(&deep).unwrap();
+        let tree_meta0 = fs::symlink_metadata(&tree).unwrap();
         let locked_file = deep.join("file.txt");
         fs::write(&locked_file, "disposable\n").unwrap();
         fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
@@ -1354,7 +1433,12 @@ mod tests {
         fs::set_permissions(tree.join("a"), fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(&tree, fs::Permissions::from_mode(0o000)).unwrap();
 
-        remove_tree_force(&tree).unwrap();
+        remove_tree_force_in(
+            &parent_dir.fd,
+            "temp_tree",
+            Some((tree_meta0.dev(), tree_meta0.ino())),
+        )
+        .unwrap();
         assert!(!tree.exists(), "0000 tree should be completely removed");
 
         // Verify outside canary & locked directory were never touched or chmod'd.
@@ -1370,17 +1454,43 @@ mod tests {
             "locked-untouched\n"
         );
 
-        // Symlink at `root` itself must be unlinked without following into target.
+        // Symlink at `root_name` itself must be refused BEFORE chmod/descent without touching target.
         let root_sym = tmp.path().join("root_sym");
         symlink(&outside_locked, &root_sym).unwrap();
-        remove_tree_force(&root_sym).unwrap();
-        assert!(fs::symlink_metadata(&root_sym).is_err());
+        let sym_res = remove_tree_force_in(&parent_dir.fd, "root_sym", None);
+        assert!(matches!(sym_res, Err(LenrekError::Invalid(_))));
+        assert!(fs::symlink_metadata(&root_sym).is_ok());
+        assert_eq!(
+            fs::symlink_metadata(&outside_locked).unwrap().mode() & 0o777,
+            0o500
+        );
         assert_eq!(
             fs::read_to_string(&locked_keep).unwrap(),
             "locked-untouched\n"
         );
+        fs::remove_file(&root_sym).unwrap();
+
+        // Swapped directory identity mismatch must be refused BEFORE chmod/deletion.
+        let swapped = tmp.path().join("swapped_dir");
+        fs::create_dir(&swapped).unwrap();
+        fs::write(swapped.join("precious.txt"), "do-not-delete\n").unwrap();
+        fs::set_permissions(&swapped, fs::Permissions::from_mode(0o500)).unwrap();
+        let swapped_meta = fs::symlink_metadata(&swapped).unwrap();
+        let wrong_id = (swapped_meta.dev(), swapped_meta.ino().wrapping_add(1));
+        let id_res = remove_tree_force_in(&parent_dir.fd, "swapped_dir", Some(wrong_id));
+        assert!(matches!(id_res, Err(LenrekError::Invalid(_))));
+        assert_eq!(
+            fs::symlink_metadata(&swapped).unwrap().mode() & 0o777,
+            0o500,
+            "swapped dir must not be chmod'd on identity mismatch"
+        );
+        assert_eq!(
+            fs::read_to_string(swapped.join("precious.txt")).unwrap(),
+            "do-not-delete\n"
+        );
 
         // Restore permissions so TempDir cleanup succeeds cleanly.
+        fs::set_permissions(&swapped, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
