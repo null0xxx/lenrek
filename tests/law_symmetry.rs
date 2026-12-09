@@ -5100,3 +5100,109 @@ fn t2_p3_amend_unignore_separation_no_overwrite_revert_and_source_toctou() {
         assert_eq!(run_verify_py(&ws).status.code(), Some(0));
     }
 }
+
+#[test]
+fn t2_p3_deep_260_reclassification_succeeds_under_ulimit_256() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+    let cfg1 = "[law]\nignore_prefixes = [\"deep\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let cfg2 =
+        "[law]\nignore_prefixes = []\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let (_tmp, ws, cache, home) = setup_ws(cfg1);
+
+    // Build a 260-level deep ignored path (`deep/d0/d1/.../d258`) containing a 0600 file and dangling symlink.
+    let mut deep = ws.join("deep");
+    for i in 0..259 {
+        deep.push(format!("d{i}"));
+    }
+    fs::create_dir_all(&deep).unwrap();
+    let leaf_file = deep.join("leaf.txt");
+    let leaf_sym = deep.join("leaf.sym");
+    fs::write(&leaf_file, "deep-reclassify\n").unwrap();
+    fs::set_permissions(&leaf_file, fs::Permissions::from_mode(0o600)).unwrap();
+    symlink("/nonexistent/deep/target", &leaf_sym).unwrap();
+
+    let snap = |p: &Path| {
+        let m = fs::symlink_metadata(p).unwrap();
+        (m.ino(), m.mode(), m.mtime(), m.mtime_nsec())
+    };
+    let file_s0 = snap(&leaf_file);
+    let sym_s0 = snap(&leaf_sym);
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Reclassify the 260-deep ignored entries under `ulimit -n 256` (O(1) open FDs during bottom-up fsync).
+    let amend_ul = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 256 && printf 'y\\n' | {} amend -- sh -c 'cat > lenrek.toml << \"EOF\"\n{}EOF'",
+            bin().display(),
+            cfg2
+        ))
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &cache)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        amend_ul.status.code(),
+        Some(0),
+        "260-deep reclassification failed under ulimit -n 256: {}",
+        String::from_utf8_lossy(&amend_ul.stderr)
+    );
+    assert_eq!(snap(&leaf_file), file_s0);
+    assert_eq!(snap(&leaf_sym), sym_s0);
+
+    let ver_ul = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 256 && {} verify && python3 {} .",
+            bin().display(),
+            verify_py().display()
+        ))
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &cache)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        ver_ul.status.code(),
+        Some(0),
+        "verify under ulimit -n 256 failed: {}",
+        String::from_utf8_lossy(&ver_ul.stderr)
+    );
+
+    // Revert back to ignored under `ulimit -n 256` and confirm files stay intact.
+    let rev_ul = Command::new("sh")
+        .arg("-c")
+        .arg(format!(
+            "ulimit -n 256 && printf 'y\\n' | {} revert",
+            bin().display()
+        ))
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &cache)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert_eq!(
+        rev_ul.status.code(),
+        Some(0),
+        "revert under ulimit -n 256 failed: {}",
+        String::from_utf8_lossy(&rev_ul.stderr)
+    );
+    assert_eq!(snap(&leaf_file), file_s0);
+    assert_eq!(snap(&leaf_sym), sym_s0);
+    assert_eq!(fs::read_to_string(ws.join("lenrek.toml")).unwrap(), cfg1);
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}

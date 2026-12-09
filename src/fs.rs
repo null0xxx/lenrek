@@ -139,29 +139,25 @@ impl SafeDir {
         }
     }
 
-    fn open_parent_chain(&self, rel: &str) -> Result<Option<(Vec<OwnedFd>, String)>> {
+    fn open_subdir_opt(&self, rel: &str) -> Result<Option<OwnedFd>> {
         let norm = normalize_rel_path(rel)?;
-        let mut dirs = vec![self.dup_fd()?];
-        let Some((parent, leaf)) = norm.rsplit_once('/') else {
-            return Ok(Some((dirs, norm)));
+        let fd = match openat2(
+            &self.fd,
+            &norm,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+            Err(e) => return Err(io_err(e)),
         };
-        for seg in parent.split('/') {
-            let next = match openat(
-                dirs.last().unwrap(),
-                seg,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-                Mode::empty(),
-            ) {
-                Ok(fd) => fd,
-                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
-                Err(e) => return Err(io_err(e)),
-            };
-            if fstat(&next).map_err(io_err)?.st_dev != self.root_dev {
-                return Err(LenrekError::Invalid("cross-device parent".into()));
-            }
-            dirs.push(next);
+        if fstat(&fd).map_err(io_err)?.st_dev != self.root_dev {
+            return Err(LenrekError::Invalid(format!(
+                "cross-device directory `{norm}`"
+            )));
         }
-        Ok(Some((dirs, leaf.to_string())))
+        Ok(Some(fd))
     }
 
     pub fn open_parent_create(&self, rel: &str) -> Result<(OwnedFd, String)> {
@@ -729,26 +725,45 @@ fn entry_matches_disk(
 
 /// If the live entry at `rel` already exists and matches `expected`, make it durable in-place
 /// without overwriting it: fsync the regular file fd for `Entry::File`, never open/follow
-/// `Entry::Symlink` targets, and fsync every ancestor directory link from parent up to `ws`.
+/// `Entry::Symlink` targets, and fsync every ancestor directory link bottom-up to `ws` using
+/// O(1) simultaneously open file descriptors.
 fn sync_preserved_live_entry(ws: &SafeDir, rel: &str, expected: &Entry) -> Result<bool> {
-    let Some((dirs, leaf)) = ws.open_parent_chain(rel)? else {
-        return Ok(false);
+    let norm = normalize_rel_path(rel)?;
+    let (parent_rel, leaf, pfd_owned) = match norm.rsplit_once('/') {
+        None => (None, norm.as_str(), None),
+        Some((parent, leaf)) => {
+            let Some(fd) = ws.open_subdir_opt(parent)? else {
+                return Ok(false);
+            };
+            (Some(parent), leaf, Some(fd))
+        }
     };
-    let pfd = dirs.last().expect("parent chain always contains ws root");
-    let st = match statat(pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+    let pfd = pfd_owned.as_ref().unwrap_or(&ws.fd);
+    let st = match statat(pfd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(st) => st,
         Err(Errno::NOENT) => return Ok(false),
         Err(e) => return Err(io_err(e)),
     };
-    let Some(maybe_file_fd) = match_live_entry(ws.root_dev, pfd, &leaf, st, expected)? else {
+    let Some(maybe_file_fd) = match_live_entry(ws.root_dev, pfd, leaf, st, expected)? else {
         return Ok(false);
     };
-    if let Some(fd) = &maybe_file_fd {
-        fsync_labeled(fd, "apply_delta:preserve_file")?;
+    if let Some(fd) = maybe_file_fd {
+        fsync_labeled(&fd, "apply_delta:preserve_file")?;
     }
-    for dir_fd in dirs.iter().rev() {
-        fsync_dir_fd(dir_fd, "apply_delta:preserve_dir")?;
+    if let Some(pfd) = pfd_owned {
+        fsync_dir_fd(&pfd, "apply_delta:preserve_dir")?;
     }
+    let mut cur = parent_rel;
+    while let Some(dir_rel) = cur {
+        if let Some((up, _)) = dir_rel.rsplit_once('/') {
+            let up_dir = ws.open_subdir(up)?;
+            fsync_dir_fd(&up_dir.fd, "apply_delta:preserve_dir")?;
+            cur = Some(up);
+        } else {
+            break;
+        }
+    }
+    fsync_dir_fd(&ws.fd, "apply_delta:preserve_dir")?;
     Ok(true)
 }
 
