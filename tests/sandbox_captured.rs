@@ -151,14 +151,14 @@ fn test_sandbox_exec_config_custom_args_and_proc_self_exe() {
 
     // Verify no status/alive pipe FDs leak into confined child `/proc/self/fd` and fd 0 is `/dev/null`.
     let baseline_out = Command::new("sh")
-        .args(["-c", "ls -la /proc/self/fd"])
+        .args(["-c", "exec ls -la /proc/self/fd"])
         .output()
         .unwrap();
     let baseline_extra = parse_extra_fds(&String::from_utf8_lossy(&baseline_out.stdout));
     let fd_argv = vec![
         "sh".to_string(),
         "-c".to_string(),
-        "ls -la /proc/self/fd".to_string(),
+        "exec ls -la /proc/self/fd".to_string(),
     ];
     let fd_out = run_confined_captured(
         &ConfinedSpec {
