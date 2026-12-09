@@ -1,7 +1,7 @@
 use crate::fs::{
     SafeDir, UnignoredPutMode, apply_delta_disk, fsync_dir_fd, lock_exclusive,
-    lock_shared_existing, preflight_delta_disk, read_dir_names, store_blob_streaming,
-    write_atomic_fsync,
+    lock_shared_existing, preflight_delta_disk, read_dir_names, reap_dead_leased_dirs_in,
+    store_blob_streaming, write_atomic_fsync,
 };
 use crate::kernel::{
     AdmittedStep, CONFIG_FILE, Delta, DeltaEntry, Entry, LawConfig, LawSpec, LenrekError,
@@ -509,7 +509,7 @@ fn recover_wal_locked(
     tmp_dir: &SafeDir,
     _lock: &OwnedFd,
 ) -> Result<bool> {
-    reap_dead_tmp_dirs(ws_path);
+    reap_dead_tmp_dirs(ws_path, tmp_dir);
     let Some(bytes) = store.read_file_bytes_opt("WAL")? else {
         return Ok(false);
     };
@@ -554,15 +554,19 @@ pub fn recover_wal_if_present(ws_path: &Path, ws: &SafeDir) -> Result<bool> {
     recover_wal_locked(ws_path, ws, &store, &objs, &tmp_dir, &lock)
 }
 
-fn reap_dead_tmp_dirs(ws_path: &Path) {
+fn reap_dead_tmp_dirs(ws_path: &Path, tmp_dir: &SafeDir) {
+    // Reap crashed flock-leased `work-*`/`tmp-*` directories in `.lenrek/tmp` and verified external base.
+    reap_dead_leased_dirs_in(&tmp_dir.fd);
+    crate::sandbox::reap_external_base_if_exists(ws_path);
+
+    // Keep existing `stage-*` reaping unchanged (handled separately).
     let self_pid = std::process::id().to_string();
-    let tmp_dir = ws_path.join(STORE_DIR).join("tmp");
-    if let Ok(rd) = std::fs::read_dir(tmp_dir) {
+    let stage_root = ws_path.join(STORE_DIR).join("tmp");
+    if let Ok(rd) = std::fs::read_dir(stage_root) {
         for e in rd.flatten() {
             if let Some(name) = e.file_name().to_str()
                 && let Some(pid_s) = name
-                    .strip_prefix("work-")
-                    .or_else(|| name.strip_prefix("stage-"))
+                    .strip_prefix("stage-")
                     .and_then(|r| r.split('-').next())
                 && pid_s != self_pid
                 && matches!(

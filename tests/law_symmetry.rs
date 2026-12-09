@@ -5639,3 +5639,265 @@ fn t5_remove_tree_force_blocks_same_fs_bind_mounts_and_supports_separate_fs_xdg(
             .success()
     );
 }
+
+#[test]
+fn t5_crashed_work_and_tmp_reaping_preserves_active_run_and_zero_write() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::{Duration, Instant};
+
+    let tmp_root = TempDir::new().unwrap();
+    let xdg = tmp_root.path().join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+    let xdg_lenrek = xdg.join("lenrek");
+
+    let coord = tmp_root.path().join("coord");
+    fs::create_dir_all(&coord).unwrap();
+    fs::set_permissions(&coord, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let cfg = "[law]\nignore_names = [\"target\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"test\", \"-f\", \"target_live.txt\"]\nweight = 1\n";
+    let (_ws_tmp, ws, cache, home) = setup_ws(cfg);
+
+    let wait_for = |p: &Path, label: &str| {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !p.exists() {
+            assert!(Instant::now() < deadline, "timed out waiting for {label}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    let list_names = |dir: &Path| -> Vec<String> {
+        if !dir.exists() {
+            return vec![];
+        }
+        let mut out: Vec<String> = fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        out.sort();
+        out
+    };
+
+    // Init repo.
+    let init_out = Command::new(bin())
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("HOME", &home)
+        .args(["init"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .and_then(|mut c| {
+            use std::io::Write;
+            let _ = c.stdin.take().unwrap().write_all(b"y\n");
+            c.wait_with_output()
+        })
+        .unwrap();
+    assert_eq!(init_out.status.code(), Some(0));
+
+    // Place ambiguous unowned directories in both `.lenrek/tmp` and `xdg/lenrek`: must NEVER be touched!
+    let unowned_store = ws.join(".lenrek/tmp/work-unowned");
+    let unowned_xdg = xdg_lenrek.join("tmp-unowned");
+    fs::create_dir_all(&unowned_store).unwrap();
+    fs::write(unowned_store.join("stay.txt"), "stay-store\n").unwrap();
+    fs::create_dir_all(&unowned_xdg).unwrap();
+    fs::write(unowned_xdg.join("stay.txt"), "stay-xdg\n").unwrap();
+
+    // 1. Start an ACTIVE concurrent run (#A) using `--host-access` so its actor can signal via `coord`
+    //    when its own `work-*` (in `.lenrek/tmp`) and `tmp-*` (in `xdg/lenrek`) are live, then wait.
+    let active_ready = coord.join("active_ready");
+    let active_release = coord.join("active_release");
+    let active_script = format!(
+        "printf 'live-shadow\\n' > target_live.txt && \
+         printf 'live-tmp\\n' > \"$TMPDIR/live.txt\" && \
+         printf 'ready\\n' > '{}' && \
+         while [ ! -f '{}' ]; do sleep 0.02; done && \
+         test -f target_live.txt && test -f \"$TMPDIR/live.txt\"",
+        active_ready.display(),
+        active_release.display()
+    );
+    let active_child = Command::new(bin())
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("HOME", &home)
+        .args([
+            "run",
+            "--trust-law",
+            "--host-access",
+            "--collapse",
+            "auto",
+            "--",
+            "sh",
+            "-c",
+            &active_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&active_ready, "active_child ready");
+
+    let active_store_before = list_names(&ws.join(".lenrek/tmp"));
+    let active_work_name = active_store_before
+        .iter()
+        .find(|n| n.starts_with("work-") && n.as_str() != "work-unowned")
+        .expect("active work-* missing")
+        .clone();
+    let active_xdg_before = list_names(&xdg_lenrek);
+    let active_tmp_name = active_xdg_before
+        .iter()
+        .find(|n| n.starts_with("tmp-") && n.as_str() != "tmp-unowned")
+        .expect("active tmp-* missing")
+        .clone();
+
+    // 2. Start a SECOND run (#B) that creates 0000 subdirs inside BOTH its `work-*` and `tmp-*`,
+    //    signals `crash_ready`, and then gets `SIGKILL`'d!
+    let crash_ready = coord.join("crash_ready");
+    let crash_script = format!(
+        "mkdir -p target/c1/c2 \"$TMPDIR/k1/k2\" && \
+         printf 'x\\n' > target/c1/c2/f && \
+         chmod 0000 target/c1/c2/f target/c1/c2 target/c1 \"$TMPDIR/k1/k2\" \"$TMPDIR/k1\" && \
+         printf 'ready\\n' > '{}' && \
+         sleep 30",
+        crash_ready.display()
+    );
+    let mut crash_child = Command::new(bin())
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("HOME", &home)
+        .args([
+            "run",
+            "--trust-law",
+            "--host-access",
+            "--collapse",
+            "auto",
+            "--",
+            "sh",
+            "-c",
+            &crash_script,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for(&crash_ready, "crash_child ready");
+    crash_child.kill().unwrap();
+    let _ = crash_child.wait().unwrap();
+
+    // Confirm #B left crashed `work-*` in `.lenrek/tmp` AND crashed `tmp-*` in `xdg/lenrek`.
+    let crashed_work_name = list_names(&ws.join(".lenrek/tmp"))
+        .into_iter()
+        .find(|n| n.starts_with("work-") && n != "work-unowned" && *n != active_work_name)
+        .expect("crashed work-* should remain immediately after SIGKILL");
+    let crashed_tmp_name = list_names(&xdg_lenrek)
+        .into_iter()
+        .find(|n| n.starts_with("tmp-") && n != "tmp-unowned" && *n != active_tmp_name)
+        .expect("crashed tmp-* should remain immediately after SIGKILL");
+
+    // 3. Dry-run (`--collapse never`) with read-only `0500 .lenrek/` while #A is STILL ACTIVE:
+    //    - Reaps #B's crashed `tmp-*` in `xdg/lenrek`
+    //    - Preserves #A's active `tmp-*` AND `tmp-unowned`
+    //    - Preserves `.lenrek/` zero-write contract (does NOT touch `0500 .lenrek/tmp`!).
+    fs::set_permissions(ws.join(".lenrek"), fs::Permissions::from_mode(0o500)).unwrap();
+    let dry_out = Command::new(bin())
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("HOME", &home)
+        .args([
+            "run",
+            "--trust-law",
+            "--collapse",
+            "never",
+            "--",
+            "sh",
+            "-c",
+            "printf 'dry\\n' > target_live.txt",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert_eq!(
+        dry_out.status.code(),
+        Some(0),
+        "dry-run failed: {}",
+        String::from_utf8_lossy(&dry_out.stderr)
+    );
+    assert!(
+        !xdg_lenrek.join(&crashed_tmp_name).exists(),
+        "dry-run should reap crashed tmp-* in external base"
+    );
+    assert!(
+        xdg_lenrek.join(&active_tmp_name).exists(),
+        "active run's tmp-* must stay intact"
+    );
+    assert!(unowned_xdg.exists(), "unowned tmp-* must stay intact");
+    assert!(
+        ws.join(".lenrek/tmp").join(&crashed_work_name).exists(),
+        "dry-run must NOT write to 0500 .lenrek/tmp"
+    );
+
+    // 4. Restore `0700 .lenrek` and run a normal mutating `lenrek run` (#C) while #A is STILL ACTIVE:
+    //    - Reaps #B's crashed 0000 `work-*` in `.lenrek/tmp`
+    //    - Preserves #A's active `work-*` and `tmp-*` AND both unowned directories!
+    fs::set_permissions(ws.join(".lenrek"), fs::Permissions::from_mode(0o700)).unwrap();
+    let run_c = Command::new(bin())
+        .current_dir(&ws)
+        .env("XDG_RUNTIME_DIR", &xdg)
+        .env("XDG_CACHE_HOME", &cache)
+        .env("HOME", &home)
+        .args([
+            "run",
+            "--trust-law",
+            "--collapse",
+            "ask",
+            "--",
+            "sh",
+            "-c",
+            "printf 'c\\n' > c.txt",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    // Ask-mode declines commit on closed stdin (exit 1), which still creates/cleans its own shadow and reaps dead `work-*`.
+    assert_eq!(run_c.status.code(), Some(1));
+    assert!(
+        !ws.join(".lenrek/tmp").join(&crashed_work_name).exists(),
+        "crashed 0000 work-* in .lenrek/tmp must be reaped"
+    );
+    assert!(
+        ws.join(".lenrek/tmp").join(&active_work_name).exists(),
+        "active concurrent run's work-* must stay intact"
+    );
+    assert!(
+        xdg_lenrek.join(&active_tmp_name).exists(),
+        "active concurrent run's tmp-* must stay intact"
+    );
+    assert!(unowned_store.exists() && unowned_xdg.exists());
+
+    // 5. Release active run #A and confirm it still sees its live shadow/tmp and finishes cleanly!
+    fs::write(&active_release, "go\n").unwrap();
+    let active_out = active_child.wait_with_output().unwrap();
+    assert_eq!(
+        active_out.status.code(),
+        Some(0),
+        "active run #A failed after concurrent reaping: {}",
+        String::from_utf8_lossy(&active_out.stderr)
+    );
+    assert!(!ws.join(".lenrek/tmp").join(&active_work_name).exists());
+    assert!(!xdg_lenrek.join(&active_tmp_name).exists());
+    assert_eq!(
+        fs::read_to_string(unowned_store.join("stay.txt")).unwrap(),
+        "stay-store\n"
+    );
+    assert_eq!(
+        fs::read_to_string(unowned_xdg.join("stay.txt")).unwrap(),
+        "stay-xdg\n"
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}

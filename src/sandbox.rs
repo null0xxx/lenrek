@@ -1,4 +1,7 @@
-use crate::fs::{BlobSource, SafeDir, materialize_tree, remove_tree_force_in};
+use crate::fs::{
+    BlobSource, LEASE_CREATING_HEADER, SafeDir, lease_file_name, materialize_tree,
+    reap_dead_leased_dirs_in, remove_tree_force_in, write_all_fd,
+};
 use crate::kernel::{
     AuthorizedLaw, LawConfig, LenrekError, Metrics, Result, STORE_DIR, Tree, compute_energy,
 };
@@ -7,7 +10,10 @@ use landlock::{
     RulesetCreated, RulesetCreatedAttr, RulesetStatus,
 };
 use rustix::fd::OwnedFd;
-use rustix::fs::{FileType, Mode, OFlags, ResolveFlags, fstat, mkdirat, open, openat2};
+use rustix::fs::{
+    AtFlags, FileType, FlockOperation, Mode, OFlags, ResolveFlags, flock, fstat, mkdirat, open,
+    openat, openat2, statat, unlinkat,
+};
 use rustix::io::Errno;
 use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
 use rustix::process::{Signal, getgid, getppid, getuid, set_parent_process_death_signal, setsid};
@@ -56,25 +62,29 @@ pub struct TempDirGuard {
     pub path: PathBuf,
     parent_fd: OwnedFd,
     name: String,
+    lease_name: String,
+    lease_fd: OwnedFd,
     root_dev: u64,
     root_ino: u64,
 }
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = remove_tree_force_in(
+        if remove_tree_force_in(
             &self.parent_fd,
             &self.name,
             Some((self.root_dev, self.root_ino)),
-        );
+        )
+        .is_ok()
+        {
+            let _ = unlinkat(&self.parent_fd, &self.lease_name, AtFlags::empty());
+        }
+        // `self.lease_fd` drops here, atomically releasing the kernel `flock(LOCK_EX)`.
+        let _ = &self.lease_fd;
     }
 }
 
-fn open_private_0700_dir(dir: &Path) -> Result<(OwnedFd, PathBuf)> {
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(dir)?;
+fn verify_private_0700_dir_fd(dir: &Path) -> Result<(OwnedFd, PathBuf)> {
     let fd = open(
         dir,
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -104,15 +114,27 @@ fn open_private_0700_dir(dir: &Path) -> Result<(OwnedFd, PathBuf)> {
     Ok((fd, canon))
 }
 
-fn external_base_dir(ws: &Path) -> Result<(OwnedFd, PathBuf)> {
+fn open_private_0700_dir(dir: &Path) -> Result<(OwnedFd, PathBuf)> {
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    verify_private_0700_dir_fd(dir)
+}
+
+fn external_base_path() -> PathBuf {
     let uid = getuid().as_raw();
-    let root = if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
+    if let Some(rt) = std::env::var_os("XDG_RUNTIME_DIR").filter(|v| !v.is_empty()) {
         PathBuf::from(rt).join("lenrek")
     } else if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         PathBuf::from(xdg).join("lenrek")
     } else {
         std::env::temp_dir().join(format!("lenrek-{uid}"))
-    };
+    }
+}
+
+fn external_base_dir(ws: &Path) -> Result<(OwnedFd, PathBuf)> {
+    let root = external_base_path();
     let (fd, canon_root) = open_private_0700_dir(&root)?;
     let canon_ws = fs::canonicalize(ws)?;
     if canon_root.starts_with(&canon_ws) || canon_ws.starts_with(&canon_root) {
@@ -123,16 +145,67 @@ fn external_base_dir(ws: &Path) -> Result<(OwnedFd, PathBuf)> {
     Ok((fd, canon_root))
 }
 
+/// Reap crashed leased `work-*`/`tmp-*` directories in an already-existing verified external base
+/// without creating the base directory or touching `.lenrek/`.
+pub fn reap_external_base_if_exists(ws: &Path) {
+    let root = external_base_path();
+    let Ok((fd, canon_root)) = verify_private_0700_dir_fd(&root) else {
+        return;
+    };
+    let Ok(canon_ws) = fs::canonicalize(ws) else {
+        return;
+    };
+    if canon_root.starts_with(&canon_ws) || canon_ws.starts_with(&canon_root) {
+        return;
+    }
+    reap_dead_leased_dirs_in(&fd);
+}
+
 fn create_temp_dir_in(
     parent_fd: OwnedFd,
     canon_parent: PathBuf,
     prefix: &str,
 ) -> Result<TempDirGuard> {
+    reap_dead_leased_dirs_in(&parent_fd);
     let pid = std::process::id();
     let uid = getuid().as_raw();
     for _ in 0..MAX_TEMP_CREATE_ATTEMPTS {
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let name = format!("{prefix}-{pid}-{n}");
+        let lease_name = lease_file_name(&name);
+
+        // 1. Atomically create the sibling lease file OUTSIDE the sandboxed child directory.
+        let lease_fd = match openat(
+            &parent_fd,
+            &lease_name,
+            OFlags::RDWR | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o600),
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(LenrekError::Io(format!("create lease `{lease_name}`: {e}"))),
+        };
+        // 2. Acquire kernel `flock(LOCK_EX | LOCK_NB)` BEFORE creating the directory.
+        if flock(&lease_fd, FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        // Re-verify our lease entry was not unlinked by a concurrent reaper before we locked it.
+        let Ok(lst) = fstat(&lease_fd) else {
+            continue;
+        };
+        let Ok(cur_st) = statat(&parent_fd, &lease_name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if cur_st.st_dev != lst.st_dev || cur_st.st_ino != lst.st_ino {
+            continue;
+        }
+        // 3. Record `creating` phase BEFORE `mkdirat` (append-only lease, no truncate gap).
+        if let Err(e) = write_all_fd(&lease_fd, LEASE_CREATING_HEADER.as_bytes()) {
+            let _ = unlinkat(&parent_fd, &lease_name, AtFlags::empty());
+            return Err(e);
+        }
+
+        // 4. Create the owned temp directory while holding `LOCK_EX` on the sibling lease.
         match mkdirat(&parent_fd, &name, Mode::from_bits_truncate(0o700)) {
             Ok(()) => {
                 let child_fd = openat2(
@@ -157,16 +230,27 @@ fn create_temp_dir_in(
                 let root_dev = st.st_dev;
                 let root_ino = st.st_ino;
                 drop(child_fd);
+                // 5. Append exact `(name, dev, ino)` identity to the locked lease.
+                let active_line = format!("active {name} {root_dev} {root_ino}\n");
+                write_all_fd(&lease_fd, active_line.as_bytes())?;
                 return Ok(TempDirGuard {
                     path: canon_parent.join(&name),
                     parent_fd,
                     name,
+                    lease_name,
+                    lease_fd,
                     root_dev,
                     root_ino,
                 });
             }
-            Err(Errno::EXIST) => continue,
-            Err(e) => return Err(LenrekError::Io(format!("mkdirat `{name}`: {e}"))),
+            Err(Errno::EXIST) => {
+                let _ = unlinkat(&parent_fd, &lease_name, AtFlags::empty());
+                continue;
+            }
+            Err(e) => {
+                let _ = unlinkat(&parent_fd, &lease_name, AtFlags::empty());
+                return Err(LenrekError::Io(format!("mkdirat `{name}`: {e}")));
+            }
         }
     }
     Err(LenrekError::Io(format!(

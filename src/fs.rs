@@ -9,6 +9,7 @@ use rustix::fs::{
     readlinkat, renameat_with, statat, symlinkat, unlinkat,
 };
 use rustix::io::Errno;
+use rustix::process::getuid;
 use std::collections::{BTreeSet, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -1328,6 +1329,224 @@ pub fn remove_tree_force_in(
     Ok(())
 }
 
+pub const LEASE_CREATING_HEADER: &str = "lenrek-lease-v1\ncreating\n";
+const MAX_LEASE_BYTES: usize = 512;
+
+#[derive(Debug, PartialEq, Eq)]
+enum LeaseState<'a> {
+    PreMkdir,
+    Creating,
+    Active { name: &'a str, dev: u64, ino: u64 },
+    Ambiguous,
+}
+
+pub fn lease_file_name(dir_name: &str) -> String {
+    format!(".{dir_name}.lock")
+}
+
+fn parse_lease_target(lease_name: &str) -> Option<&str> {
+    let target = lease_name.strip_prefix('.')?.strip_suffix(".lock")?;
+    if !(target.starts_with("work-") || target.starts_with("tmp-")) {
+        return None;
+    }
+    ensure_single_segment(target).ok()?;
+    Some(target)
+}
+
+fn parse_lease_file(raw: &[u8]) -> LeaseState<'_> {
+    let Ok(s) = std::str::from_utf8(raw) else {
+        return LeaseState::Ambiguous;
+    };
+    if s.is_empty()
+        || (s.len() < LEASE_CREATING_HEADER.len() && LEASE_CREATING_HEADER.starts_with(s))
+    {
+        return LeaseState::PreMkdir;
+    }
+    let Some(rest) = s.strip_prefix(LEASE_CREATING_HEADER) else {
+        return LeaseState::Ambiguous;
+    };
+    if rest.is_empty() {
+        return LeaseState::Creating;
+    }
+    let Some(line) = rest.strip_suffix('\n') else {
+        if rest.starts_with("active") || "active ".starts_with(rest) {
+            return LeaseState::Creating;
+        }
+        return LeaseState::Ambiguous;
+    };
+    if line.contains('\n') {
+        return LeaseState::Ambiguous;
+    }
+    let mut parts = line.split(' ');
+    match (
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+        parts.next(),
+    ) {
+        (Some("active"), Some(name), Some(dev_s), Some(ino_s), None) => {
+            if ensure_single_segment(name).is_err() {
+                return LeaseState::Ambiguous;
+            }
+            match (dev_s.parse::<u64>(), ino_s.parse::<u64>()) {
+                (Ok(dev), Ok(ino)) => LeaseState::Active { name, dev, ino },
+                _ => LeaseState::Ambiguous,
+            }
+        }
+        _ => LeaseState::Ambiguous,
+    }
+}
+
+fn read_capped_fd(fd: &impl AsFd, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+    let mut out = Vec::new();
+    let mut chunk = [0u8; 256];
+    loop {
+        match rustix::io::read(fd, &mut chunk) {
+            Ok(0) => return Ok(Some(out)),
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Ok(None);
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+}
+
+/// Reap crashed `work-*` and `tmp-*` directories inside a verified `parent_fd` (`.lenrek/tmp`
+/// or `external_base`) using kernel `flock(LOCK_EX | LOCK_NB)` ownership leases.
+///
+/// - Immune to PID reuse: liveness is decided by the kernel open-file-description lock, never `/proc/<pid>`.
+/// - Safe across creation-time crashes: `PreMkdir` unlinks only orphan leases (`ENOENT` target);
+///   `Creating` removes only an empty `0700` owned directory (`NO_XDEV | NO_SYMLINKS`); `Active`
+///   delegates to `remove_tree_force_in` with exact `(st_dev, st_ino)` and `RESOLVE_NO_XDEV`.
+/// - Ambiguous or unleased entries (including `stage-*` and user files) are never touched.
+pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
+    let Ok(parent_st) = fstat(parent_fd) else {
+        return;
+    };
+    let uid = getuid().as_raw();
+    if FileType::from_raw_mode(parent_st.st_mode as _) != FileType::Directory
+        || parent_st.st_uid != uid
+        || (parent_st.st_mode & 0o077) != 0
+    {
+        return;
+    }
+    let parent_dev = parent_st.st_dev;
+    // Open a fresh fd on `.` so directory scanning always starts at offset 0 without mutating `parent_fd`.
+    let Ok(scan_fd) = openat2(
+        parent_fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    ) else {
+        return;
+    };
+    let Ok(names) = read_dir_names(&scan_fd) else {
+        return;
+    };
+    drop(scan_fd);
+    for lease_name in names {
+        let Some(target_name) = parse_lease_target(&lease_name) else {
+            continue;
+        };
+        let Ok(lfd) = openat2(
+            parent_fd,
+            &lease_name,
+            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        ) else {
+            continue;
+        };
+        let Ok(lst) = fstat(&lfd) else {
+            continue;
+        };
+        if FileType::from_raw_mode(lst.st_mode as _) != FileType::RegularFile
+            || lst.st_dev != parent_dev
+            || lst.st_uid != uid
+            || lst.st_size < 0
+            || (lst.st_size as usize) > MAX_LEASE_BYTES
+        {
+            continue;
+        }
+        if flock(&lfd, FlockOperation::NonBlockingLockExclusive).is_err() {
+            // Active owner (or another reaper) holds the lease lock — never touch.
+            continue;
+        }
+        // Re-verify the directory entry still refers to the exact locked lease inode.
+        let Ok(cur_st) = statat(parent_fd, &lease_name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if cur_st.st_dev != lst.st_dev || cur_st.st_ino != lst.st_ino {
+            continue;
+        }
+        let Ok(Some(raw)) = read_capped_fd(&lfd, MAX_LEASE_BYTES) else {
+            continue;
+        };
+        match parse_lease_file(&raw) {
+            LeaseState::PreMkdir => {
+                // Only safe to unlink the orphan lease if the directory does not exist.
+                if matches!(
+                    statat(parent_fd, target_name, AtFlags::SYMLINK_NOFOLLOW),
+                    Err(Errno::NOENT)
+                ) {
+                    let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                }
+            }
+            LeaseState::Creating => {
+                // Creator crashed around `mkdirat` before writing `(dev, ino)` (never returned
+                // `TempDirGuard`). Only remove if absent or an empty `0700` owned dir without
+                // crossing mount boundaries or following symlinks.
+                match openat2(
+                    parent_fd,
+                    target_name,
+                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                ) {
+                    Err(Errno::NOENT) => {
+                        let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                    }
+                    Ok(dir_fd) => {
+                        let ok_empty = fstat(&dir_fd).ok().is_some_and(|st| {
+                            FileType::from_raw_mode(st.st_mode as _) == FileType::Directory
+                                && st.st_dev == parent_dev
+                                && st.st_uid == uid
+                                && (st.st_mode & 0o777) == 0o700
+                        }) && read_dir_names(&dir_fd)
+                            .ok()
+                            .is_some_and(|entries| entries.is_empty());
+                        drop(dir_fd);
+                        if ok_empty
+                            && matches!(
+                                unlinkat(parent_fd, target_name, AtFlags::REMOVEDIR),
+                                Ok(()) | Err(Errno::NOENT)
+                            )
+                        {
+                            let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                        }
+                    }
+                    Err(_) => {}
+                }
+            }
+            LeaseState::Active { name, dev, ino } => {
+                if name != target_name || dev != parent_dev {
+                    continue;
+                }
+                if remove_tree_force_in(parent_fd, target_name, Some((dev, ino))).is_ok() {
+                    let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                }
+            }
+            LeaseState::Ambiguous => {}
+        }
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn peek_tmp_seq() -> u64 {
     TMP_SEQ.load(Ordering::Relaxed)
@@ -1492,5 +1711,160 @@ mod tests {
         // Restore permissions so TempDir cleanup succeeds cleanly.
         fs::set_permissions(&swapped, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn reap_dead_leased_dirs_handles_pid_reuse_creating_crash_active_lock_and_ambiguous_entries() {
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("base");
+        fs::create_dir(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let parent = SafeDir::open_root(&base).unwrap();
+
+        // 1. Crashed active lease with CURRENT LIVE PID in its name (PID reuse!) + 0000 subdirs -> MUST reap.
+        let pid_reuse_name = format!("work-{}-99", std::process::id());
+        let pid_reuse_dir = base.join(&pid_reuse_name);
+        fs::create_dir_all(pid_reuse_dir.join("sub")).unwrap();
+        fs::write(pid_reuse_dir.join("sub/f"), "x\n").unwrap();
+        let pr_meta = fs::symlink_metadata(&pid_reuse_dir).unwrap();
+        fs::set_permissions(pid_reuse_dir.join("sub"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&pid_reuse_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::write(
+            base.join(lease_file_name(&pid_reuse_name)),
+            format!(
+                "{LEASE_CREATING_HEADER}active {pid_reuse_name} {} {}\n",
+                pr_meta.dev(),
+                pr_meta.ino()
+            ),
+        )
+        .unwrap();
+
+        // 2. Live active run holding flock(LOCK_EX) on its lease -> MUST stay untouched.
+        let active_name = "tmp-77777-1";
+        let active_dir = base.join(active_name);
+        fs::create_dir(&active_dir).unwrap();
+        fs::write(active_dir.join("live.txt"), "active\n").unwrap();
+        let act_meta = fs::symlink_metadata(&active_dir).unwrap();
+        let active_lease = base.join(lease_file_name(active_name));
+        fs::write(
+            &active_lease,
+            format!(
+                "{LEASE_CREATING_HEADER}active {active_name} {} {}\n",
+                act_meta.dev(),
+                act_meta.ino()
+            ),
+        )
+        .unwrap();
+        let active_lock_fd = openat(
+            &parent.fd,
+            lease_file_name(active_name),
+            OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .unwrap();
+        flock(&active_lock_fd, FlockOperation::NonBlockingLockExclusive).unwrap();
+
+        // 3. Creation-time crashes:
+        //    3a. PreMkdir (0-byte lease, no target dir) -> lease unlinked.
+        let pre_orphan = base.join(lease_file_name("tmp-1-1"));
+        fs::write(&pre_orphan, b"").unwrap();
+        //    3b. PreMkdir (0-byte lease, target dir exists) -> ambiguous, BOTH untouched.
+        let pre_ambig_dir = base.join("tmp-1-2");
+        let pre_ambig_lease = base.join(lease_file_name("tmp-1-2"));
+        fs::create_dir(&pre_ambig_dir).unwrap();
+        fs::write(&pre_ambig_lease, b"").unwrap();
+        //    3c. Creating (empty 0700 dir) -> BOTH dir and lease removed.
+        let creating_empty_dir = base.join("work-2-1");
+        let creating_empty_lease = base.join(lease_file_name("work-2-1"));
+        fs::create_dir(&creating_empty_dir).unwrap();
+        fs::set_permissions(&creating_empty_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&creating_empty_lease, LEASE_CREATING_HEADER).unwrap();
+        //    3d. Creating (NON-EMPTY dir) -> ambiguous, BOTH untouched.
+        let creating_nonempty_dir = base.join("work-2-2");
+        let creating_nonempty_lease = base.join(lease_file_name("work-2-2"));
+        fs::create_dir(&creating_nonempty_dir).unwrap();
+        fs::set_permissions(&creating_nonempty_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(creating_nonempty_dir.join("keep.txt"), "keep\n").unwrap();
+        fs::write(&creating_nonempty_lease, LEASE_CREATING_HEADER).unwrap();
+
+        // 4. Ambiguous / unknown ownership entries -> MUST remain untouched.
+        let unleased_work = base.join("work-manual");
+        let unleased_tmp = base.join("tmp-foreign");
+        let stage_entry = base.join("stage-999999-1");
+        fs::create_dir(&unleased_work).unwrap();
+        fs::create_dir(&unleased_tmp).unwrap();
+        fs::write(&stage_entry, "stage\n").unwrap();
+
+        let corrupt_dir = base.join("work-corrupt");
+        let corrupt_lease = base.join(lease_file_name("work-corrupt"));
+        fs::create_dir(&corrupt_dir).unwrap();
+        fs::write(&corrupt_lease, "not-a-lenrek-lease\n").unwrap();
+
+        let wrong_ino_dir = base.join("work-wrong-ino");
+        let wrong_ino_lease = base.join(lease_file_name("work-wrong-ino"));
+        fs::create_dir(&wrong_ino_dir).unwrap();
+        fs::write(wrong_ino_dir.join("stay.txt"), "stay\n").unwrap();
+        fs::set_permissions(&wrong_ino_dir, fs::Permissions::from_mode(0o500)).unwrap();
+        let wi_meta = fs::symlink_metadata(&wrong_ino_dir).unwrap();
+        fs::write(
+            &wrong_ino_lease,
+            format!(
+                "{LEASE_CREATING_HEADER}active work-wrong-ino {} {}\n",
+                wi_meta.dev(),
+                wi_meta.ino().wrapping_add(1)
+            ),
+        )
+        .unwrap();
+
+        reap_dead_leased_dirs_in(&parent.fd);
+
+        // Reaped:
+        assert!(
+            !pid_reuse_dir.exists(),
+            "PID-reused crashed dir must be reaped"
+        );
+        assert!(!base.join(lease_file_name(&pid_reuse_name)).exists());
+        assert!(
+            !pre_orphan.exists(),
+            "orphan PreMkdir lease must be unlinked"
+        );
+        assert!(
+            !creating_empty_dir.exists(),
+            "empty Creating dir must be reaped"
+        );
+        assert!(!creating_empty_lease.exists());
+
+        // Preserved (active or ambiguous):
+        assert_eq!(
+            fs::read_to_string(active_dir.join("live.txt")).unwrap(),
+            "active\n"
+        );
+        assert!(active_lease.exists());
+        assert!(pre_ambig_dir.exists() && pre_ambig_lease.exists());
+        assert_eq!(
+            fs::read_to_string(creating_nonempty_dir.join("keep.txt")).unwrap(),
+            "keep\n"
+        );
+        assert!(creating_nonempty_lease.exists());
+        assert!(unleased_work.exists());
+        assert!(unleased_tmp.exists());
+        assert!(stage_entry.exists());
+        assert!(corrupt_dir.exists() && corrupt_lease.exists());
+        assert_eq!(
+            fs::symlink_metadata(&wrong_ino_dir).unwrap().mode() & 0o777,
+            0o500
+        );
+        assert_eq!(
+            fs::read_to_string(wrong_ino_dir.join("stay.txt")).unwrap(),
+            "stay\n"
+        );
+
+        // Once active lock is released, subsequent reap cleans up `active_dir` + lease.
+        drop(active_lock_fd);
+        reap_dead_leased_dirs_in(&parent.fd);
+        assert!(!active_dir.exists());
+        assert!(!active_lease.exists());
+
+        fs::set_permissions(&wrong_ino_dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }
