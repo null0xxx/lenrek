@@ -32,6 +32,8 @@ use std::time::{Duration, Instant};
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_TAIL_BYTES: usize = 4096;
+const MAX_STATUS_ERR_BYTES: usize = 2048;
+const MAX_STATUS_READ_BYTES: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Profile {
@@ -748,6 +750,7 @@ struct ExecArgs<'a> {
     run_tmp: PathBuf,
     timeout_secs: u64,
     ppid: Option<u32>,
+    status_stdin: bool,
     read_allow: Vec<String>,
     rw_allow: Vec<String>,
     prog: &'a String,
@@ -757,7 +760,8 @@ struct ExecArgs<'a> {
 fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
     let (mut prof, mut w_live, mut w_prime, mut run_tmp, mut timeout_secs, mut ppid) =
         (None, None, None, None, 120u64, None);
-    let (mut read_allow, mut rw_allow, mut i) = (Vec::new(), Vec::new(), 0);
+    let (mut status_stdin, mut read_allow, mut rw_allow, mut i) =
+        (false, Vec::new(), Vec::new(), 0);
     while i < args.len() {
         match args[i].as_str() {
             "--profile" => {
@@ -783,6 +787,9 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
             "--ppid" => {
                 i += 1;
                 ppid = args.get(i).and_then(|s| s.parse().ok());
+            }
+            "--status-stdin" => {
+                status_stdin = true;
             }
             "--read" => {
                 i += 1;
@@ -811,11 +818,27 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
         run_tmp: run_tmp?,
         timeout_secs,
         ppid,
+        status_stdin,
         read_allow,
         rw_allow,
         prog: args.get(i)?,
         argv: &args[i + 1..],
     })
+}
+
+fn write_status_error(status_w: Option<OwnedFd>, msg: &str) {
+    let Some(fd) = status_w else {
+        return;
+    };
+    let mut end = msg.len().min(MAX_STATUS_ERR_BYTES);
+    while end > 0 && !msg.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut payload = Vec::with_capacity(1 + end);
+    payload.push(b'E');
+    payload.extend_from_slice(&msg.as_bytes()[..end]);
+    let _ = write_all_fd(&fd, &payload);
+    drop(fd);
 }
 
 pub fn exec_child(args: &[String]) -> i32 {
@@ -827,13 +850,24 @@ pub fn exec_child(args: &[String]) -> i32 {
         eprintln!("__exec: missing --w-prime");
         return 2;
     };
+    let mut status_w = if ea.status_stdin {
+        match rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3) {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                eprintln!("sandbox __exec error: dup status pipe: {e}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
 
-    let step = || -> std::io::Result<i32> {
+    let setup_and_spawn = |status_w: &mut Option<OwnedFd>| -> std::io::Result<std::process::Child> {
         set_parent_process_death_signal(Some(Signal::KILL))?;
         if let Some(expected) = ea.ppid
             && getppid().map(|p| p.as_raw_nonzero().get() as u32) != Some(expected)
         {
-            return Ok(128 + 9);
+            return Err(std::io::Error::other("parent exited before sandbox setup"));
         }
         let w_live = fs::canonicalize(&ea.w_live)?;
         let w_prime = fs::canonicalize(&w_prime)?;
@@ -883,18 +917,32 @@ pub fn exec_child(args: &[String]) -> i32 {
         for rw in &ea.rw_allow {
             cmd.arg("--rw").arg(rw);
         }
-        cmd.arg("--").arg(ea.prog).args(ea.argv);
-        let mut pid1 = cmd.spawn()?;
-        let (st, timed_out) =
-            wait_with_timeout(&mut pid1, Duration::from_secs(ea.timeout_secs.max(1)))?;
-        if timed_out {
-            return Ok(124);
+        if let Some(sw) = status_w.as_ref() {
+            cmd.arg("--status-stdin")
+                .stdin(Stdio::from(sw.try_clone()?));
         }
-        Ok(st.code().unwrap_or(1))
+        cmd.arg("--").arg(ea.prog).args(ea.argv);
+        let pid1 = cmd.spawn()?;
+        drop(cmd);
+        // Spawn succeeded: __exec-init now exclusively owns status reporting.
+        *status_w = None;
+        Ok(pid1)
     };
 
-    match step() {
-        Ok(code) => code,
+    let mut pid1 = match setup_and_spawn(&mut status_w) {
+        Ok(child) => child,
+        Err(e) => {
+            let msg = e.to_string();
+            write_status_error(status_w.take(), &msg);
+            eprintln!("sandbox __exec error: {msg}");
+            return 2;
+        }
+    };
+    drop(status_w);
+
+    match wait_with_timeout(&mut pid1, Duration::from_secs(ea.timeout_secs.max(1))) {
+        Ok((_, true)) => 124,
+        Ok((st, false)) => st.code().unwrap_or(1),
         Err(e) => {
             eprintln!("sandbox __exec error: {e}");
             2
@@ -907,26 +955,55 @@ pub fn exec_init(args: &[String]) -> i32 {
         eprintln!("__exec-init: missing required arguments");
         return 2;
     };
-    let step = || -> std::io::Result<()> {
+    let mut status_w = if ea.status_stdin {
+        match rustix::io::fcntl_dupfd_cloexec(std::io::stdin(), 3) {
+            Ok(fd) => Some(fd),
+            Err(e) => {
+                eprintln!("sandbox __exec-init error: dup status pipe: {e}");
+                return 2;
+            }
+        }
+    } else {
+        None
+    };
+
+    let setup = || -> std::io::Result<()> {
         set_parent_process_death_signal(Some(Signal::KILL))?;
         // New session/pgid inside the PID namespace detaches inherited host PGID so kill(0) cannot signal host processes.
-        let _ = setsid();
+        setsid()?;
         set_no_new_privs(true)?;
         if ea.prof != Profile::ActorHost {
             apply_landlock(&ea.w_live, &ea.run_tmp, &ea.read_allow, &ea.rw_allow)?;
         }
-        let err = Command::new(ea.prog)
-            .args(ea.argv)
-            .current_dir(&ea.w_live)
-            .env("TMPDIR", &ea.run_tmp)
-            .env("PWD", &ea.w_live)
-            .exec();
-        Err(err)
+        Ok(())
     };
-    if let Err(e) = step() {
-        eprintln!("sandbox __exec-init error: {e}");
+    if let Err(e) = setup() {
+        let msg = e.to_string();
+        write_status_error(status_w.take(), &msg);
+        eprintln!("sandbox __exec-init error: {msg}");
         return 2;
     }
+
+    // Signal readiness ONLY after Landlock is fully enforced, then close status pipe before exec().
+    if let Some(sw) = status_w.take() {
+        if let Err(e) = write_all_fd(&sw, b"R") {
+            drop(sw);
+            eprintln!("sandbox __exec-init error: write ready marker: {e}");
+            return 2;
+        }
+        drop(sw);
+    }
+
+    let mut cmd = Command::new(ea.prog);
+    cmd.args(ea.argv)
+        .current_dir(&ea.w_live)
+        .env("TMPDIR", &ea.run_tmp)
+        .env("PWD", &ea.w_live);
+    if ea.status_stdin || ea.prof == Profile::Probe {
+        cmd.stdin(Stdio::null());
+    }
+    let err = cmd.exec();
+    eprintln!("sandbox __exec-init exec `{}` error: {err}", ea.prog);
     127
 }
 
@@ -937,7 +1014,7 @@ fn build_confined(
     prof: Profile,
     law: &LawConfig,
     argv: &[String],
-    probe_log: Option<&File>,
+    probe_io: Option<(&File, std::io::PipeWriter)>,
 ) -> Result<Command> {
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
@@ -962,13 +1039,16 @@ fn build_confined(
             cmd.arg("--rw").arg(rw);
         }
     }
+    if probe_io.is_some() {
+        cmd.arg("--status-stdin");
+    }
     cmd.arg("--").args(argv);
     if prof != Profile::ActorHost {
         cmd.env_clear()
             .envs(scrubbed_env(law, prof == Profile::Probe));
     }
-    if let Some(f) = probe_log {
-        cmd.stdin(Stdio::null())
+    if let Some((f, sw)) = probe_io {
+        cmd.stdin(Stdio::from(sw))
             .stdout(Stdio::from(f.try_clone()?))
             .stderr(Stdio::from(f.try_clone()?));
     }
@@ -1080,16 +1160,37 @@ pub fn run_probes(
             .open(&log_path)?;
         // Unlink before spawning: probe receives anonymous open fd and cannot replace path with FIFO/symlink.
         fs::remove_file(&log_path)?;
-        let st = build_confined(
+        let (mut status_r, status_w) = std::io::pipe()?;
+        let mut cmd = build_confined(
             &w_live,
             &shadow.path,
             &run_tmp.path,
             Profile::Probe,
             &spec.law,
             &inv.cmd,
-            Some(&log_f),
-        )?
-        .status()?;
+            Some((&log_f, status_w)),
+        )?;
+        let mut child = cmd.spawn()?;
+        // Drop `Command` immediately so parent's copy of `status_w` closes before reading `status_r`.
+        drop(cmd);
+        let st = child.wait()?;
+        let mut status_buf = Vec::new();
+        (&mut status_r)
+            .take(MAX_STATUS_READ_BYTES)
+            .read_to_end(&mut status_buf)?;
+        if status_buf != b"R" {
+            let detail = if let Some(msg) = status_buf.strip_prefix(b"E") {
+                String::from_utf8_lossy(msg).trim().to_string()
+            } else if status_buf.is_empty() {
+                format!("sandbox child terminated before exec ({st})")
+            } else {
+                format!(
+                    "unexpected sandbox status ({:?}, {st})",
+                    String::from_utf8_lossy(&status_buf)
+                )
+            };
+            return Err(LenrekError::Io(format!("sandbox setup failed: {detail}")));
+        }
         let tail = read_file_tail(log_f);
         let ok = st.success();
         if ok {

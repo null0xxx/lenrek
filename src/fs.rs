@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+pub const MAX_HEAD_BYTES: usize = 256;
+pub const MAX_CONFIG_BYTES: usize = 1024 * 1024;
+pub const MAX_METADATA_JSON_BYTES: usize = 16 * 1024 * 1024;
+
 fn io_err(e: Errno) -> LenrekError {
     LenrekError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
 }
@@ -273,6 +277,24 @@ impl SafeDir {
         }
     }
 
+    pub fn open_parent_opt(&self, rel: &str) -> Result<Option<(OwnedFd, String)>> {
+        let norm = normalize_rel_path(rel)?;
+        match norm.rsplit_once('/') {
+            None => Ok(Some((self.dup_fd()?, norm))),
+            Some((parent, leaf)) => match self.open_dir_rel_raw(parent) {
+                Ok(pfd) => Ok(Some((pfd, leaf.to_string()))),
+                Err(SegOpenErr::Errno(Errno::NOENT | Errno::NOTDIR | Errno::LOOP)) => Ok(None),
+                Err(SegOpenErr::CrossDev) => {
+                    Err(LenrekError::Invalid("cross-device parent".into()))
+                }
+                Err(SegOpenErr::InvalidSeg) => {
+                    Err(LenrekError::Invalid(format!("invalid path `{norm}`")))
+                }
+                Err(SegOpenErr::Errno(err)) => Err(io_err(err)),
+            },
+        }
+    }
+
     fn open_subdir_opt(&self, rel: &str) -> Result<Option<OwnedFd>> {
         let norm = normalize_rel_path(rel)?;
         match self.open_dir_rel_raw(&norm) {
@@ -379,7 +401,15 @@ impl SafeDir {
 
     pub fn read_file_bytes(&self, rel: &str) -> Result<Vec<u8>> {
         let (fd, st) = self.open_file_ro(rel)?;
-        read_all_fd(&fd, st.st_size as usize)
+        let hint = usize::try_from(st.st_size).unwrap_or(0);
+        read_all_fd(&fd, hint)
+    }
+
+    pub fn read_file_bytes_limited(&self, rel: &str, max_bytes: usize) -> Result<Vec<u8>> {
+        let (fd, st) = self.open_file_ro(rel)?;
+        read_fd_limited(&fd, &st, max_bytes, || {
+            LenrekError::Invalid(format!("`{rel}` exceeds {max_bytes}-byte limit"))
+        })
     }
 
     pub fn read_file_capped(&self, rel: &str, max_bytes: usize) -> Result<(Option<Vec<u8>>, u64)> {
@@ -387,7 +417,11 @@ impl SafeDir {
         if st.st_size < 0 || (st.st_size as u64) > max_bytes as u64 {
             return Ok((None, st.st_size.max(0) as u64));
         }
-        let mut out = Vec::with_capacity((st.st_size as usize).min(max_bytes));
+        let hint = usize::try_from(st.st_size)
+            .unwrap_or(0)
+            .min(max_bytes)
+            .min(65536);
+        let mut out = Vec::with_capacity(hint);
         let mut chunk = [0u8; 16384];
         loop {
             match rustix::io::read(&fd, &mut chunk) {
@@ -406,7 +440,7 @@ impl SafeDir {
         Ok((Some(out), len))
     }
 
-    pub fn read_file_bytes_opt(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+    fn open_file_ro_opt(&self, rel: &str) -> Result<Option<(String, OwnedFd, Stat)>> {
         let norm = normalize_rel_path(rel)?;
         let (pfd_owned, leaf) = match norm.rsplit_once('/') {
             None => (None, norm.as_str()),
@@ -447,9 +481,33 @@ impl SafeDir {
                 if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile {
                     return Err(LenrekError::Tampered(format!("not regular file `{norm}`")));
                 }
-                Ok(Some(read_all_fd(&fd, st.st_size as usize)?))
+                if st.st_dev != self.root_dev {
+                    return Err(LenrekError::Tampered(format!("cross-device file `{norm}`")));
+                }
+                Ok(Some((norm, fd, st)))
             }
         }
+    }
+
+    pub fn read_file_bytes_opt(&self, rel: &str) -> Result<Option<Vec<u8>>> {
+        let Some((_norm, fd, st)) = self.open_file_ro_opt(rel)? else {
+            return Ok(None);
+        };
+        let hint = usize::try_from(st.st_size).unwrap_or(0);
+        Ok(Some(read_all_fd(&fd, hint)?))
+    }
+
+    pub fn read_file_bytes_opt_limited(
+        &self,
+        rel: &str,
+        max_bytes: usize,
+    ) -> Result<Option<Vec<u8>>> {
+        let Some((norm, fd, st)) = self.open_file_ro_opt(rel)? else {
+            return Ok(None);
+        };
+        Ok(Some(read_fd_limited(&fd, &st, max_bytes, || {
+            LenrekError::Tampered(format!("`{norm}` exceeds {max_bytes}-byte limit"))
+        })?))
     }
 
     pub fn verify_blob_file(&self, expected_sha: &str) -> Result<()> {
@@ -583,18 +641,7 @@ pub fn store_blob_streaming(
         )));
     }
     let (sfd, _) = src.open_file_ro(rel)?;
-    let tmp = format!(
-        ".lenrek.tmp.{}.{}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let dfd = openat(
-        &objs.fd,
-        &tmp,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(0o444),
-    )
-    .map_err(io_err)?;
+    let (tmp, dfd) = open_atomic_tmp_excl(&objs.fd, 0o444)?;
     let mut hasher = BlobHasher::new();
     let mut buf = [0u8; 65536];
     let res: Result<()> = (|| {
@@ -656,8 +703,39 @@ pub fn read_dir_names(dir_fd: &impl AsFd) -> Result<Vec<String>> {
         .collect()
 }
 
-pub fn read_all_fd(fd: &impl AsFd, hint: usize) -> Result<Vec<u8>> {
+fn read_fd_limited(
+    fd: &impl AsFd,
+    st: &Stat,
+    max_bytes: usize,
+    err_on_limit: impl FnOnce() -> LenrekError,
+) -> Result<Vec<u8>> {
+    if st.st_size < 0 || (st.st_size as u64) > max_bytes as u64 {
+        return Err(err_on_limit());
+    }
+    let hint = usize::try_from(st.st_size)
+        .unwrap_or(0)
+        .min(max_bytes)
+        .min(65536);
     let mut out = Vec::with_capacity(hint);
+    let mut chunk = [0u8; 16384];
+    loop {
+        match rustix::io::read(fd, &mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                if out.len().saturating_add(n) > max_bytes {
+                    return Err(err_on_limit());
+                }
+                out.extend_from_slice(&chunk[..n]);
+            }
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Ok(out)
+}
+
+pub fn read_all_fd(fd: &impl AsFd, hint: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(hint.min(65536));
     let mut chunk = [0u8; 16384];
     loop {
         match rustix::io::read(fd, &mut chunk) {
@@ -706,19 +784,49 @@ pub fn write_all_fd(fd: &impl AsFd, mut data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn open_atomic_tmp_excl(dir_fd: &impl AsFd, mode: u32) -> Result<(String, OwnedFd)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGE_ATTEMPTS {
+        let tmp = format!(
+            ".lenrek.tmp.{pid}.{}",
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        match openat(
+            dir_fd,
+            &tmp,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(mode),
+        ) {
+            Ok(fd) => return Ok((tmp, fd)),
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Err(LenrekError::Io(
+        "exhausted .lenrek.tmp.* candidate names".into(),
+    ))
+}
+
+fn create_atomic_sym_excl(dir_fd: &impl AsFd, target: &str) -> Result<String> {
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGE_ATTEMPTS {
+        let tmp = format!(
+            ".lenrek.sym.{pid}.{}",
+            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+        );
+        match symlinkat(target, dir_fd, &tmp) {
+            Ok(()) => return Ok(tmp),
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Err(LenrekError::Io(
+        "exhausted .lenrek.sym.* candidate names".into(),
+    ))
+}
+
 pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u32) -> Result<()> {
-    let tmp = format!(
-        ".lenrek.tmp.{}.{}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-    );
-    let fd = openat(
-        dir_fd,
-        &tmp,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::from_bits_truncate(mode),
-    )
-    .map_err(io_err)?;
+    let (tmp, fd) = open_atomic_tmp_excl(dir_fd, mode)?;
     let res = (|| {
         write_all_fd(&fd, bytes)?;
         let _ = fchmod(&fd, Mode::from_bits_truncate(mode));
@@ -737,15 +845,49 @@ pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u3
     Ok(())
 }
 
-pub fn lock_exclusive(dir_fd: &impl AsFd, leaf: &str) -> Result<OwnedFd> {
-    let fd = openat(
-        dir_fd,
+fn flock_retry(fd: &impl AsFd, op: FlockOperation) -> Result<()> {
+    loop {
+        match flock(fd, op) {
+            Ok(()) => return Ok(()),
+            Err(Errno::INTR) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+}
+
+pub fn lock_exclusive(store: &SafeDir, leaf: &str) -> Result<OwnedFd> {
+    let fd = match openat(
+        &store.fd,
         leaf,
-        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDWR | OFlags::CREATE | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
         Mode::from_bits_truncate(0o600),
-    )
-    .map_err(io_err)?;
-    flock(&fd, FlockOperation::LockExclusive).map_err(io_err)?;
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::LOOP) => {
+            return Err(LenrekError::Tampered(format!(
+                "symlinked lock file `{leaf}`"
+            )));
+        }
+        Err(Errno::ISDIR | Errno::NXIO) => {
+            return Err(LenrekError::Tampered(format!(
+                "non-regular lock file `{leaf}`"
+            )));
+        }
+        Err(e) => return Err(io_err(e)),
+    };
+    let st = fstat(&fd).map_err(io_err)?;
+    if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile {
+        return Err(LenrekError::Tampered(format!(
+            "non-regular lock file `{leaf}`"
+        )));
+    }
+    if st.st_dev != store.root_dev {
+        return Err(LenrekError::Tampered(format!(
+            "cross-device lock file `{leaf}`"
+        )));
+    }
+    fchmod(&fd, Mode::from_bits_truncate(0o600)).map_err(io_err)?;
+    flock_retry(&fd, FlockOperation::LockExclusive)?;
     Ok(fd)
 }
 
@@ -769,7 +911,7 @@ pub fn lock_shared_existing(store: &SafeDir, leaf: &str) -> Result<Option<OwnedF
                     "cross-device lock file `{leaf}`"
                 )));
             }
-            flock(&fd, FlockOperation::LockShared).map_err(io_err)?;
+            flock_retry(&fd, FlockOperation::LockShared)?;
             Ok(Some(fd))
         }
         Err(Errno::NOENT) => Ok(None),
@@ -822,22 +964,7 @@ pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Res
                     BlobSource::Cas(c) => c.open_file_ro(sha256)?,
                 };
                 let mode = if *exec { 0o755 } else { 0o644 };
-                let tmp = format!(
-                    ".lenrek.tmp.{}.{}",
-                    std::process::id(),
-                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-                );
-                let dfd = openat(
-                    &pfd,
-                    &tmp,
-                    OFlags::WRONLY
-                        | OFlags::CREATE
-                        | OFlags::EXCL
-                        | OFlags::NOFOLLOW
-                        | OFlags::CLOEXEC,
-                    Mode::from_bits_truncate(mode),
-                )
-                .map_err(io_err)?;
+                let (tmp, dfd) = open_atomic_tmp_excl(&pfd, mode)?;
                 let prep = (|| {
                     copy_fd_verify_sha(&sfd, &dfd, sha256, rel)?;
                     fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)
@@ -853,13 +980,11 @@ pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Res
                 }
             }
             Entry::Symlink { target } => {
-                let tmp = format!(
-                    ".lenrek.sym.{}.{}",
-                    std::process::id(),
-                    TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-                );
-                symlinkat(target, &pfd, &tmp).map_err(io_err)?;
-                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
+                let tmp = create_atomic_sym_excl(&pfd, target)?;
+                if let Err(e) = renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()) {
+                    let _ = unlinkat(&pfd, &tmp, AtFlags::empty());
+                    return Err(io_err(e));
+                }
             }
         }
     }
@@ -936,7 +1061,7 @@ fn entry_matches_disk(
 /// without overwriting it: fsync the regular file fd for `Entry::File`, never open/follow
 /// `Entry::Symlink` targets, and fsync every ancestor directory link bottom-up to `ws` using
 /// O(1) simultaneously open file descriptors.
-fn sync_preserved_live_entry(ws: &SafeDir, rel: &str, expected: &Entry) -> Result<bool> {
+pub(crate) fn sync_preserved_live_entry(ws: &SafeDir, rel: &str, expected: &Entry) -> Result<bool> {
     let norm = normalize_rel_path(rel)?;
     let (parent_rel, leaf, pfd_owned) = match norm.rsplit_once('/') {
         None => (None, norm.as_str(), None),
@@ -1003,27 +1128,43 @@ pub fn preflight_delta_disk(
         for (idx, _) in d.path.match_indices('/') {
             let anc = &d.path[..idx];
             if !deletes.contains(anc)
-                && let Ok((pfd, leaf)) = ws.open_parent(anc)
-                && let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
-                && FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
+                && let Some((pfd, leaf)) = ws.open_parent_opt(anc)?
             {
-                return Err(LenrekError::Invalid(format!(
-                    "ancestor `{anc}` is not a directory"
-                )));
+                match statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                    Ok(st) => {
+                        if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory {
+                            return Err(LenrekError::Invalid(format!(
+                                "ancestor `{anc}` is not a directory"
+                            )));
+                        }
+                    }
+                    Err(Errno::NOENT | Errno::NOTDIR) => {}
+                    Err(e) => return Err(io_err(e)),
+                }
             }
         }
-        if let Ok((pfd, leaf)) = ws.open_parent(&d.path)
-            && let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
-        {
-            if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
-                check_dir_empty_after(ws, &d.path, &deletes)?;
-            } else if d.old.is_none()
-                && !entry_matches_disk(ws.root_dev, &pfd, &leaf, st, d.new.as_ref().unwrap())?
-            {
-                return Err(LenrekError::Invalid(format!(
-                    "untracked entry exists at `{}`",
-                    d.path
-                )));
+        if let Some((pfd, leaf)) = ws.open_parent_opt(&d.path)? {
+            match statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => {
+                    if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+                        check_dir_empty_after(ws, &d.path, &deletes)?;
+                    } else if d.old.is_none()
+                        && !entry_matches_disk(
+                            ws.root_dev,
+                            &pfd,
+                            &leaf,
+                            st,
+                            d.new.as_ref().unwrap(),
+                        )?
+                    {
+                        return Err(LenrekError::Invalid(format!(
+                            "untracked entry exists at `{}`",
+                            d.path
+                        )));
+                    }
+                }
+                Err(Errno::NOENT | Errno::NOTDIR) => {}
+                Err(e) => return Err(io_err(e)),
             }
         }
     }
@@ -1156,17 +1297,17 @@ pub fn apply_delta_disk(
     });
     let mut parents_to_prune = BTreeSet::new();
     for d in del_list {
-        if let Ok((pfd, leaf)) = ws.open_parent(&d.path) {
+        let mut cur = d.path.as_str();
+        while let Some((par, _)) = cur.rsplit_once('/') {
+            parents_to_prune.insert(par.to_string());
+            cur = par;
+        }
+        if let Some((pfd, leaf)) = ws.open_parent_opt(&d.path)? {
             ensure_dir_writable(&pfd);
             match unlinkat(&pfd, &leaf, AtFlags::empty()) {
                 Ok(()) | Err(Errno::NOENT) => fsync_dir_fd(&pfd, "apply_delta:unlink")?,
                 Err(Errno::ISDIR) => {}
                 Err(e) => return Err(io_err(e)),
-            }
-            let mut cur = d.path.as_str();
-            while let Some((par, _)) = cur.rsplit_once('/') {
-                parents_to_prune.insert(par.to_string());
-                cur = par;
             }
         }
     }
@@ -1178,11 +1319,12 @@ pub fn apply_delta_disk(
             .then(b.cmp(a))
     });
     for dir in prune_vec {
-        if let Ok((pfd, leaf)) = ws.open_parent(&dir) {
+        if let Some((pfd, leaf)) = ws.open_parent_opt(&dir)? {
             ensure_dir_writable(&pfd);
             match unlinkat(&pfd, &leaf, AtFlags::REMOVEDIR) {
                 Ok(()) | Err(Errno::NOENT) => fsync_dir_fd(&pfd, "apply_delta:rmdir")?,
-                Err(_) => {}
+                Err(Errno::NOTEMPTY | Errno::EXIST | Errno::NOTDIR) => {}
+                Err(e) => return Err(io_err(e)),
             }
         }
     }
@@ -1863,6 +2005,57 @@ pub fn reap_stage_files_in(tmp_dir: &SafeDir) {
             FileType::RegularFile | FileType::Symlink
         ) {
             let _ = unlinkat(&tmp_dir.fd, name, AtFlags::empty());
+        }
+    }
+}
+
+fn is_strict_atomic_tmp_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix(".lenrek.tmp.") else {
+        return false;
+    };
+    let Some((pid_s, seq_s)) = rest.split_once('.') else {
+        return false;
+    };
+    !pid_s.is_empty()
+        && !seq_s.is_empty()
+        && pid_s.bytes().all(|b| b.is_ascii_digit())
+        && seq_s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Reap orphan `.lenrek.tmp.<digits>.<digits>` regular files inside a verified store directory
+/// while the caller holds exclusive `.lenrek/LOCK` (`LOCK_EX`).
+///
+/// Only unlinks regular files on `dir.root_dev`; never removes directories or symlinks, and
+/// ignores non-UTF-8 or non-matching entries.
+pub fn reap_atomic_tmp_files_in(dir: &SafeDir) {
+    let Ok(scan_fd) = openat2(
+        &dir.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    ) else {
+        return;
+    };
+    let Ok(raw_names) = read_dir_raw(&scan_fd) else {
+        return;
+    };
+    drop(scan_fd);
+    for raw_name in raw_names {
+        let Ok(name) = raw_name.to_str() else {
+            continue;
+        };
+        if !is_strict_atomic_tmp_name(name) {
+            continue;
+        }
+        let Ok(st) = statat(&dir.fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if st.st_dev != dir.root_dev {
+            continue;
+        }
+        if FileType::from_raw_mode(st.st_mode as _) == FileType::RegularFile {
+            let _ = unlinkat(&dir.fd, name, AtFlags::empty());
         }
     }
 }
@@ -2723,5 +2916,457 @@ mod tests {
                 "malformed lease suffix `{bad:?}` must be Ambiguous"
             );
         }
+    }
+
+    #[test]
+    fn p3_m1_limited_readers_enforce_caps_and_zero_alloc_on_sparse() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let dir = SafeDir::open_root(&ws).unwrap();
+
+        // Exact boundary (== limit) vs limit + 1 for both limited readers.
+        let exact = vec![b'x'; MAX_HEAD_BYTES];
+        let over = vec![b'x'; MAX_HEAD_BYTES + 1];
+        fs::write(ws.join("exact"), &exact).unwrap();
+        fs::write(ws.join("over"), &over).unwrap();
+
+        assert_eq!(
+            dir.read_file_bytes_limited("exact", MAX_HEAD_BYTES)
+                .unwrap(),
+            exact
+        );
+        assert_eq!(
+            dir.read_file_bytes_opt_limited("exact", MAX_HEAD_BYTES)
+                .unwrap(),
+            Some(exact)
+        );
+        assert!(matches!(
+            dir.read_file_bytes_limited("over", MAX_HEAD_BYTES),
+            Err(LenrekError::Invalid(ref m)) if m.contains("exceeds 256-byte limit")
+        ));
+        assert!(matches!(
+            dir.read_file_bytes_opt_limited("over", MAX_HEAD_BYTES),
+            Err(LenrekError::Tampered(ref m)) if m.contains("exceeds 256-byte limit")
+        ));
+        assert_eq!(
+            dir.read_file_bytes_opt_limited("missing", MAX_HEAD_BYTES)
+                .unwrap(),
+            None
+        );
+
+        // Symlink and directory rejected cleanly as Tampered by opt_limited.
+        symlink("exact", ws.join("sym")).unwrap();
+        fs::create_dir(ws.join("sub")).unwrap();
+        assert!(matches!(
+            dir.read_file_bytes_opt_limited("sym", MAX_HEAD_BYTES),
+            Err(LenrekError::Tampered(ref m)) if m.contains("symlink refused")
+        ));
+        assert!(matches!(
+            dir.read_file_bytes_opt_limited("sub", MAX_HEAD_BYTES),
+            Err(LenrekError::Tampered(ref m)) if m.contains("not regular file")
+        ));
+
+        // 100 TiB sparse file must fail immediately with zero allocation (never OOM/SIGABRT).
+        let sparse_len: u64 = 100u64 * 1024 * 1024 * 1024 * 1024;
+        let sparse_file = fs::File::create(ws.join("sparse_100t")).unwrap();
+        sparse_file.set_len(sparse_len).unwrap();
+        drop(sparse_file);
+
+        assert!(matches!(
+            dir.read_file_bytes_limited("sparse_100t", MAX_CONFIG_BYTES),
+            Err(LenrekError::Invalid(ref m)) if m.contains("exceeds 1048576-byte limit")
+        ));
+        assert!(matches!(
+            dir.read_file_bytes_opt_limited("sparse_100t", MAX_METADATA_JSON_BYTES),
+            Err(LenrekError::Tampered(ref m)) if m.contains("exceeds 16777216-byte limit")
+        ));
+        let (capped_bytes, capped_sz) = dir.read_file_capped("sparse_100t", 64 * 1024).unwrap();
+        assert!(capped_bytes.is_none());
+        assert_eq!(capped_sz, sparse_len);
+    }
+
+    #[test]
+    fn p3_m5_open_parent_opt_and_phase1_rmdir_retry_and_eacces() {
+        use std::path::PathBuf;
+
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let cas = tmp.path().join("cas");
+        let stage = tmp.path().join("stage");
+        fs::create_dir_all(ws.join("a/b/c")).unwrap();
+        fs::create_dir_all(&cas).unwrap();
+        fs::create_dir_all(&stage).unwrap();
+        fs::write(ws.join("a/b/c/file.txt"), "gone\n").unwrap();
+        fs::write(ws.join("plain"), "x\n").unwrap();
+        symlink("a", ws.join("sym_a")).unwrap();
+
+        let ws_dir = SafeDir::open_root(&ws).unwrap();
+        let cas_dir = SafeDir::open_root(&cas).unwrap();
+        let stage_dir = SafeDir::open_root(&stage).unwrap();
+
+        // 1. open_parent_opt maps NOENT, NOTDIR, and LOOP to Ok(None), while propagating EACCES.
+        assert!(ws_dir.open_parent_opt("missing/child").unwrap().is_none());
+        assert!(ws_dir.open_parent_opt("plain/child").unwrap().is_none());
+        assert!(ws_dir.open_parent_opt("sym_a/child").unwrap().is_none());
+
+        let locked = ws.join("locked");
+        fs::create_dir_all(locked.join("sub")).unwrap();
+        fs::write(locked.join("sub/f.txt"), "hi\n").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore_locked = RestorePerm(locked.clone());
+        assert!(matches!(
+            ws_dir.open_parent_opt("locked/sub/f.txt"),
+            Err(LenrekError::Io(_))
+        ));
+
+        // 2. preflight_delta_disk propagates EACCES (0000 parent/ancestor AND 0444 non-searchable statat).
+        let dummy_entry = Entry::File {
+            sha256: crate::kernel::hash_blob(b"hi\n"),
+            exec: false,
+        };
+        assert!(matches!(
+            preflight_delta_disk(
+                &ws_dir,
+                &[DeltaEntry {
+                    path: "locked/sub/new.txt".into(),
+                    old: None,
+                    new: Some(dummy_entry.clone()),
+                }],
+                None,
+            ),
+            Err(LenrekError::Io(_))
+        ));
+        let noexec = ws.join("noexec");
+        fs::create_dir(&noexec).unwrap();
+        fs::set_permissions(&noexec, fs::Permissions::from_mode(0o444)).unwrap();
+        let _restore_noexec = RestorePerm(noexec.clone());
+        assert!(matches!(
+            preflight_delta_disk(
+                &ws_dir,
+                &[DeltaEntry {
+                    path: "noexec/new.txt".into(),
+                    old: None,
+                    new: Some(dummy_entry.clone()),
+                }],
+                None,
+            ),
+            Err(LenrekError::Io(_))
+        ));
+
+        // 3. apply_delta_disk Phase 1 propagates EACCES on 0000 parent instead of silently skipping.
+        assert!(matches!(
+            apply_delta_disk(
+                &ws_dir,
+                &cas_dir,
+                &stage_dir,
+                &[DeltaEntry {
+                    path: "locked/sub/f.txt".into(),
+                    old: Some(dummy_entry.clone()),
+                    new: None,
+                }],
+                None,
+                None,
+                UnignoredPutMode::PreserveIfMatchingOrRestore,
+            ),
+            Err(LenrekError::Io(_))
+        ));
+
+        // 4. fsync_fault("apply_delta:rmdir", 2): retry MUST still prune remaining ancestors (`a/b`, `a`)
+        //    and fsync them even though leaf parent `a/b/c` was already removed on attempt 1!
+        let del = [DeltaEntry {
+            path: "a/b/c/file.txt".into(),
+            old: Some(dummy_entry),
+            new: None,
+        }];
+        let guard = fsync_fault::arm("apply_delta:rmdir", 2);
+        let e1 = apply_delta_disk(
+            &ws_dir,
+            &cas_dir,
+            &stage_dir,
+            &del,
+            None,
+            None,
+            UnignoredPutMode::PreserveIfMatchingOrRestore,
+        )
+        .unwrap_err();
+        assert!(matches!(e1, LenrekError::Io(ref m) if m.contains("apply_delta:rmdir")));
+        assert!(!ws.join("a/b/c").exists(), "a/b/c removed on attempt 1");
+        assert!(ws.join("a/b").is_dir(), "a/b remains pending after fault 1");
+        assert!(ws.join("a").is_dir(), "a remains pending after fault 1");
+
+        // Attempt 2: even though `a/b/c` is already gone, `parents_to_prune` is populated
+        // unconditionally, so `a/b/c` ENOENT still invokes `apply_delta:rmdir` and hits fault 2!
+        let e2 = apply_delta_disk(
+            &ws_dir,
+            &cas_dir,
+            &stage_dir,
+            &del,
+            None,
+            None,
+            UnignoredPutMode::PreserveIfMatchingOrRestore,
+        )
+        .unwrap_err();
+        assert!(matches!(e2, LenrekError::Io(ref m) if m.contains("apply_delta:rmdir")));
+        assert!(ws.join("a/b").is_dir());
+        assert!(ws.join("a").is_dir());
+        drop(guard);
+
+        // Attempt 3: fault cleared -> all ancestors pruned AND fsynced.
+        let guard_log = fsync_fault::arm("__none__", 0);
+        apply_delta_disk(
+            &ws_dir,
+            &cas_dir,
+            &stage_dir,
+            &del,
+            None,
+            None,
+            UnignoredPutMode::PreserveIfMatchingOrRestore,
+        )
+        .unwrap();
+        let log = fsync_fault::take_log();
+        drop(guard_log);
+
+        assert!(!ws.join("a").exists(), "all empty ancestors must be pruned");
+        assert_eq!(
+            log.iter()
+                .filter(|x| x.as_str() == "apply_delta:rmdir")
+                .count(),
+            3,
+            "expected rmdir fsync for a/b/c, a/b, and a; log={log:?}"
+        );
+    }
+
+    #[test]
+    fn p3_m13_atomic_tmp_collision_retry_and_reaper() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let pid = std::process::id();
+        let tmp = TempDir::new().unwrap();
+        let dir_p = tmp.path().join("dir");
+        let objs_p = tmp.path().join("objs");
+        let src_p = tmp.path().join("src");
+        let dst_p = tmp.path().join("dst");
+        let outside_p = tmp.path().join("outside");
+        for d in [&dir_p, &objs_p, &src_p, &dst_p, &outside_p] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let canary = outside_p.join("canary.txt");
+        fs::write(&canary, "untouched\n").unwrap();
+
+        let dir = SafeDir::open_root(&dir_p).unwrap();
+        let objs = SafeDir::open_root(&objs_p).unwrap();
+        let src = SafeDir::open_root(&src_p).unwrap();
+        let dst = SafeDir::open_root(&dst_p).unwrap();
+
+        let occupy_prefix = |base: &Path, prefix: &str, start: u64, count: u64| {
+            for s in start..(start + count) {
+                let p = base.join(format!("{prefix}.{pid}.{s}"));
+                match s % 3 {
+                    0 => fs::write(&p, "keep-file").unwrap(),
+                    1 => symlink(&canary, &p).unwrap(),
+                    _ => {
+                        fs::create_dir(&p).unwrap();
+                        fs::write(p.join("keep"), "keep-dir").unwrap();
+                    }
+                }
+            }
+        };
+        let assert_prefix_intact = |base: &Path, prefix: &str, start: u64, count: u64| {
+            for s in start..(start + count) {
+                let p = base.join(format!("{prefix}.{pid}.{s}"));
+                let meta = fs::symlink_metadata(&p).unwrap();
+                match s % 3 {
+                    0 => assert_eq!(fs::read_to_string(&p).unwrap(), "keep-file"),
+                    1 => assert!(meta.file_type().is_symlink()),
+                    _ => assert_eq!(fs::read_to_string(p.join("keep")).unwrap(), "keep-dir"),
+                }
+            }
+        };
+
+        // 1. write_atomic_fsync dodges 64 colliding `.lenrek.tmp.<pid>.<seq>` entries.
+        let s1 = peek_tmp_seq();
+        occupy_prefix(&dir_p, ".lenrek.tmp", s1, 64);
+        write_atomic_fsync(&dir.fd, "target.txt", b"atomic-ok\n", 0o644).unwrap();
+        assert!(peek_tmp_seq() > s1 + 64);
+        assert_eq!(
+            fs::read_to_string(dir_p.join("target.txt")).unwrap(),
+            "atomic-ok\n"
+        );
+        assert_prefix_intact(&dir_p, ".lenrek.tmp", s1, 64);
+
+        // 2. store_blob_streaming dodges 64 colliding `.lenrek.tmp.<pid>.<seq>` entries.
+        let payload = b"stream-blob\n";
+        let sha = crate::kernel::hash_blob(payload);
+        fs::write(src_p.join("a.txt"), payload).unwrap();
+        let s2 = peek_tmp_seq();
+        occupy_prefix(&objs_p, ".lenrek.tmp", s2, 64);
+        store_blob_streaming(&objs, &src, "a.txt", &sha).unwrap();
+        assert!(peek_tmp_seq() > s2 + 64);
+        assert_eq!(fs::read(objs_p.join(&sha)).unwrap(), payload);
+        assert_prefix_intact(&objs_p, ".lenrek.tmp", s2, 64);
+
+        // 3. materialize_tree dodges 64 colliding `.lenrek.tmp.*` AND `.lenrek.sym.*` entries.
+        let s3 = peek_tmp_seq();
+        occupy_prefix(&dst_p, ".lenrek.tmp", s3, 64);
+        occupy_prefix(&dst_p, ".lenrek.sym", s3, 128);
+        let mut tree = Tree::new();
+        tree.insert(
+            "a.txt".into(),
+            Entry::File {
+                sha256: sha.clone(),
+                exec: false,
+            },
+        );
+        tree.insert(
+            "link_a".into(),
+            Entry::Symlink {
+                target: "a.txt".into(),
+            },
+        );
+        materialize_tree(&BlobSource::Cas(&objs), &tree, &dst).unwrap();
+        assert_eq!(fs::read(dst_p.join("a.txt")).unwrap(), payload);
+        assert_eq!(
+            fs::read_link(dst_p.join("link_a")).unwrap(),
+            Path::new("a.txt")
+        );
+        assert_prefix_intact(&dst_p, ".lenrek.tmp", s3, 64);
+        assert_prefix_intact(&dst_p, ".lenrek.sym", s3, 128);
+
+        // 4. materialize_tree unlinks temp symlink when renameat_with fails (e.g. target is non-empty dir).
+        let fail_dst_p = tmp.path().join("fail_dst");
+        fs::create_dir_all(fail_dst_p.join("blocked/inner")).unwrap();
+        let fail_dst = SafeDir::open_root(&fail_dst_p).unwrap();
+        let mut sym_tree = Tree::new();
+        sym_tree.insert(
+            "blocked".into(),
+            Entry::Symlink {
+                target: "anywhere".into(),
+            },
+        );
+        assert!(materialize_tree(&BlobSource::Cas(&objs), &sym_tree, &fail_dst).is_err());
+        let leftovers: Vec<String> = fs::read_dir(&fail_dst_p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            leftovers,
+            vec!["blocked"],
+            "symlink rename failure must unlink .lenrek.sym.*"
+        );
+
+        // 5. reap_atomic_tmp_files_in removes ONLY strict `.lenrek.tmp.<digits>.<digits>` regular files.
+        let reap_p = tmp.path().join("reap");
+        fs::create_dir(&reap_p).unwrap();
+        let r_pid1 = reap_p.join(".lenrek.tmp.1.1");
+        let r_self = reap_p.join(format!(".lenrek.tmp.{pid}.777"));
+        let k_foo = reap_p.join(".lenrek.tmp.foo");
+        let k_three = reap_p.join(".lenrek.tmp.1.2.3");
+        let k_dir = reap_p.join(".lenrek.tmp.1.2");
+        let k_sym = reap_p.join(".lenrek.tmp.1.3");
+        let k_nonutf8 = reap_p.join(OsStr::from_bytes(b".lenrek.tmp.1.\xff"));
+        let k_head = reap_p.join("HEAD");
+        fs::write(&r_pid1, "stale1").unwrap();
+        fs::write(&r_self, "stale2").unwrap();
+        fs::write(&k_foo, "keep-foo").unwrap();
+        fs::write(&k_three, "keep-three").unwrap();
+        fs::create_dir(&k_dir).unwrap();
+        fs::write(k_dir.join("sentinel"), "keep-dir").unwrap();
+        symlink(&canary, &k_sym).unwrap();
+        fs::write(&k_nonutf8, "keep-raw").unwrap();
+        fs::write(&k_head, "keep-head").unwrap();
+
+        let reap_dir = SafeDir::open_root(&reap_p).unwrap();
+        reap_atomic_tmp_files_in(&reap_dir);
+
+        assert!(!r_pid1.exists());
+        assert!(!r_self.exists());
+        assert_eq!(fs::read_to_string(&k_foo).unwrap(), "keep-foo");
+        assert_eq!(fs::read_to_string(&k_three).unwrap(), "keep-three");
+        assert!(k_dir.is_dir());
+        assert_eq!(
+            fs::read_to_string(k_dir.join("sentinel")).unwrap(),
+            "keep-dir"
+        );
+        assert!(
+            fs::symlink_metadata(&k_sym)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&k_nonutf8).unwrap(), "keep-raw");
+        assert_eq!(fs::read_to_string(&k_head).unwrap(), "keep-head");
+        assert_eq!(fs::read_to_string(&canary).unwrap(), "untouched\n");
+    }
+
+    #[test]
+    fn p3_m14_lock_exclusive_rejects_fifo_symlink_dir_and_tightens_mode() {
+        let tmp = TempDir::new().unwrap();
+        let store_p = tmp.path().join("store");
+        fs::create_dir(&store_p).unwrap();
+        let store = SafeDir::open_root(&store_p).unwrap();
+        let lock_p = store_p.join("LOCK");
+
+        // 1. FIFO LOCK must NOT hang and must return Tampered (both exclusive and shared).
+        let mk = std::process::Command::new("mkfifo")
+            .arg(&lock_p)
+            .status()
+            .expect("run mkfifo");
+        assert!(mk.success());
+        assert!(matches!(
+            lock_exclusive(&store, "LOCK"),
+            Err(LenrekError::Tampered(ref m)) if m.contains("non-regular lock file")
+        ));
+        assert!(matches!(
+            lock_shared_existing(&store, "LOCK"),
+            Err(LenrekError::Tampered(ref m)) if m.contains("non-regular lock file")
+        ));
+        fs::remove_file(&lock_p).unwrap();
+
+        // 2. Symlink LOCK (live and dangling) returns Tampered.
+        fs::write(store_p.join("HEAD"), "dummy\n").unwrap();
+        symlink("HEAD", &lock_p).unwrap();
+        assert!(matches!(
+            lock_exclusive(&store, "LOCK"),
+            Err(LenrekError::Tampered(ref m)) if m.contains("symlinked lock file")
+        ));
+        fs::remove_file(&lock_p).unwrap();
+        symlink("/nonexistent/lock_target", &lock_p).unwrap();
+        assert!(matches!(
+            lock_exclusive(&store, "LOCK"),
+            Err(LenrekError::Tampered(ref m)) if m.contains("symlinked lock file")
+        ));
+        fs::remove_file(&lock_p).unwrap();
+
+        // 3. Directory LOCK returns Tampered.
+        fs::create_dir(&lock_p).unwrap();
+        assert!(matches!(
+            lock_exclusive(&store, "LOCK"),
+            Err(LenrekError::Tampered(ref m)) if m.contains("non-regular lock file")
+        ));
+        fs::remove_dir(&lock_p).unwrap();
+
+        // 4. 0644 regular file LOCK succeeds and is tightened to 0600.
+        fs::write(&lock_p, b"").unwrap();
+        fs::set_permissions(&lock_p, fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&lock_p).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        let fd = lock_exclusive(&store, "LOCK").unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&lock_p).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "lock_exclusive must tighten LOCK permissions to 0600"
+        );
+        drop(fd);
     }
 }

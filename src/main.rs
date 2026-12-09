@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-use lenrek::fs::{BlobSource, LeafKind, SafeDir, materialize_tree};
+use lenrek::fs::{BlobSource, LeafKind, MAX_CONFIG_BYTES, SafeDir, materialize_tree};
 use lenrek::kernel::{
     CONFIG_FILE, CollapseMode, DeltaEntry, Entry, LawConfig, LenrekError, ProofNode, Result,
     STORE_DIR, Tree, WorldOutcome, admit_genesis, admit_law_step, admit_world_step,
@@ -10,9 +10,9 @@ use lenrek::kernel::{
 };
 use lenrek::sandbox::{self, ProbeOutcome, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
-    commit_admitted, has_store, load_node, load_verified_baseline, load_verified_snapshot,
-    parse_law_toml, read_head_from_store, recover_wal_if_present, resolve_node_hash, revert_head,
-    scan_workspace, walk_chronological,
+    commit_admitted, has_store, has_wal_entry, load_node, load_verified_baseline,
+    load_verified_snapshot, parse_law_toml, read_head_from_store, recover_wal_if_present,
+    resolve_node_hash, revert_head, scan_workspace, walk_chronological,
 };
 use serde_json::json;
 use std::io::{self, Write};
@@ -637,7 +637,7 @@ fn cmd_init(args: &[String]) -> Result<()> {
         }
     }
     let (ws_dir, u0, spec) = scan_workspace(&ws)?;
-    let raw_bytes = ws_dir.read_file_bytes(CONFIG_FILE)?;
+    let raw_bytes = ws_dir.read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)?;
     let raw_cfg = std::str::from_utf8(&raw_bytes)
         .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 {CONFIG_FILE}")))?;
     verify_config_hash_in_tree(&u0, &hash_blob(&raw_bytes), "init")?;
@@ -835,18 +835,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         return Err(LenrekError::Usage("missing command after `--`".into()));
     }
     let ws = PathBuf::from(".");
-    let pre_dry_run = col_ov == Some(CollapseMode::Never)
-        || (col_ov.is_none()
-            && SafeDir::open_root(&ws)
-                .and_then(|d| d.read_file_bytes(CONFIG_FILE))
-                .ok()
-                .and_then(|b| {
-                    std::str::from_utf8(&b)
-                        .ok()
-                        .and_then(|s| parse_law_toml(s).ok())
-                })
-                .is_some_and(|spec| spec.law.collapse == CollapseMode::Never));
-    if !pre_dry_run && has_store(&ws) {
+    if col_ov != Some(CollapseMode::Never) && has_store(&ws) && has_wal_entry(&ws)? {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
     // LOCK_SH is held inside load_verified_baseline and released BEFORE confirmation, actor, or probes.
@@ -913,10 +902,8 @@ fn cmd_run(args: &[String]) -> Result<()> {
     materialize_tree(&BlobSource::Cas(&objs), base.tree(), &actor_dir)?;
     run_actor(&ws, &actor_sh.path, &base.law().law, host_access, &child)?;
 
-    let (cfg_a_bytes, u2) = (
-        actor_dir.read_file_bytes(CONFIG_FILE)?,
-        actor_dir.scan_tree(&base.law().law)?,
-    );
+    let cfg_a_bytes = actor_dir.read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)?;
+    let u2 = actor_dir.scan_tree(&base.law().law)?;
     let law_a = parse_law_toml(
         std::str::from_utf8(&cfg_a_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
     )?;
@@ -1076,7 +1063,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     materialize_tree(&BlobSource::Cas(&objs), base.tree(), &actor_dir)?;
     run_actor(&ws, &actor_sh.path, &base.law().law, host_access, &child)?;
 
-    let cfg2_bytes = actor_dir.read_file_bytes(CONFIG_FILE)?;
+    let cfg2_bytes = actor_dir.read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)?;
     let cfg2_hash = hash_blob(&cfg2_bytes);
     let spec2 = parse_law_toml(
         std::str::from_utf8(&cfg2_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
@@ -1135,7 +1122,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
         let live_under_new_after = re_ws_dir.scan_tree(&spec2.law)?;
         verify_newly_unignored_sources(&delta, &base.law().law, &live_under_new_after)?;
     }
-    let cfg2_after = actor_dir.read_file_bytes(CONFIG_FILE)?;
+    let cfg2_after = actor_dir.read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)?;
     let u2_after = actor_dir.scan_tree(&spec2.law)?;
     if hash_blob(&cfg2_after) != cfg2_hash || u2_after != u2 {
         return Err(LenrekError::Rejected(
@@ -1322,7 +1309,11 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 let Entry::File { sha256, .. } = u.get(CONFIG_FILE).unwrap() else {
                     unreachable!()
                 };
-                let cfg_bytes = objs.read_file_bytes(sha256)?;
+                let cfg_bytes = objs
+                    .read_file_bytes_limited(sha256, MAX_CONFIG_BYTES)
+                    .map_err(|e| {
+                        LenrekError::Tampered(format!("corrupt replay lenrek.toml blob: {e}"))
+                    })?;
                 if hash_blob(&cfg_bytes) != *sha256 {
                     return Err(LenrekError::Tampered(
                         "corrupt replay lenrek.toml blob".into(),

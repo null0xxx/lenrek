@@ -1,7 +1,8 @@
 use crate::fs::{
-    SafeDir, UnignoredPutMode, apply_delta_disk, fsync_dir_fd, lock_exclusive,
-    lock_shared_existing, preflight_delta_disk, read_dir_names, reap_dead_leased_dirs_in,
-    reap_stage_files_in, store_blob_streaming, write_atomic_fsync,
+    MAX_CONFIG_BYTES, MAX_HEAD_BYTES, MAX_METADATA_JSON_BYTES, SafeDir, UnignoredPutMode,
+    apply_delta_disk, fsync_dir_fd, lock_exclusive, lock_shared_existing, preflight_delta_disk,
+    read_dir_names, reap_atomic_tmp_files_in, reap_dead_leased_dirs_in, reap_stage_files_in,
+    store_blob_streaming, sync_preserved_live_entry, write_atomic_fsync,
 };
 use crate::kernel::{
     AdmittedStep, CONFIG_FILE, Delta, DeltaEntry, Entry, LawConfig, LawSpec, LenrekError,
@@ -62,7 +63,7 @@ pub fn parse_law_toml(raw: &str) -> Result<LawSpec> {
 
 fn scan_workspace_dir(dir: &SafeDir) -> Result<(Tree, LawSpec)> {
     let cfg_bytes = dir
-        .read_file_bytes(CONFIG_FILE)
+        .read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)
         .map_err(|e| LenrekError::Invalid(format!("reading {CONFIG_FILE}: {e}")))?;
     let cfg_str = std::str::from_utf8(&cfg_bytes)
         .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 {CONFIG_FILE}")))?;
@@ -100,17 +101,20 @@ pub fn has_store(ws_path: &Path) -> bool {
     ws_path.join(STORE_DIR).is_dir()
 }
 
+pub fn has_wal_entry(ws_path: &Path) -> Result<bool> {
+    let ws = SafeDir::open_root(ws_path)?;
+    let store = ws.open_subdir(STORE_DIR)?;
+    Ok(store.leaf_kind_nofollow("WAL")?.is_some())
+}
+
 pub fn read_head_from_store(store: &SafeDir) -> Result<Option<String>> {
-    let Some(bytes) = store.read_file_bytes_opt("HEAD")? else {
+    let Some(bytes) = store.read_file_bytes_opt_limited("HEAD", MAX_HEAD_BYTES)? else {
         return Ok(None);
     };
     let s = std::str::from_utf8(&bytes)
         .map_err(|_| LenrekError::Tampered("non-UTF-8 HEAD".into()))?
         .trim()
         .to_string();
-    if s.is_empty() {
-        return Ok(None);
-    }
     if !is_valid_hex64(&s) {
         return Err(LenrekError::Tampered("corrupt HEAD".into()));
     }
@@ -247,9 +251,23 @@ pub fn load_node(nodes: &SafeDir, hash: &str) -> Result<ProofNode> {
     if !is_valid_hex64(hash) {
         return Err(LenrekError::Tampered("invalid node hash".into()));
     }
-    let bytes = nodes
-        .read_file_bytes(&format!("{hash}.json"))
-        .map_err(|_| LenrekError::Tampered(format!("missing node `{}`", &hash[..12])))?;
+    let bytes =
+        match nodes.read_file_bytes_opt_limited(&format!("{hash}.json"), MAX_METADATA_JSON_BYTES) {
+            Ok(Some(b)) => b,
+            Ok(None) => {
+                return Err(LenrekError::Tampered(format!(
+                    "missing node `{}`",
+                    &hash[..12]
+                )));
+            }
+            Err(LenrekError::Tampered(m)) => return Err(LenrekError::Tampered(m)),
+            Err(e) => {
+                return Err(LenrekError::Tampered(format!(
+                    "corrupt node `{}`: {e}",
+                    &hash[..12]
+                )));
+            }
+        };
     let val: serde_json::Value = serde_json::from_slice(&bytes)
         .map_err(|e| LenrekError::Tampered(format!("corrupt node json: {e}")))?;
     validate_node_json_shape(&val)?;
@@ -330,7 +348,15 @@ pub fn load_verified_snapshot(
     let verified = verify_chain(
         &chain,
         |sha| objs.verify_blob_file(sha),
-        |sha| objs.read_file_bytes(sha),
+        |sha| {
+            objs.read_file_bytes_limited(sha, MAX_CONFIG_BYTES)
+                .map_err(|e| {
+                    LenrekError::Tampered(format!(
+                        "reading config blob `{}`: {e}",
+                        &sha[..12.min(sha.len())]
+                    ))
+                })
+        },
         parse_law_toml,
         &live_u,
         &live_law,
@@ -352,8 +378,8 @@ fn parse_config_blob(objs: &SafeDir, entry: &Option<Entry>, which: &str) -> Resu
         )));
     };
     let bytes = objs
-        .read_file_bytes(sha256)
-        .map_err(|_| LenrekError::Tampered(format!("missing {which} lenrek.toml blob")))?;
+        .read_file_bytes_limited(sha256, MAX_CONFIG_BYTES)
+        .map_err(|e| LenrekError::Tampered(format!("reading {which} lenrek.toml blob: {e}")))?;
     let raw = std::str::from_utf8(&bytes)
         .map_err(|_| LenrekError::Tampered(format!("non-UTF-8 {which} lenrek.toml")))?;
     Ok(parse_law_toml(raw)?.law)
@@ -388,7 +414,7 @@ fn derive_next_law_from_dir(
             "delta removes or symlinks lenrek.toml".into(),
         ));
     };
-    let bytes = src_tree_dir.read_file_bytes(CONFIG_FILE)?;
+    let bytes = src_tree_dir.read_file_bytes_limited(CONFIG_FILE, MAX_CONFIG_BYTES)?;
     if hash_blob(&bytes) != *sha256 {
         return Err(LenrekError::Tampered(
             "source lenrek.toml digest mismatch before commit".into(),
@@ -506,11 +532,15 @@ fn recover_wal_locked(
     ws: &SafeDir,
     store: &SafeDir,
     objs: &SafeDir,
+    nodes_dir: &SafeDir,
     tmp_dir: &SafeDir,
     _lock: &OwnedFd,
 ) -> Result<bool> {
     reap_dead_tmp_dirs(ws_path, tmp_dir);
-    let Some(bytes) = store.read_file_bytes_opt("WAL")? else {
+    reap_atomic_tmp_files_in(store);
+    reap_atomic_tmp_files_in(objs);
+    reap_atomic_tmp_files_in(nodes_dir);
+    let Some(bytes) = store.read_file_bytes_opt_limited("WAL", MAX_METADATA_JSON_BYTES)? else {
         return Ok(false);
     };
     let wal: WalEntry = serde_json::from_slice(&bytes)
@@ -549,9 +579,9 @@ fn recover_wal_locked(
 }
 
 pub fn recover_wal_if_present(ws_path: &Path, ws: &SafeDir) -> Result<bool> {
-    let (store, objs, _, tmp_dir) = ensure_store_dirs(ws)?;
-    let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, ws, &store, &objs, &tmp_dir, &lock)
+    let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(ws)?;
+    let lock = lock_exclusive(&store, "LOCK")?;
+    recover_wal_locked(ws_path, ws, &store, &objs, &nodes_dir, &tmp_dir, &lock)
 }
 
 fn reap_dead_tmp_dirs(ws_path: &Path, tmp_dir: &SafeDir) {
@@ -571,8 +601,8 @@ pub fn commit_admitted(
 ) -> Result<()> {
     let ws = SafeDir::open_root(ws_path)?;
     let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
-    let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
+    let lock = lock_exclusive(&store, "LOCK")?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &nodes_dir, &tmp_dir, &lock)?;
 
     let (_, live_u, live_law) = scan_workspace(ws_path)?;
     let live_head = read_head_from_store(&store)?;
@@ -621,7 +651,18 @@ pub fn commit_admitted(
         let (_, check_u, check_law) = scan_workspace(ws_path)?;
         let check_head = read_head_from_store(&store)?;
         verify_genesis_cas(admitted, &check_u, &check_law, check_head.as_deref())?;
-        // Genesis does not mutate disk (`U_0` is already on disk); zero WAL or disk rewrite needed.
+        // Genesis does not rewrite live disk (`U_0` is already on disk), so durably fsync
+        // every tracked live entry and its ancestor directories before publishing `HEAD`.
+        for d in &admitted.node.delta {
+            if let Some(expected) = &d.new
+                && !sync_preserved_live_entry(&ws, &d.path, expected)?
+            {
+                return Err(LenrekError::Tampered(format!(
+                    "genesis live entry `{}` missing or modified before HEAD publish",
+                    d.path
+                )));
+            }
+        }
         write_atomic_fsync(
             &store.fd,
             "HEAD",
@@ -673,10 +714,17 @@ fn validate_revert_plan(
     // Guard ignored-file collision on LawStep revert: refuse if any file modified or left while ignored differs from prev_tree.
     if head.kind == StepKind::Law {
         let cfg_b = match prev_tree.get(CONFIG_FILE) {
-            Some(Entry::File { sha256, .. }) => parse_law_toml(
-                std::str::from_utf8(&objs.read_file_bytes(sha256)?)
-                    .map_err(|_| LenrekError::Tampered("bad cfg".into()))?,
-            )?,
+            Some(Entry::File { sha256, .. }) => {
+                let raw_cfg = objs
+                    .read_file_bytes_limited(sha256, MAX_CONFIG_BYTES)
+                    .map_err(|e| {
+                        LenrekError::Tampered(format!("reading parent config blob: {e}"))
+                    })?;
+                parse_law_toml(
+                    std::str::from_utf8(&raw_cfg)
+                        .map_err(|_| LenrekError::Tampered("bad cfg".into()))?,
+                )?
+            }
             _ => return Err(LenrekError::Tampered("missing parent config".into())),
         };
         if cfg_b.law != live_law.law {
@@ -709,7 +757,15 @@ fn load_and_validate_revert(
     let verified = verify_chain(
         &chain,
         |s| objs.verify_blob_file(s),
-        |s| objs.read_file_bytes(s),
+        |s| {
+            objs.read_file_bytes_limited(s, MAX_CONFIG_BYTES)
+                .map_err(|e| {
+                    LenrekError::Tampered(format!(
+                        "reading config blob `{}`: {e}",
+                        &s[..12.min(s.len())]
+                    ))
+                })
+        },
         parse_law_toml,
         &live_u,
         &live_law,
@@ -744,8 +800,8 @@ pub fn revert_head(
     let ws = SafeDir::open_root(ws_path)?;
     let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
     let (expected_head, expected_parent, expected_w, expected_l, cur_law, parent_law) = {
-        let lock = lock_exclusive(&store.fd, "LOCK")?;
-        recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
+        let lock = lock_exclusive(&store, "LOCK")?;
+        recover_wal_locked(ws_path, &ws, &store, &objs, &nodes_dir, &tmp_dir, &lock)?;
         let (base, (parent_id, _, _, target_law)) =
             load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
         let expected_w = base.world_hash().to_string();
@@ -765,8 +821,8 @@ pub fn revert_head(
         return Err(LenrekError::Rejected("revert declined".into()));
     }
 
-    let lock = lock_exclusive(&store.fd, "LOCK")?;
-    recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
+    let lock = lock_exclusive(&store, "LOCK")?;
+    recover_wal_locked(ws_path, &ws, &store, &objs, &nodes_dir, &tmp_dir, &lock)?;
     if read_head_from_store(&store)?.as_deref() != Some(expected_head.node_hash.as_str()) {
         return Err(LenrekError::Rejected(
             "revert preconditions changed during confirmation (HEAD changed); re-run `lenrek revert` to confirm".into(),
@@ -2038,5 +2094,225 @@ mod tests {
         assert!(!ws_s.join(".lenrek/WAL").exists());
         assert_eq!(snap(&only_sym), only_s0);
         assert!(load_verified_baseline(&ws_s).is_ok());
+    }
+
+    #[test]
+    fn p3_m5_wal_recovery_retains_wal_on_eacces_during_phase1() {
+        struct RestorePerm(PathBuf);
+        impl Drop for RestorePerm {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("locked")).unwrap();
+        fs::write(ws.join("lenrek.toml"), TEST_TOML).unwrap();
+        fs::write(ws.join("locked/f.txt"), "v1\n").unwrap();
+
+        let (ws_safe, u0, law0) = scan_workspace(&ws).unwrap();
+        let g = admit_genesis(
+            &u0,
+            &authorize_law_amend(&law0, true).unwrap(),
+            test_metrics(),
+            None,
+        )
+        .unwrap();
+        let head_v1 = g.node.node_hash.clone();
+        commit_admitted(&ws, &ws_safe, &g, None).unwrap();
+
+        // Prepare a WAL whose rollback deletes `locked/f.txt` (Phase 1 delete under 0000 dir).
+        let store = ws_safe.open_subdir(STORE_DIR).unwrap();
+        let wal = WalEntry {
+            target_head: Some(head_v1.clone()),
+            delta: vec![DeltaEntry {
+                path: "locked/f.txt".into(),
+                old: Some(Entry::File {
+                    sha256: hash_blob(b"v1\n"),
+                    exec: false,
+                }),
+                new: None,
+            }],
+        };
+        write_atomic_fsync(
+            &store.fd,
+            "WAL",
+            &serde_json::to_vec_pretty(&wal).unwrap(),
+            0o600,
+        )
+        .unwrap();
+
+        let locked = ws.join("locked");
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = RestorePerm(locked.clone());
+
+        let err = recover_wal_if_present(&ws, &ws_safe).unwrap_err();
+        assert!(
+            matches!(err, LenrekError::Io(_)),
+            "expected EACCES Io error, got {err:?}"
+        );
+        assert!(
+            ws.join(".lenrek/WAL").exists(),
+            "WAL must NOT be unlinked when Phase 1 encounters EACCES"
+        );
+
+        // Restore permissions -> recovery succeeds, deletes `locked/f.txt` & prunes `locked/`, unlinks WAL.
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(recover_wal_if_present(&ws, &ws_safe).unwrap());
+        assert!(!ws.join(".lenrek/WAL").exists());
+        assert!(!ws.join("locked").exists());
+    }
+
+    #[test]
+    fn p3_m12_genesis_fsyncs_live_files_and_ancestors_before_head() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::write(ws.join("lenrek.toml"), TEST_TOML).unwrap();
+        fs::write(ws.join("sub/a.txt"), "genesis-file\n").unwrap();
+        symlink("/nonexistent/genesis_target", ws.join("sub/dangling.sym")).unwrap();
+
+        let (ws_safe, u0, law0) = scan_workspace(&ws).unwrap();
+        let auth = authorize_law_amend(&law0, true).unwrap();
+        let genesis = admit_genesis(&u0, &auth, test_metrics(), None).unwrap();
+
+        // 1. Fault on preserve_file blocks HEAD publication (`!HEAD.exists()`).
+        let guard_f = fsync_fault::arm("apply_delta:preserve_file", 1);
+        let err_f = commit_admitted(&ws, &ws_safe, &genesis, None).unwrap_err();
+        drop(guard_f);
+        assert!(matches!(err_f, LenrekError::Io(ref m) if m.contains("apply_delta:preserve_file")));
+        assert!(
+            !ws.join(".lenrek/HEAD").exists(),
+            "HEAD must not be published when Genesis preserve_file fsync fails"
+        );
+
+        // 2. Fault on preserve_dir blocks HEAD publication (`!HEAD.exists()`).
+        let guard_d = fsync_fault::arm("apply_delta:preserve_dir", 1);
+        let err_d = commit_admitted(&ws, &ws_safe, &genesis, None).unwrap_err();
+        drop(guard_d);
+        assert!(matches!(err_d, LenrekError::Io(ref m) if m.contains("apply_delta:preserve_dir")));
+        assert!(
+            !ws.join(".lenrek/HEAD").exists(),
+            "HEAD must not be published when Genesis preserve_dir fsync fails"
+        );
+
+        // 3. Clean Genesis logs preserve_file (2 regular files, 0 for dangling symlink) and
+        //    preserve_dir (all ancestor links) strictly BEFORE write_atomic:HEAD.
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        commit_admitted(&ws, &ws_safe, &genesis, None).unwrap();
+        let log = fsync_fault::take_log();
+        drop(guard_ok);
+
+        let pos_head = log
+            .iter()
+            .position(|x| x == "write_atomic:HEAD")
+            .expect("missing write_atomic:HEAD");
+        let file_syncs: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| (x == "apply_delta:preserve_file").then_some(i))
+            .collect();
+        let dir_syncs: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| (x == "apply_delta:preserve_dir").then_some(i))
+            .collect();
+        assert_eq!(
+            file_syncs.len(),
+            2,
+            "expected preserve_file for lenrek.toml + sub/a.txt only; log={log:?}"
+        );
+        assert_eq!(
+            dir_syncs.len(),
+            5,
+            "expected preserve_dir for ws (lenrek.toml) + sub,ws (sub/a.txt) + sub,ws (sub/dangling.sym); log={log:?}"
+        );
+        assert!(
+            *file_syncs.last().unwrap() < pos_head && *dir_syncs.last().unwrap() < pos_head,
+            "all Genesis live file & ancestor fsyncs must precede write_atomic:HEAD; log={log:?}"
+        );
+        assert_eq!(
+            load_verified_baseline(&ws)
+                .unwrap()
+                .3
+                .baseline()
+                .head()
+                .node_hash,
+            genesis.node.node_hash
+        );
+    }
+
+    #[test]
+    fn p3_m13_lock_ex_reaps_atomic_tmp_in_store_objs_and_nodes() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::symlink;
+
+        let (tmp, ws, head_v1) = init_ws_genesis();
+        let outside = tmp.path().join("outside_canary.txt");
+        fs::write(&outside, "canary\n").unwrap();
+
+        let store_dirs = [
+            ws.join(".lenrek"),
+            ws.join(".lenrek/objects"),
+            ws.join(".lenrek/nodes"),
+        ];
+        for d in &store_dirs {
+            fs::write(d.join(".lenrek.tmp.1.1"), "orphan-pid1").unwrap();
+            fs::write(
+                d.join(format!(".lenrek.tmp.{}.888", std::process::id())),
+                "orphan-self",
+            )
+            .unwrap();
+            fs::write(d.join(".lenrek.tmp.foo"), "keep-foo").unwrap();
+            fs::create_dir(d.join(".lenrek.tmp.1.2")).unwrap();
+            fs::write(d.join(".lenrek.tmp.1.2/keep"), "keep-dir").unwrap();
+            symlink(&outside, d.join(".lenrek.tmp.1.3")).unwrap();
+            fs::write(d.join(OsStr::from_bytes(b".lenrek.tmp.1.\xff")), "keep-raw").unwrap();
+        }
+
+        let ws_safe = SafeDir::open_root(&ws).unwrap();
+        assert!(!recover_wal_if_present(&ws, &ws_safe).unwrap());
+
+        for d in &store_dirs {
+            assert!(!d.join(".lenrek.tmp.1.1").exists(), "not reaped in {d:?}");
+            assert!(
+                !d.join(format!(".lenrek.tmp.{}.888", std::process::id()))
+                    .exists(),
+                "not reaped in {d:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(d.join(".lenrek.tmp.foo")).unwrap(),
+                "keep-foo"
+            );
+            assert!(d.join(".lenrek.tmp.1.2").is_dir());
+            assert_eq!(
+                fs::read_to_string(d.join(".lenrek.tmp.1.2/keep")).unwrap(),
+                "keep-dir"
+            );
+            assert!(
+                fs::symlink_metadata(d.join(".lenrek.tmp.1.3"))
+                    .unwrap()
+                    .file_type()
+                    .is_symlink()
+            );
+            assert_eq!(
+                fs::read_to_string(d.join(OsStr::from_bytes(b".lenrek.tmp.1.\xff"))).unwrap(),
+                "keep-raw"
+            );
+        }
+        assert_eq!(fs::read_to_string(&outside).unwrap(), "canary\n");
+        assert_eq!(
+            load_verified_baseline(&ws)
+                .unwrap()
+                .3
+                .baseline()
+                .head()
+                .node_hash,
+            head_v1
+        );
     }
 }

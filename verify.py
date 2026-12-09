@@ -22,6 +22,9 @@ NODE_REQ_KEYS = {
     "confirmation", "delta", "node_hash",
 }
 BUF_SIZE = 65536
+MAX_HEAD_BYTES = 256
+MAX_CONFIG_BYTES = 1024 * 1024
+MAX_METADATA_JSON_BYTES = 16 * 1024 * 1024
 MAX_TOML_INT = (1 << 63) - 1
 RUST_WS = (
     "\t\n\x0b\x0c\r \x85\xa0\u1680\u2000\u2001\u2002\u2003\u2004\u2005\u2006"
@@ -387,11 +390,151 @@ def load_json_strict(text: str) -> object:
     )
 
 
+def validate_toml_1_0_syntax(text: str) -> None:
+    """Reject TOML 1.1 syntax accepted by Python 3.15+ tomllib (LAW.md requires TOML 1.0.0)."""
+    n = len(text)
+    i = 0
+    stack: list[list[object]] = []
+    while i < n:
+        ch = text[i]
+        if ch == '"':
+            if stack and stack[-1][0] == "{":
+                stack[-1][1] = False
+            if text.startswith('"""', i):
+                i += 3
+                while i < n:
+                    if text[i] == "\\":
+                        if i + 1 < n and text[i + 1] in ("e", "x"):
+                            fail(f"TOML 1.1 escape \\{text[i + 1]} forbidden in TOML 1.0")
+                        i += 2
+                        continue
+                    if text.startswith('"""', i):
+                        q = 3
+                        while i + q < n and text[i + q] == '"' and q < 5:
+                            q += 1
+                        i += q
+                        break
+                    i += 1
+            else:
+                i += 1
+                while i < n:
+                    c = text[i]
+                    if c == "\\":
+                        if i + 1 < n and text[i + 1] in ("e", "x"):
+                            fail(f"TOML 1.1 escape \\{text[i + 1]} forbidden in TOML 1.0")
+                        i += 2
+                        continue
+                    if c == '"':
+                        i += 1
+                        break
+                    if c in ("\n", "\r"):
+                        break
+                    i += 1
+        elif ch == "'":
+            if stack and stack[-1][0] == "{":
+                stack[-1][1] = False
+            if text.startswith("'''", i):
+                i += 3
+                while i < n:
+                    if text.startswith("'''", i):
+                        q = 3
+                        while i + q < n and text[i + q] == "'" and q < 5:
+                            q += 1
+                        i += q
+                        break
+                    i += 1
+            else:
+                i += 1
+                while i < n:
+                    c = text[i]
+                    if c == "'":
+                        i += 1
+                        break
+                    if c in ("\n", "\r"):
+                        break
+                    i += 1
+        elif ch == "#":
+            if stack and stack[-1][0] == "{":
+                fail("TOML 1.1 comment inside inline table forbidden in TOML 1.0")
+            while i < n and text[i] != "\n":
+                i += 1
+        elif ch in ("\n", "\r"):
+            if stack and stack[-1][0] == "{":
+                fail("TOML 1.1 multiline inline table forbidden in TOML 1.0")
+            i += 1
+        elif ch in (" ", "\t"):
+            i += 1
+        elif ch == "{":
+            if stack and stack[-1][0] == "{":
+                stack[-1][1] = False
+            stack.append(["{", False])
+            i += 1
+        elif ch == "}":
+            if stack and stack[-1][0] == "{":
+                if stack[-1][1]:
+                    fail("TOML 1.1 trailing comma in inline table forbidden in TOML 1.0")
+                stack.pop()
+            i += 1
+        elif ch == "[":
+            if stack and stack[-1][0] == "{":
+                stack[-1][1] = False
+            stack.append(["[", False])
+            i += 1
+        elif ch == "]":
+            if stack and stack[-1][0] == "[":
+                stack.pop()
+            i += 1
+        elif ch == ",":
+            if stack and stack[-1][0] == "{":
+                stack[-1][1] = True
+            i += 1
+        else:
+            if stack and stack[-1][0] == "{":
+                stack[-1][1] = False
+            i += 1
+
+
 def load_toml_strict(raw: bytes) -> object:
     text = raw.decode("utf-8", "strict")
+    if text.startswith("\ufeff"):
+        fail("UTF-8 BOM disallowed in lenrek.toml")
     if "\r" in text.replace("\r\n", ""):
         fail("bare CR in lenrek.toml")
+    validate_toml_1_0_syntax(text)
     return tomllib.loads(text)
+
+
+def read_bytes_limited(path: pathlib.Path, root_dev: int, max_bytes: int, label: str) -> bytes:
+    flags = os.O_RDONLY | os.O_CLOEXEC
+    for opt in ("O_NOFOLLOW", "O_NONBLOCK"):
+        flags |= getattr(os, opt, 0)
+    try:
+        fd = os.open(path, flags)
+    except FileNotFoundError:
+        fail(f"missing {label}")
+    except OSError as exc:
+        fail(f"invalid or symlinked {label}: {exc}")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            fail(f"not regular file {label}")
+        if st.st_dev != root_dev:
+            fail(f"cross-device {label}")
+        if st.st_size < 0 or st.st_size > max_bytes:
+            fail(f"{label} exceeds {max_bytes}-byte limit")
+        chunks: list[bytes] = []
+        total = 0
+        while True:
+            chunk = os.read(fd, min(BUF_SIZE, max_bytes - total + 1))
+            if not chunk:
+                break
+            total += len(chunk)
+            if total > max_bytes:
+                fail(f"{label} exceeds {max_bytes}-byte limit")
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
 
 
 def check_store_dir(path: pathlib.Path, root_dev: int, label: str) -> None:
@@ -444,10 +587,8 @@ def verify_workspace(ws: pathlib.Path) -> None:
 def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: int) -> None:
     if os.path.lexists(store / "WAL"):
         fail("unresolved .lenrek/WAL")
-    head_p = store / "HEAD"
-    if head_p.is_symlink() or not head_p.is_file():
-        fail("missing .lenrek/HEAD")
-    cur: str | None = head_p.read_text(encoding="utf-8").strip(RUST_WS)
+    head_raw = read_bytes_limited(store / "HEAD", root_dev, MAX_HEAD_BYTES, ".lenrek/HEAD")
+    cur: str | None = head_raw.decode("utf-8", "strict").strip(RUST_WS)
     if not is_hex64(cur):
         fail("corrupt HEAD")
 
@@ -462,11 +603,8 @@ def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: in
             fail("cycle in chain")
         seen.add(cur)
         np = nodes_dir / f"{cur}.json"
-        if np.is_symlink() or not np.is_file():
-            fail(f"missing node {cur[:12]}")
-        if os.lstat(np).st_dev != root_dev:
-            fail(f"cross-device node {cur[:12]}")
-        n = load_json_strict(np.read_text(encoding="utf-8"))
+        node_raw = read_bytes_limited(np, root_dev, MAX_METADATA_JSON_BYTES, f"node {cur[:12]}")
+        n = load_json_strict(node_raw.decode("utf-8", "strict"))
         if type(n.get("node_hash")) is not str or n.get("node_hash") != cur or node_canonical_hash(n) != cur:
             fail(f"node hash mismatch {cur[:12]}")
         chain.append(n)
@@ -501,7 +639,9 @@ def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: in
         cfg_e = u.get("lenrek.toml")
         if not cfg_e or cfg_e.get("type") != "file":
             fail("missing regular lenrek.toml")
-        spec = validate_law(load_toml_strict(check_blob(cfg_e["sha256"]).read_bytes()))
+        cfg_bp = check_blob(cfg_e["sha256"])
+        cfg_raw = read_bytes_limited(cfg_bp, root_dev, MAX_CONFIG_BYTES, f"config blob {cfg_e['sha256'][:12]}")
+        spec = validate_law(load_toml_strict(cfg_raw))
         law_next = spec.get("law", {})
         for k in u:
             if is_ignored(law_next, k):
@@ -554,12 +694,8 @@ def _verify_workspace_locked(ws: pathlib.Path, store: pathlib.Path, root_dev: in
         prev = (n, spec, wh_next, lh_next)
 
     head, head_spec, head_w, head_l = prev  # type: ignore[misc]
-    cfg_live_p = ws / "lenrek.toml"
-    if cfg_live_p.is_symlink() or not cfg_live_p.is_file():
-        fail("live lenrek.toml missing or symlink")
-    if os.lstat(cfg_live_p).st_dev != root_dev:
-        fail("cross-device live lenrek.toml")
-    live_spec = validate_law(load_toml_strict(cfg_live_p.read_bytes()))
+    cfg_live_raw = read_bytes_limited(ws / "lenrek.toml", root_dev, MAX_CONFIG_BYTES, "live lenrek.toml")
+    live_spec = validate_law(load_toml_strict(cfg_live_raw))
     live_law = live_spec.get("law", {})
     live_u = scan_live_disk(ws, live_law)
     lw, lp = project(live_u, live_law)
