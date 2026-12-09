@@ -11,6 +11,7 @@ use rustix::fs::{
 use rustix::io::Errno;
 use rustix::process::getuid;
 use std::collections::{BTreeSet, HashSet};
+use std::ffi::{CStr, CString};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -29,6 +30,105 @@ fn fsync_labeled(fd: &impl AsFd, label: &str) -> Result<()> {
 
 pub(crate) fn fsync_dir_fd(fd: &impl AsFd, label: &str) -> Result<()> {
     fsync_labeled(fd, label)
+}
+
+#[derive(Debug)]
+enum SegOpenErr {
+    Errno(Errno),
+    CrossDev,
+    InvalidSeg,
+}
+
+fn is_valid_raw_segment(seg: &CStr) -> bool {
+    let bytes = seg.to_bytes();
+    !bytes.is_empty() && bytes != b"." && bytes != b".." && !bytes.contains(&b'/')
+}
+
+fn format_raw_segs<S: AsRef<CStr>>(segs: &[S]) -> String {
+    segs.iter()
+        .map(|s| s.as_ref().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn open_dir_segments_raw<S: AsRef<CStr>>(
+    root_fd: &impl AsFd,
+    segs: &[S],
+    root_dev: u64,
+    resolve_flags: ResolveFlags,
+) -> std::result::Result<OwnedFd, SegOpenErr> {
+    if segs.is_empty() {
+        let fd = openat2(
+            root_fd,
+            ".",
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::empty(),
+        )
+        .map_err(SegOpenErr::Errno)?;
+        let st = fstat(&fd).map_err(SegOpenErr::Errno)?;
+        if st.st_dev != root_dev {
+            return Err(SegOpenErr::CrossDev);
+        }
+        return Ok(fd);
+    }
+    let mut cur: Option<OwnedFd> = None;
+    for seg in segs {
+        let seg_c = seg.as_ref();
+        if !is_valid_raw_segment(seg_c) {
+            return Err(SegOpenErr::InvalidSeg);
+        }
+        let next = match cur.as_ref() {
+            Some(c) => openat2(
+                c,
+                seg_c,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                resolve_flags,
+            ),
+            None => openat2(
+                root_fd,
+                seg_c,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                resolve_flags,
+            ),
+        }
+        .map_err(SegOpenErr::Errno)?;
+        // Drop previous intermediate fd immediately so at most 2 FDs are open inside this helper.
+        cur = Some(next);
+        let st = fstat(cur.as_ref().unwrap()).map_err(SegOpenErr::Errno)?;
+        if st.st_dev != root_dev {
+            return Err(SegOpenErr::CrossDev);
+        }
+    }
+    Ok(cur.unwrap())
+}
+
+pub fn open_dir_segments_in<S: AsRef<CStr>>(
+    root_fd: &impl AsFd,
+    segs: &[S],
+    root_dev: u64,
+    resolve_flags: ResolveFlags,
+) -> Result<OwnedFd> {
+    open_dir_segments_raw(root_fd, segs, root_dev, resolve_flags).map_err(|e| match e {
+        SegOpenErr::Errno(Errno::XDEV) => LenrekError::Invalid(format!(
+            "mount boundary refused at `{}`",
+            format_raw_segs(segs)
+        )),
+        SegOpenErr::Errno(Errno::LOOP) => {
+            LenrekError::Invalid(format!("symlink refused at `{}`", format_raw_segs(segs)))
+        }
+        SegOpenErr::CrossDev => LenrekError::Invalid(format!(
+            "cross-device directory `{}`",
+            format_raw_segs(segs)
+        )),
+        SegOpenErr::InvalidSeg => LenrekError::Invalid(format!(
+            "invalid directory segment in `{}`",
+            format_raw_segs(segs)
+        )),
+        SegOpenErr::Errno(err) => io_err(err),
+    })
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -58,22 +158,51 @@ impl SafeDir {
         })
     }
 
-    pub fn open_subdir(&self, rel: &str) -> Result<Self> {
-        let norm = normalize_rel_path(rel)?;
-        let fd = openat2(
+    fn open_dir_rel_raw(&self, norm: &str) -> std::result::Result<OwnedFd, SegOpenErr> {
+        const FAST_PATH_MAX: usize = 3800;
+        if norm.len() < FAST_PATH_MAX {
+            match openat2(
+                &self.fd,
+                norm,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            ) {
+                Ok(fd) => {
+                    let st = fstat(&fd).map_err(SegOpenErr::Errno)?;
+                    if st.st_dev != self.root_dev {
+                        return Err(SegOpenErr::CrossDev);
+                    }
+                    return Ok(fd);
+                }
+                Err(Errno::NAMETOOLONG) => {
+                    // Fall back to O(1)-FD segment-by-segment traversal.
+                }
+                Err(e) => return Err(SegOpenErr::Errno(e)),
+            }
+        }
+        let mut segs = Vec::new();
+        for seg in norm.split('/') {
+            let c = CString::new(seg).map_err(|_| SegOpenErr::InvalidSeg)?;
+            segs.push(c);
+        }
+        open_dir_segments_raw(
             &self.fd,
-            &norm,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
+            &segs,
+            self.root_dev,
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
         )
-        .map_err(io_err)?;
-        let st = fstat(&fd).map_err(io_err)?;
-        if st.st_dev != self.root_dev {
-            return Err(LenrekError::Invalid(format!(
-                "cross-device directory `{norm}`"
-            )));
-        }
+    }
+
+    pub fn open_subdir(&self, rel: &str) -> Result<Self> {
+        let norm = normalize_rel_path(rel)?;
+        let fd = self.open_dir_rel_raw(&norm).map_err(|e| match e {
+            SegOpenErr::CrossDev => {
+                LenrekError::Invalid(format!("cross-device directory `{norm}`"))
+            }
+            SegOpenErr::InvalidSeg => LenrekError::Invalid(format!("invalid path `{norm}`")),
+            SegOpenErr::Errno(err) => io_err(err),
+        })?;
         Ok(Self {
             fd,
             root_dev: self.root_dev,
@@ -132,17 +261,13 @@ impl SafeDir {
         match norm.rsplit_once('/') {
             None => Ok((self.dup_fd()?, norm)),
             Some((parent, leaf)) => {
-                let pfd = openat2(
-                    &self.fd,
-                    parent,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-                )
-                .map_err(io_err)?;
-                if fstat(&pfd).map_err(io_err)?.st_dev != self.root_dev {
-                    return Err(LenrekError::Invalid("cross-device parent".into()));
-                }
+                let pfd = self.open_dir_rel_raw(parent).map_err(|e| match e {
+                    SegOpenErr::CrossDev => LenrekError::Invalid("cross-device parent".into()),
+                    SegOpenErr::InvalidSeg => {
+                        LenrekError::Invalid(format!("invalid path `{norm}`"))
+                    }
+                    SegOpenErr::Errno(err) => io_err(err),
+                })?;
                 Ok((pfd, leaf.to_string()))
             }
         }
@@ -150,23 +275,17 @@ impl SafeDir {
 
     fn open_subdir_opt(&self, rel: &str) -> Result<Option<OwnedFd>> {
         let norm = normalize_rel_path(rel)?;
-        let fd = match openat2(
-            &self.fd,
-            &norm,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(fd) => fd,
-            Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
-            Err(e) => return Err(io_err(e)),
-        };
-        if fstat(&fd).map_err(io_err)?.st_dev != self.root_dev {
-            return Err(LenrekError::Invalid(format!(
+        match self.open_dir_rel_raw(&norm) {
+            Ok(fd) => Ok(Some(fd)),
+            Err(SegOpenErr::Errno(Errno::NOENT | Errno::NOTDIR | Errno::LOOP)) => Ok(None),
+            Err(SegOpenErr::CrossDev) => Err(LenrekError::Invalid(format!(
                 "cross-device directory `{norm}`"
-            )));
+            ))),
+            Err(SegOpenErr::InvalidSeg) => {
+                Err(LenrekError::Invalid(format!("invalid path `{norm}`")))
+            }
+            Err(SegOpenErr::Errno(e)) => Err(io_err(e)),
         }
-        Ok(Some(fd))
     }
 
     pub fn open_parent_create(&self, rel: &str) -> Result<(OwnedFd, String)> {
@@ -219,14 +338,33 @@ impl SafeDir {
 
     pub fn open_file_ro(&self, rel: &str) -> Result<(OwnedFd, Stat)> {
         let norm = normalize_rel_path(rel)?;
-        let fd = openat2(
-            &self.fd,
-            &norm,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(io_err)?;
+        let fd = match norm.rsplit_once('/') {
+            None => openat2(
+                &self.fd,
+                &norm,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            )
+            .map_err(io_err)?,
+            Some((parent, leaf)) => {
+                let pfd = self.open_dir_rel_raw(parent).map_err(|e| match e {
+                    SegOpenErr::CrossDev => LenrekError::Invalid("cross-device parent".into()),
+                    SegOpenErr::InvalidSeg => {
+                        LenrekError::Invalid(format!("invalid path `{norm}`"))
+                    }
+                    SegOpenErr::Errno(err) => io_err(err),
+                })?;
+                openat2(
+                    &pfd,
+                    leaf,
+                    OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                    Mode::empty(),
+                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+                )
+                .map_err(io_err)?
+            }
+        };
         let st = fstat(&fd).map_err(io_err)?;
         if FileType::from_raw_mode(st.st_mode as _) != FileType::RegularFile {
             return Err(LenrekError::Invalid(format!(
@@ -270,9 +408,31 @@ impl SafeDir {
 
     pub fn read_file_bytes_opt(&self, rel: &str) -> Result<Option<Vec<u8>>> {
         let norm = normalize_rel_path(rel)?;
+        let (pfd_owned, leaf) = match norm.rsplit_once('/') {
+            None => (None, norm.as_str()),
+            Some((parent, leaf)) => match self.open_dir_rel_raw(parent) {
+                Ok(pfd) => (Some(pfd), leaf),
+                Err(SegOpenErr::Errno(Errno::NOENT)) => return Ok(None),
+                Err(SegOpenErr::Errno(Errno::LOOP)) => {
+                    return Err(LenrekError::Tampered(format!(
+                        "symlink refused at `{norm}`"
+                    )));
+                }
+                Err(SegOpenErr::CrossDev) => {
+                    return Err(LenrekError::Invalid(format!(
+                        "cross-device directory `{parent}`"
+                    )));
+                }
+                Err(SegOpenErr::InvalidSeg) => {
+                    return Err(LenrekError::Invalid(format!("invalid path `{norm}`")));
+                }
+                Err(SegOpenErr::Errno(e)) => return Err(io_err(e)),
+            },
+        };
+        let pfd = pfd_owned.as_ref().unwrap_or(&self.fd);
         match openat2(
-            &self.fd,
-            &norm,
+            pfd,
+            leaf,
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
@@ -315,20 +475,15 @@ impl SafeDir {
             let dir_fd = if prefix.is_empty() {
                 self.dup_fd()?
             } else {
-                let fd = openat2(
-                    &self.fd,
-                    &prefix,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-                )
-                .map_err(io_err)?;
-                if fstat(&fd).map_err(io_err)?.st_dev != self.root_dev {
-                    return Err(LenrekError::Invalid(format!(
-                        "mount point `{prefix}` disallowed"
-                    )));
-                }
-                fd
+                self.open_dir_rel_raw(&prefix).map_err(|e| match e {
+                    SegOpenErr::CrossDev => {
+                        LenrekError::Invalid(format!("mount point `{prefix}` disallowed"))
+                    }
+                    SegOpenErr::InvalidSeg => {
+                        LenrekError::Invalid(format!("invalid path `{prefix}`"))
+                    }
+                    SegOpenErr::Errno(err) => io_err(err),
+                })?
             };
             for name in read_dir_names(&dir_fd)? {
                 let rel = if prefix.is_empty() {
@@ -476,21 +631,29 @@ pub fn store_blob_streaming(
     Ok(())
 }
 
-pub fn read_dir_names(dir_fd: &impl AsFd) -> Result<Vec<String>> {
+pub fn read_dir_raw(dir_fd: &impl AsFd) -> Result<Vec<CString>> {
     let mut names = Vec::new();
     let mut buf = [const { std::mem::MaybeUninit::<u8>::uninit() }; 8192];
     let mut rd = RawDir::new(dir_fd, &mut buf);
     while let Some(res) = rd.next() {
         let entry = res.map_err(io_err)?;
-        let s = entry
-            .file_name()
-            .to_str()
-            .map_err(|_| LenrekError::Invalid("non-UTF-8 filename".into()))?;
-        if s != "." && s != ".." {
-            names.push(s.to_string());
+        let raw = entry.file_name();
+        let bytes = raw.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            names.push(raw.to_owned());
         }
     }
     Ok(names)
+}
+
+pub fn read_dir_names(dir_fd: &impl AsFd) -> Result<Vec<String>> {
+    read_dir_raw(dir_fd)?
+        .into_iter()
+        .map(|raw| {
+            raw.into_string()
+                .map_err(|_| LenrekError::Invalid("non-UTF-8 filename".into()))
+        })
+        .collect()
 }
 
 pub fn read_all_fd(fd: &impl AsFd, hint: usize) -> Result<Vec<u8>> {
@@ -1096,9 +1259,10 @@ fn ensure_single_segment(name: &str) -> Result<()> {
 /// (including same-filesystem bind mounts) and without following symlinks.
 fn open_child_dir_opath_noxdev(
     parent_fd: &impl AsFd,
-    leaf: &str,
+    leaf: &CStr,
     expected_dev: Option<u64>,
 ) -> Result<(OwnedFd, Stat)> {
+    let leaf_disp = leaf.to_string_lossy();
     let opath = openat2(
         parent_fd,
         leaf,
@@ -1107,19 +1271,21 @@ fn open_child_dir_opath_noxdev(
         ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
     )
     .map_err(|e| match e {
-        Errno::XDEV => LenrekError::Invalid(format!("mount boundary refused at `{leaf}`")),
-        Errno::LOOP => LenrekError::Invalid(format!("symlink refused at `{leaf}`")),
+        Errno::XDEV => LenrekError::Invalid(format!("mount boundary refused at `{leaf_disp}`")),
+        Errno::LOOP => LenrekError::Invalid(format!("symlink refused at `{leaf_disp}`")),
         other => io_err(other),
     })?;
     let st = fstat(&opath).map_err(io_err)?;
     if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory {
-        return Err(LenrekError::Invalid(format!("not a directory `{leaf}`")));
+        return Err(LenrekError::Invalid(format!(
+            "not a directory `{leaf_disp}`"
+        )));
     }
     if let Some(dev) = expected_dev
         && st.st_dev != dev
     {
         return Err(LenrekError::Invalid(format!(
-            "cross-device directory `{leaf}`"
+            "cross-device directory `{leaf_disp}`"
         )));
     }
     Ok((opath, st))
@@ -1230,57 +1396,62 @@ pub fn remove_tree_force_in(
     let root_dev = opened_st.st_dev;
     ensure_dir_writable(&root_fd);
 
-    let mut stack = vec![String::new()];
-    let mut dirs_to_rmdir = Vec::new();
+    let mut stack: Vec<Vec<CString>> = vec![Vec::new()];
+    let mut dirs_to_rmdir: Vec<Vec<CString>> = Vec::new();
     let mut first_err: Option<LenrekError> = None;
     let mut record_err = |e: LenrekError| {
         if first_err.is_none() {
             first_err = Some(e);
         }
     };
+    let noxdev_flags = ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV;
 
-    while let Some(rel) = stack.pop() {
-        let dir_owned = if rel.is_empty() {
+    while let Some(rel_segs) = stack.pop() {
+        let dir_owned = if rel_segs.is_empty() {
             None
         } else {
-            match openat2(
-                &root_fd,
-                &rel,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-            ) {
-                Ok(fd) => match fstat(&fd) {
-                    Ok(st) if st.st_dev == root_dev => {
-                        ensure_dir_writable(&fd);
-                        Some(fd)
-                    }
-                    Ok(_) => {
-                        record_err(LenrekError::Invalid(format!(
-                            "cross-device directory `{rel}`"
-                        )));
-                        continue;
-                    }
-                    Err(e) => {
-                        record_err(io_err(e));
-                        continue;
-                    }
-                },
-                Err(Errno::NOENT) => continue,
-                Err(Errno::XDEV) => {
+            match open_dir_segments_raw(&root_fd, &rel_segs, root_dev, noxdev_flags) {
+                Ok(fd) => {
+                    ensure_dir_writable(&fd);
+                    Some(fd)
+                }
+                Err(SegOpenErr::Errno(Errno::NOENT)) => continue,
+                Err(SegOpenErr::Errno(Errno::XDEV)) => {
                     record_err(LenrekError::Invalid(format!(
-                        "mount boundary refused at `{rel}`"
+                        "mount boundary refused at `{}`",
+                        format_raw_segs(&rel_segs)
                     )));
                     continue;
                 }
-                Err(e) => {
+                Err(SegOpenErr::Errno(Errno::LOOP)) => {
+                    record_err(LenrekError::Invalid(format!(
+                        "symlink refused at `{}`",
+                        format_raw_segs(&rel_segs)
+                    )));
+                    continue;
+                }
+                Err(SegOpenErr::CrossDev) => {
+                    record_err(LenrekError::Invalid(format!(
+                        "cross-device directory `{}`",
+                        format_raw_segs(&rel_segs)
+                    )));
+                    continue;
+                }
+                Err(SegOpenErr::InvalidSeg) => {
+                    record_err(LenrekError::Invalid(format!(
+                        "invalid directory segment in `{}`",
+                        format_raw_segs(&rel_segs)
+                    )));
+                    continue;
+                }
+                Err(SegOpenErr::Errno(e)) => {
                     record_err(io_err(e));
                     continue;
                 }
             }
         };
         let dir_fd = dir_owned.as_ref().unwrap_or(&root_fd);
-        let names = match read_dir_names(dir_fd) {
+        let names = match read_dir_raw(dir_fd) {
             Ok(n) => n,
             Err(e) => {
                 record_err(e);
@@ -1288,7 +1459,7 @@ pub fn remove_tree_force_in(
             }
         };
         for name in names {
-            let st = match statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+            let st = match statat(dir_fd, name.as_c_str(), AtFlags::SYMLINK_NOFOLLOW) {
                 Ok(st) => st,
                 Err(Errno::NOENT) => continue,
                 Err(e) => {
@@ -1299,7 +1470,7 @@ pub fn remove_tree_force_in(
             if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
                 // Verify NO_XDEV + NO_SYMLINKS + same st_dev BEFORE any chmod or descent!
                 let (child_opath, child_st) =
-                    match open_child_dir_opath_noxdev(dir_fd, &name, Some(root_dev)) {
+                    match open_child_dir_opath_noxdev(dir_fd, name.as_c_str(), Some(root_dev)) {
                         Ok(pair) => pair,
                         Err(e) => {
                             record_err(e);
@@ -1311,16 +1482,14 @@ pub fn remove_tree_force_in(
                     continue;
                 }
                 drop(child_opath);
-                let child_rel = if rel.is_empty() {
-                    name
-                } else {
-                    format!("{rel}/{name}")
-                };
-                dirs_to_rmdir.push(child_rel.clone());
-                stack.push(child_rel);
+                let mut child_segs = Vec::with_capacity(rel_segs.len() + 1);
+                child_segs.extend(rel_segs.iter().cloned());
+                child_segs.push(name);
+                dirs_to_rmdir.push(child_segs.clone());
+                stack.push(child_segs);
             } else {
                 // Regular files, symlinks (never followed), FIFOs, sockets: unlink directly.
-                match unlinkat(dir_fd, &name, AtFlags::empty()) {
+                match unlinkat(dir_fd, name.as_c_str(), AtFlags::empty()) {
                     Ok(()) | Err(Errno::NOENT) => {}
                     Err(e) => record_err(io_err(e)),
                 }
@@ -1328,37 +1497,40 @@ pub fn remove_tree_force_in(
         }
     }
 
-    for sub_rel in dirs_to_rmdir.into_iter().rev() {
-        match sub_rel.rsplit_once('/') {
-            None => match unlinkat(&root_fd, &sub_rel, AtFlags::REMOVEDIR) {
+    for sub_segs in dirs_to_rmdir.into_iter().rev() {
+        let Some((leaf, parent_segs)) = sub_segs.split_last() else {
+            continue;
+        };
+        if parent_segs.is_empty() {
+            match unlinkat(&root_fd, leaf.as_c_str(), AtFlags::REMOVEDIR) {
                 Ok(()) | Err(Errno::NOENT) => {}
                 Err(e) => record_err(io_err(e)),
-            },
-            Some((par, leaf)) => match openat2(
-                &root_fd,
-                par,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-            ) {
-                Ok(pfd) => match fstat(&pfd) {
-                    Ok(st) if st.st_dev == root_dev => {
-                        match unlinkat(&pfd, leaf, AtFlags::REMOVEDIR) {
-                            Ok(()) | Err(Errno::NOENT) => {}
-                            Err(e) => record_err(io_err(e)),
-                        }
-                    }
-                    Ok(_) => record_err(LenrekError::Invalid(format!(
-                        "cross-device directory `{par}`"
-                    ))),
+            }
+        } else {
+            match open_dir_segments_raw(&root_fd, parent_segs, root_dev, noxdev_flags) {
+                Ok(pfd) => match unlinkat(&pfd, leaf.as_c_str(), AtFlags::REMOVEDIR) {
+                    Ok(()) | Err(Errno::NOENT) => {}
                     Err(e) => record_err(io_err(e)),
                 },
-                Err(Errno::NOENT) => {}
-                Err(Errno::XDEV) => record_err(LenrekError::Invalid(format!(
-                    "mount boundary refused at `{par}`"
+                Err(SegOpenErr::Errno(Errno::NOENT)) => {}
+                Err(SegOpenErr::Errno(Errno::XDEV)) => record_err(LenrekError::Invalid(format!(
+                    "mount boundary refused at `{}`",
+                    format_raw_segs(parent_segs)
                 ))),
-                Err(e) => record_err(io_err(e)),
-            },
+                Err(SegOpenErr::Errno(Errno::LOOP)) => record_err(LenrekError::Invalid(format!(
+                    "symlink refused at `{}`",
+                    format_raw_segs(parent_segs)
+                ))),
+                Err(SegOpenErr::CrossDev) => record_err(LenrekError::Invalid(format!(
+                    "cross-device directory `{}`",
+                    format_raw_segs(parent_segs)
+                ))),
+                Err(SegOpenErr::InvalidSeg) => record_err(LenrekError::Invalid(format!(
+                    "invalid directory segment in `{}`",
+                    format_raw_segs(parent_segs)
+                ))),
+                Err(SegOpenErr::Errno(e)) => record_err(io_err(e)),
+            }
         }
     }
 
@@ -1388,13 +1560,60 @@ pub fn lease_file_name(dir_name: &str) -> String {
     format!(".{dir_name}.lock")
 }
 
+fn is_valid_lease_name(name: &str) -> bool {
+    ensure_single_segment(name).is_ok()
+        && !name.starts_with('.')
+        && !name.chars().any(|c| c.is_control() || c.is_whitespace())
+}
+
 fn parse_lease_target(lease_name: &str) -> Option<&str> {
     let target = lease_name.strip_prefix('.')?.strip_suffix(".lock")?;
     if !(target.starts_with("work-") || target.starts_with("tmp-")) {
         return None;
     }
-    ensure_single_segment(target).ok()?;
+    if !is_valid_lease_name(target) {
+        return None;
+    }
     Some(target)
+}
+
+fn parse_ascii_u64(s: &str) -> Option<u64> {
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+fn is_valid_active_prefix(rest: &str) -> bool {
+    if rest.contains('\n') {
+        return false;
+    }
+    if "active ".starts_with(rest) {
+        return true;
+    }
+    let Some(tail) = rest.strip_prefix("active ") else {
+        return false;
+    };
+    let mut parts = tail.split(' ');
+    let Some(name) = parts.next() else {
+        return false;
+    };
+    if !is_valid_lease_name(name) {
+        return false;
+    }
+    let Some(dev_s) = parts.next() else {
+        return true;
+    };
+    let Some(ino_s) = parts.next() else {
+        return dev_s.is_empty() || parse_ascii_u64(dev_s).is_some();
+    };
+    if parts.next().is_some() {
+        return false;
+    }
+    if parse_ascii_u64(dev_s).is_none() {
+        return false;
+    }
+    ino_s.is_empty() || parse_ascii_u64(ino_s).is_some()
 }
 
 fn parse_lease_file(raw: &[u8]) -> LeaseState<'_> {
@@ -1413,7 +1632,7 @@ fn parse_lease_file(raw: &[u8]) -> LeaseState<'_> {
         return LeaseState::Creating;
     }
     let Some(line) = rest.strip_suffix('\n') else {
-        if rest.starts_with("active") || "active ".starts_with(rest) {
+        if is_valid_active_prefix(rest) {
             return LeaseState::Creating;
         }
         return LeaseState::Ambiguous;
@@ -1430,11 +1649,11 @@ fn parse_lease_file(raw: &[u8]) -> LeaseState<'_> {
         parts.next(),
     ) {
         (Some("active"), Some(name), Some(dev_s), Some(ino_s), None) => {
-            if ensure_single_segment(name).is_err() {
+            if !is_valid_lease_name(name) {
                 return LeaseState::Ambiguous;
             }
-            match (dev_s.parse::<u64>(), ino_s.parse::<u64>()) {
-                (Ok(dev), Ok(ino)) => LeaseState::Active { name, dev, ino },
+            match (parse_ascii_u64(dev_s), parse_ascii_u64(ino_s)) {
+                (Some(dev), Some(ino)) => LeaseState::Active { name, dev, ino },
                 _ => LeaseState::Ambiguous,
             }
         }
@@ -1490,17 +1709,20 @@ pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
     ) else {
         return;
     };
-    let Ok(names) = read_dir_names(&scan_fd) else {
+    let Ok(raw_names) = read_dir_raw(&scan_fd) else {
         return;
     };
     drop(scan_fd);
-    for lease_name in names {
-        let Some(target_name) = parse_lease_target(&lease_name) else {
+    for raw_name in raw_names {
+        let Ok(lease_name) = raw_name.to_str() else {
+            continue;
+        };
+        let Some(target_name) = parse_lease_target(lease_name) else {
             continue;
         };
         let Ok(lfd) = openat2(
             parent_fd,
-            &lease_name,
+            lease_name,
             OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
             Mode::empty(),
             ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
@@ -1523,7 +1745,7 @@ pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
             continue;
         }
         // Re-verify the directory entry still refers to the exact locked lease inode.
-        let Ok(cur_st) = statat(parent_fd, &lease_name, AtFlags::SYMLINK_NOFOLLOW) else {
+        let Ok(cur_st) = statat(parent_fd, lease_name, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };
         if cur_st.st_dev != lst.st_dev || cur_st.st_ino != lst.st_ino {
@@ -1539,7 +1761,7 @@ pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
                     statat(parent_fd, target_name, AtFlags::SYMLINK_NOFOLLOW),
                     Err(Errno::NOENT)
                 ) {
-                    let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                    let _ = unlinkat(parent_fd, lease_name, AtFlags::empty());
                 }
             }
             LeaseState::Creating => {
@@ -1554,7 +1776,7 @@ pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
                     ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
                 ) {
                     Err(Errno::NOENT) => {
-                        let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                        let _ = unlinkat(parent_fd, lease_name, AtFlags::empty());
                     }
                     Ok(dir_fd) => {
                         let ok_empty = fstat(&dir_fd).ok().is_some_and(|st| {
@@ -1562,7 +1784,7 @@ pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
                                 && st.st_dev == parent_dev
                                 && st.st_uid == uid
                                 && (st.st_mode & 0o777) == 0o700
-                        }) && read_dir_names(&dir_fd)
+                        }) && read_dir_raw(&dir_fd)
                             .ok()
                             .is_some_and(|entries| entries.is_empty());
                         drop(dir_fd);
@@ -1572,7 +1794,7 @@ pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
                                 Ok(()) | Err(Errno::NOENT)
                             )
                         {
-                            let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                            let _ = unlinkat(parent_fd, lease_name, AtFlags::empty());
                         }
                     }
                     Err(_) => {}
@@ -1583,10 +1805,64 @@ pub fn reap_dead_leased_dirs_in(parent_fd: &impl AsFd) {
                     continue;
                 }
                 if remove_tree_force_in(parent_fd, target_name, Some((dev, ino))).is_ok() {
-                    let _ = unlinkat(parent_fd, &lease_name, AtFlags::empty());
+                    let _ = unlinkat(parent_fd, lease_name, AtFlags::empty());
                 }
             }
             LeaseState::Ambiguous => {}
+        }
+    }
+}
+
+fn is_strict_stage_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("stage-") else {
+        return false;
+    };
+    let Some((pid_s, seq_s)) = rest.split_once('-') else {
+        return false;
+    };
+    !pid_s.is_empty()
+        && !seq_s.is_empty()
+        && pid_s.bytes().all(|b| b.is_ascii_digit())
+        && seq_s.bytes().all(|b| b.is_ascii_digit())
+}
+
+/// Reap orphan `stage-<digits>-<digits>` regular files and symlinks inside `.lenrek/tmp`
+/// while the caller holds exclusive `.lenrek/LOCK` (`LOCK_EX`).
+///
+/// Never traverses or removes directories, never follows symlinks, and ignores non-UTF-8 or
+/// non-matching entries.
+pub fn reap_stage_files_in(tmp_dir: &SafeDir) {
+    let Ok(scan_fd) = openat2(
+        &tmp_dir.fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::empty(),
+    ) else {
+        return;
+    };
+    let Ok(raw_names) = read_dir_raw(&scan_fd) else {
+        return;
+    };
+    drop(scan_fd);
+    for raw_name in raw_names {
+        let Ok(name) = raw_name.to_str() else {
+            continue;
+        };
+        if !is_strict_stage_name(name) {
+            continue;
+        }
+        let Ok(st) = statat(&tmp_dir.fd, name, AtFlags::SYMLINK_NOFOLLOW) else {
+            continue;
+        };
+        if st.st_dev != tmp_dir.root_dev {
+            continue;
+        }
+        if matches!(
+            FileType::from_raw_mode(st.st_mode as _),
+            FileType::RegularFile | FileType::Symlink
+        ) {
+            let _ = unlinkat(&tmp_dir.fd, name, AtFlags::empty());
         }
     }
 }
@@ -2003,5 +2279,449 @@ mod tests {
             .position(|x| x == "create_file_excl_dir:lenrek.toml")
             .expect("missing dir fsync");
         assert!(pos_file < pos_dir);
+    }
+
+    #[test]
+    fn p2_h9a_raw_cstr_remove_tree_and_reaper_handle_non_utf8_entries() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        let tmp = TempDir::new().unwrap();
+        let base = tmp.path().join("base");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let canary = outside.join("canary.txt");
+        fs::write(&canary, "outside-canary\n").unwrap();
+        fs::set_permissions(&canary, fs::Permissions::from_mode(0o600)).unwrap();
+        let canary_m0 = fs::symlink_metadata(&canary).unwrap();
+
+        // 1. remove_tree_force_in removes 0000 tree with non-UTF-8 file, subdir, and symlink.
+        let tree = base.join("nonutf8_tree");
+        let locked = tree.join("locked");
+        let bad_dir = locked.join(OsStr::from_bytes(b"dir_\xfe"));
+        let bad_file = locked.join(OsStr::from_bytes(b"bad_\xff"));
+        let bad_nested_file = bad_dir.join(OsStr::from_bytes(b"inner_\xfc"));
+        let bad_sym = locked.join(OsStr::from_bytes(b"sym_\xfd"));
+        fs::create_dir_all(&bad_dir).unwrap();
+        fs::write(&bad_file, "raw-file\n").unwrap();
+        fs::write(&bad_nested_file, "raw-nested\n").unwrap();
+        symlink(&canary, &bad_sym).unwrap();
+        fs::set_permissions(&bad_file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&bad_nested_file, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&bad_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let parent = SafeDir::open_root(&base).unwrap();
+        let tree_meta = fs::symlink_metadata(&tree).unwrap();
+        remove_tree_force_in(
+            &parent.fd,
+            "nonutf8_tree",
+            Some((tree_meta.dev(), tree_meta.ino())),
+        )
+        .unwrap();
+        assert!(!tree.exists(), "non-UTF-8 0000 tree must be fully removed");
+        let canary_m1 = fs::symlink_metadata(&canary).unwrap();
+        assert_eq!(canary_m1.ino(), canary_m0.ino());
+        assert_eq!(canary_m1.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&canary).unwrap(), "outside-canary\n");
+
+        // 2. reap_dead_leased_dirs_in tolerates non-UTF-8 sibling & preserves Creating dir with non-UTF-8 child.
+        let stray_nonutf8 = base.join(OsStr::from_bytes(b"\xff"));
+        fs::write(&stray_nonutf8, "stray\n").unwrap();
+
+        let dead_name = "work-1-77";
+        let dead_dir = base.join(dead_name);
+        fs::create_dir_all(dead_dir.join(OsStr::from_bytes(b"sub_\xfe"))).unwrap();
+        fs::write(
+            dead_dir.join(OsStr::from_bytes(b"sub_\xfe/f_\xff")),
+            "junk\n",
+        )
+        .unwrap();
+        let dead_meta = fs::symlink_metadata(&dead_dir).unwrap();
+        fs::set_permissions(
+            dead_dir.join(OsStr::from_bytes(b"sub_\xfe")),
+            fs::Permissions::from_mode(0o000),
+        )
+        .unwrap();
+        fs::write(
+            base.join(lease_file_name(dead_name)),
+            format!(
+                "{LEASE_CREATING_HEADER}active {dead_name} {} {}\n",
+                dead_meta.dev(),
+                dead_meta.ino()
+            ),
+        )
+        .unwrap();
+
+        let creating_name = "work-2-88";
+        let creating_dir = base.join(creating_name);
+        let creating_lease = base.join(lease_file_name(creating_name));
+        fs::create_dir(&creating_dir).unwrap();
+        fs::set_permissions(&creating_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let creating_child = creating_dir.join(OsStr::from_bytes(b"keep_\xfe"));
+        fs::write(&creating_child, "keep\n").unwrap();
+        fs::write(&creating_lease, LEASE_CREATING_HEADER).unwrap();
+
+        // read_dir_names fails on non-UTF-8, whereas read_dir_raw succeeds (each on a fresh dir fd at offset 0).
+        let fd_names = parent.dup_fd().unwrap();
+        assert!(matches!(
+            read_dir_names(&fd_names),
+            Err(LenrekError::Invalid(ref m)) if m == "non-UTF-8 filename"
+        ));
+        let fd_raw = parent.dup_fd().unwrap();
+        let raw_entries = read_dir_raw(&fd_raw).unwrap();
+        assert!(raw_entries.iter().any(|c| c.as_bytes() == b"\xff"));
+
+        reap_dead_leased_dirs_in(&parent.fd);
+
+        assert!(
+            !dead_dir.exists(),
+            "dead work-* must be reaped despite non-UTF-8 sibling"
+        );
+        assert!(!base.join(lease_file_name(dead_name)).exists());
+        assert!(
+            stray_nonutf8.exists(),
+            "non-UTF-8 sibling must remain untouched"
+        );
+        assert!(
+            creating_dir.exists() && creating_lease.exists() && creating_child.exists(),
+            "Creating dir with non-UTF-8 entry must be treated as non-empty and preserved"
+        );
+    }
+
+    #[test]
+    fn p2_h9b_safe_dir_and_remove_tree_support_paths_over_path_max() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let dir = SafeDir::open_root(&ws).unwrap();
+
+        // Build 27 x 200 B segments (> 5400 B relative path, well above Linux PATH_MAX = 4096).
+        let segs: Vec<String> = (0..27)
+            .map(|i| format!("d{i:02}_{}", "a".repeat(196)))
+            .collect();
+        let deep_dir_rel = segs.join("/");
+        let deep_file_rel = format!("{deep_dir_rel}/leaf.txt");
+        let deep_missing_leaf = format!("{deep_dir_rel}/missing.txt");
+        let deep_missing_mid = format!("{}/nope/leaf.txt", segs[..20].join("/"));
+        let deep_sym_leaf = format!("{deep_dir_rel}/sym_leaf");
+        let deep_sym_dir = format!("{deep_dir_rel}/sym_dir");
+        let deep_sym_mid = format!("{deep_sym_dir}/child.txt");
+        assert!(deep_dir_rel.len() >= 5200);
+        assert!(deep_file_rel.len() >= 5200);
+
+        // Create nested tree using SafeDir::open_parent_create (O(1)-FD segment-by-segment).
+        let (pfd, leaf) = dir.open_parent_create(&deep_file_rel).unwrap();
+        assert_eq!(leaf, "leaf.txt");
+        let f = openat(
+            &pfd,
+            &leaf,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(0o644),
+        )
+        .unwrap();
+        write_all_fd(&f, b"deep-payload\n").unwrap();
+        drop(f);
+        symlinkat("leaf.txt", &pfd, "sym_leaf").unwrap();
+        symlinkat(".", &pfd, "sym_dir").unwrap();
+        drop(pfd);
+
+        // Exercise open_dir_segments_in directly (empty + deep + symlink refusal + invalid segment).
+        let empty_c: [CString; 0] = [];
+        let _root_dup =
+            open_dir_segments_in(&dir.fd, &empty_c, dir.root_dev, ResolveFlags::BENEATH).unwrap();
+        let deep_c: Vec<CString> = segs
+            .iter()
+            .map(|s| CString::new(s.as_str()).unwrap())
+            .collect();
+        let _deep_fd = open_dir_segments_in(
+            &dir.fd,
+            &deep_c,
+            dir.root_dev,
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        )
+        .unwrap();
+        let mut sym_c = deep_c.clone();
+        sym_c.push(CString::new("sym_dir").unwrap());
+        assert!(matches!(
+            open_dir_segments_in(
+                &dir.fd,
+                &sym_c,
+                dir.root_dev,
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            ),
+            Err(LenrekError::Invalid(ref m)) if m.contains("symlink refused")
+        ));
+        let bad_c = [CString::new("..").unwrap()];
+        assert!(matches!(
+            open_dir_segments_in(&dir.fd, &bad_c, dir.root_dev, ResolveFlags::BENEATH),
+            Err(LenrekError::Invalid(_))
+        ));
+
+        // SafeDir::open_subdir, open_subdir_opt, open_parent, open_file_ro, read_file_bytes, read_file_bytes_opt.
+        let sub = dir.open_subdir(&deep_dir_rel).unwrap();
+        assert_eq!(sub.read_file_bytes("leaf.txt").unwrap(), b"deep-payload\n");
+        assert!(dir.open_subdir_opt(&deep_dir_rel).unwrap().is_some());
+        assert!(dir.open_subdir_opt(&deep_missing_leaf).unwrap().is_none());
+        assert!(dir.open_subdir_opt(&deep_missing_mid).unwrap().is_none());
+        assert!(dir.open_subdir_opt(&deep_file_rel).unwrap().is_none());
+        assert!(dir.open_subdir_opt(&deep_sym_dir).unwrap().is_none());
+
+        let (pfd2, leaf2) = dir.open_parent(&deep_file_rel).unwrap();
+        assert_eq!(leaf2, "leaf.txt");
+        drop(pfd2);
+
+        let (_ffd, fst) = dir.open_file_ro(&deep_file_rel).unwrap();
+        assert_eq!(fst.st_size as usize, b"deep-payload\n".len());
+        assert_eq!(
+            dir.read_file_bytes(&deep_file_rel).unwrap(),
+            b"deep-payload\n"
+        );
+        assert_eq!(
+            dir.read_file_bytes_opt(&deep_file_rel).unwrap(),
+            Some(b"deep-payload\n".to_vec())
+        );
+        assert_eq!(dir.read_file_bytes_opt(&deep_missing_leaf).unwrap(), None);
+        assert_eq!(dir.read_file_bytes_opt(&deep_missing_mid).unwrap(), None);
+        assert!(matches!(
+            dir.read_file_bytes_opt(&deep_sym_leaf),
+            Err(LenrekError::Tampered(ref m)) if m.contains("symlink refused")
+        ));
+        assert!(matches!(
+            dir.read_file_bytes_opt(&deep_sym_mid),
+            Err(LenrekError::Tampered(ref m)) if m.contains("symlink refused")
+        ));
+        assert!(matches!(
+            dir.read_file_bytes_opt(&deep_dir_rel),
+            Err(LenrekError::Tampered(ref m)) if m.contains("not regular file")
+        ));
+
+        // SafeDir::scan_tree sees the >= 5200 B file and symlinks cleanly.
+        let scanned = dir.scan_tree(&LawConfig::default()).unwrap();
+        assert!(matches!(
+            scanned.get(&deep_file_rel),
+            Some(Entry::File { exec: false, .. })
+        ));
+        assert_eq!(
+            scanned.get(&deep_sym_leaf),
+            Some(&Entry::Symlink {
+                target: "leaf.txt".into()
+            })
+        );
+
+        // Lock down the deepest dir to 0000 and remove the entire >= 5200 B tree via remove_tree_force_in.
+        let deep_sub = dir.open_subdir(&deep_dir_rel).unwrap();
+        fchmod(&deep_sub.fd, Mode::from_bits_truncate(0o000)).unwrap();
+        drop(deep_sub);
+
+        let parent = SafeDir::open_root(tmp.path()).unwrap();
+        let ws_meta = fs::symlink_metadata(&ws).unwrap();
+        remove_tree_force_in(&parent.fd, "ws", Some((ws_meta.dev(), ws_meta.ino()))).unwrap();
+        assert!(
+            !ws.exists(),
+            ">= 5200 B 0000 tree must be completely removed"
+        );
+    }
+
+    #[test]
+    fn p2_m6_reap_stage_files_in_strict_match_and_never_removes_dirs() {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
+        // Pattern validation unit checks.
+        for good in ["stage-1-1", "stage-0-0", "stage-999999-42"] {
+            assert!(is_strict_stage_name(good), "should accept `{good}`");
+        }
+        for bad in [
+            "",
+            "stage-",
+            "stage-foo",
+            "stage-1",
+            "stage-1-",
+            "stage--1",
+            "stage-1-2-3",
+            "stage-+1-2",
+            "stage-1-+2",
+            "stage-1-foo",
+            "stage-foo-1",
+            "work-1-1",
+            "tmp-1-1",
+            ".stage-1-1.lock",
+        ] {
+            assert!(!is_strict_stage_name(bad), "should reject `{bad}`");
+        }
+
+        let tmp = TempDir::new().unwrap();
+        let tmp_dir_path = tmp.path().join("tmp");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(&tmp_dir_path).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let canary = outside.join("canary.txt");
+        fs::write(&canary, "untouched\n").unwrap();
+
+        // Entries that MUST be reaped (strict `stage-<digits>-<digits>` regular files & symlinks).
+        let reap_pid1_file = tmp_dir_path.join("stage-1-1");
+        let reap_self_file = tmp_dir_path.join(format!("stage-{}-42", std::process::id()));
+        let reap_live_sym = tmp_dir_path.join("stage-1-9");
+        let reap_dangling_sym = tmp_dir_path.join("stage-1-10");
+        fs::write(&reap_pid1_file, "orphan1\n").unwrap();
+        fs::write(&reap_self_file, "orphan2\n").unwrap();
+        symlink(&canary, &reap_live_sym).unwrap();
+        symlink("/nonexistent/dangling", &reap_dangling_sym).unwrap();
+
+        // Entries that MUST NEVER be touched.
+        let keep_stage_dir = tmp_dir_path.join("stage-1-2");
+        fs::create_dir(&keep_stage_dir).unwrap();
+        fs::write(keep_stage_dir.join("sentinel.txt"), "keep-dir\n").unwrap();
+        let keep_stage_foo_dir = tmp_dir_path.join("stage-foo");
+        fs::create_dir(&keep_stage_foo_dir).unwrap();
+        fs::write(keep_stage_foo_dir.join("sentinel.txt"), "keep-foo-dir\n").unwrap();
+        let keep_stage_1 = tmp_dir_path.join("stage-1");
+        let keep_stage_123 = tmp_dir_path.join("stage-1-2-3");
+        let keep_stage_trail = tmp_dir_path.join("stage-1-");
+        let keep_stage_lead = tmp_dir_path.join("stage--1");
+        let keep_work = tmp_dir_path.join("work-1-1");
+        let keep_nonutf8 = tmp_dir_path.join(OsStr::from_bytes(b"stage-\xff"));
+        for (p, content) in [
+            (&keep_stage_1, "s1\n"),
+            (&keep_stage_123, "s123\n"),
+            (&keep_stage_trail, "st\n"),
+            (&keep_stage_lead, "sl\n"),
+            (&keep_work, "wk\n"),
+            (&keep_nonutf8, "nu\n"),
+        ] {
+            fs::write(p, content).unwrap();
+        }
+
+        let safe_tmp = SafeDir::open_root(&tmp_dir_path).unwrap();
+        reap_stage_files_in(&safe_tmp);
+
+        assert!(!reap_pid1_file.exists());
+        assert!(!reap_self_file.exists());
+        assert!(fs::symlink_metadata(&reap_live_sym).is_err());
+        assert!(fs::symlink_metadata(&reap_dangling_sym).is_err());
+        assert_eq!(fs::read_to_string(&canary).unwrap(), "untouched\n");
+
+        assert!(keep_stage_dir.is_dir());
+        assert_eq!(
+            fs::read_to_string(keep_stage_dir.join("sentinel.txt")).unwrap(),
+            "keep-dir\n"
+        );
+        assert!(keep_stage_foo_dir.is_dir());
+        assert_eq!(
+            fs::read_to_string(keep_stage_foo_dir.join("sentinel.txt")).unwrap(),
+            "keep-foo-dir\n"
+        );
+        assert_eq!(fs::read_to_string(&keep_stage_1).unwrap(), "s1\n");
+        assert_eq!(fs::read_to_string(&keep_stage_123).unwrap(), "s123\n");
+        assert_eq!(fs::read_to_string(&keep_stage_trail).unwrap(), "st\n");
+        assert_eq!(fs::read_to_string(&keep_stage_lead).unwrap(), "sl\n");
+        assert_eq!(fs::read_to_string(&keep_work).unwrap(), "wk\n");
+        assert_eq!(fs::read_to_string(&keep_nonutf8).unwrap(), "nu\n");
+
+        // Also test literal `stage-foo` regular file is never removed.
+        fs::remove_dir_all(&keep_stage_foo_dir).unwrap();
+        fs::write(&keep_stage_foo_dir, "keep-foo-file\n").unwrap();
+        reap_stage_files_in(&safe_tmp);
+        assert_eq!(
+            fs::read_to_string(&keep_stage_foo_dir).unwrap(),
+            "keep-foo-file\n"
+        );
+    }
+
+    #[test]
+    fn p2_l8_parse_lease_file_exact_prefixes_and_malformed_rejection() {
+        for (name, dev, ino) in [
+            ("work-12345-67", 2049u64, 987654321u64),
+            ("tmp-0-0", 0u64, u64::MAX),
+        ] {
+            let full = format!("{LEASE_CREATING_HEADER}active {name} {dev} {ino}\n");
+            for cut in 0..=full.len() {
+                let prefix = &full.as_bytes()[..cut];
+                let got = parse_lease_file(prefix);
+                let expected = if cut < LEASE_CREATING_HEADER.len() {
+                    LeaseState::PreMkdir
+                } else if cut < full.len() {
+                    LeaseState::Creating
+                } else {
+                    LeaseState::Active { name, dev, ino }
+                };
+                assert_eq!(
+                    got,
+                    expected,
+                    "prefix cut={cut} ({:?}) for `{full:?}`",
+                    &full[..cut]
+                );
+            }
+        }
+
+        // Non-UTF-8 and bad headers.
+        assert_eq!(parse_lease_file(b"\xff"), LeaseState::Ambiguous);
+        assert_eq!(
+            parse_lease_file(b"not-lenrek-lease\n"),
+            LeaseState::Ambiguous
+        );
+
+        // Comprehensive malformed suffixes after valid LEASE_CREATING_HEADER.
+        let malformed = [
+            "active foo 1 2\ngarbage",
+            "active foo 1 2\ngarbage\n",
+            "active foo 1 2\n\n",
+            "active_bad",
+            "activex",
+            "actx",
+            "active foo bar",
+            "active foo +1",
+            "active foo -1",
+            "active foo 18446744073709551616",
+            "active foo 1 bar",
+            "active foo 1 +2",
+            "active foo 1 -2",
+            "active foo 1 18446744073709551616",
+            "active a 1 2 extra",
+            "active a 1 2 ",
+            "active  a",
+            "active  ",
+            "active a  1",
+            "active a 1  2",
+            "active .",
+            "active ..",
+            "active ../x 1",
+            "active a/b 1 2",
+            "active a\0b 1 2",
+            "active \r",
+            "active \t",
+            "active .\r",
+            "active foo\r",
+            "active foo\t1",
+            "active foo\t1\t2",
+            "active foo\r 1 2\n",
+            "active foo\tbar 1 2\n",
+            "active .foo",
+            "active .foo 1 2\n",
+            "active foo +1 2\n",
+            "active foo 1 +2\n",
+            "active foo -1 2\n",
+            "active foo 1 2 \n",
+            "active foo 1 2 extra\n",
+            "active ../x 1 2\n",
+            "active foo 18446744073709551616 2\n",
+            "active foo 1 18446744073709551616\n",
+            "active foo 1 2\r\n",
+            "active foo 1 2\r",
+            "other",
+        ];
+        for bad in malformed {
+            let full = format!("{LEASE_CREATING_HEADER}{bad}");
+            assert_eq!(
+                parse_lease_file(full.as_bytes()),
+                LeaseState::Ambiguous,
+                "malformed lease suffix `{bad:?}` must be Ambiguous"
+            );
+        }
     }
 }

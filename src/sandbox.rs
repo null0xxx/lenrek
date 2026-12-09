@@ -25,7 +25,7 @@ use std::io::{Read, Seek, SeekFrom};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -135,10 +135,68 @@ fn external_base_path() -> PathBuf {
     }
 }
 
-fn external_base_dir(ws: &Path) -> Result<(OwnedFd, PathBuf)> {
-    let root = external_base_path();
-    let (fd, canon_root) = open_private_0700_dir(&root)?;
+fn validate_external_base_root(root: &Path) -> Result<PathBuf> {
+    if !root.is_absolute() {
+        return Err(LenrekError::Invalid(
+            "external sandbox base must be an absolute path".into(),
+        ));
+    }
+    let mut normalized = PathBuf::new();
+    for comp in root.components() {
+        match comp {
+            Component::RootDir => normalized.push(Path::new("/")),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                return Err(LenrekError::Invalid(
+                    "external sandbox base must not contain `..` segments".into(),
+                ));
+            }
+            Component::Normal(seg) => normalized.push(seg),
+            Component::Prefix(_) => {
+                return Err(LenrekError::Invalid(
+                    "external sandbox base must be an absolute path".into(),
+                ));
+            }
+        }
+    }
+    Ok(normalized)
+}
+
+fn resolve_pre_mkdir_path(normalized: &Path) -> Result<PathBuf> {
+    let mut probe = normalized.to_path_buf();
+    let mut missing: Vec<OsString> = Vec::new();
+    loop {
+        match fs::canonicalize(&probe) {
+            Ok(mut canon) => {
+                for seg in missing.into_iter().rev() {
+                    canon.push(seg);
+                }
+                return Ok(canon);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                let Some(name) = probe.file_name().map(OsStr::to_os_string) else {
+                    return Err(LenrekError::Io(e.to_string()));
+                };
+                missing.push(name);
+                if !probe.pop() {
+                    return Err(LenrekError::Io(e.to_string()));
+                }
+            }
+            Err(e) => return Err(LenrekError::Io(e.to_string())),
+        }
+    }
+}
+
+fn external_base_dir_for(ws: &Path, root: &Path) -> Result<(OwnedFd, PathBuf)> {
+    let normalized = validate_external_base_root(root)?;
     let canon_ws = fs::canonicalize(ws)?;
+    let pre_root = resolve_pre_mkdir_path(&normalized)?;
+    if pre_root.starts_with(&canon_ws) || canon_ws.starts_with(&pre_root) {
+        return Err(LenrekError::Invalid(
+            "external sandbox base overlaps workspace".into(),
+        ));
+    }
+    let (fd, canon_root) = open_private_0700_dir(&normalized)?;
     if canon_root.starts_with(&canon_ws) || canon_ws.starts_with(&canon_root) {
         return Err(LenrekError::Invalid(
             "external sandbox base overlaps workspace".into(),
@@ -147,11 +205,19 @@ fn external_base_dir(ws: &Path) -> Result<(OwnedFd, PathBuf)> {
     Ok((fd, canon_root))
 }
 
+fn external_base_dir(ws: &Path) -> Result<(OwnedFd, PathBuf)> {
+    let root = external_base_path();
+    external_base_dir_for(ws, &root)
+}
+
 /// Reap crashed leased `work-*`/`tmp-*` directories in an already-existing verified external base
 /// without creating the base directory or touching `.lenrek/`.
 pub fn reap_external_base_if_exists(ws: &Path) {
     let root = external_base_path();
-    let Ok((fd, canon_root)) = verify_private_0700_dir_fd(&root) else {
+    let Ok(normalized) = validate_external_base_root(&root) else {
+        return;
+    };
+    let Ok((fd, canon_root)) = verify_private_0700_dir_fd(&normalized) else {
         return;
     };
     let Ok(canon_ws) = fs::canonicalize(ws) else {
@@ -163,11 +229,15 @@ pub fn reap_external_base_if_exists(ws: &Path) {
     reap_dead_leased_dirs_in(&fd);
 }
 
-fn create_temp_dir_in(
+fn create_temp_dir_in_with<F>(
     parent_fd: OwnedFd,
     canon_parent: PathBuf,
     prefix: &str,
-) -> Result<TempDirGuard> {
+    mut write_lease: F,
+) -> Result<TempDirGuard>
+where
+    F: FnMut(&OwnedFd, &[u8]) -> Result<()>,
+{
     reap_dead_leased_dirs_in(&parent_fd);
     let pid = std::process::id();
     let uid = getuid().as_raw();
@@ -202,7 +272,7 @@ fn create_temp_dir_in(
             continue;
         }
         // 3. Record `creating` phase BEFORE `mkdirat` (append-only lease, no truncate gap).
-        if let Err(e) = write_all_fd(&lease_fd, LEASE_CREATING_HEADER.as_bytes()) {
+        if let Err(e) = write_lease(&lease_fd, LEASE_CREATING_HEADER.as_bytes()) {
             let _ = unlinkat(&parent_fd, &lease_name, AtFlags::empty());
             return Err(e);
         }
@@ -210,40 +280,52 @@ fn create_temp_dir_in(
         // 4. Create the owned temp directory while holding `LOCK_EX` on the sibling lease.
         match mkdirat(&parent_fd, &name, Mode::from_bits_truncate(0o700)) {
             Ok(()) => {
-                let child_fd = openat2(
-                    &parent_fd,
-                    &name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    Mode::empty(),
-                    ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
-                )
-                .map_err(|e| LenrekError::Io(format!("open temp dir `{name}`: {e}")))?;
-                let st = fstat(&child_fd)
-                    .map_err(|e| LenrekError::Io(format!("fstat temp dir `{name}`: {e}")))?;
-                if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
-                    || st.st_uid != uid
-                    || (st.st_mode & 0o077) != 0
-                {
-                    return Err(LenrekError::Invalid(format!(
-                        "unsafe temp dir {}",
-                        canon_parent.join(&name).display()
-                    )));
+                let post_mkdir = (|| -> Result<(u64, u64)> {
+                    let child_fd = openat2(
+                        &parent_fd,
+                        &name,
+                        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                        Mode::empty(),
+                        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+                    )
+                    .map_err(|e| LenrekError::Io(format!("open temp dir `{name}`: {e}")))?;
+                    let st = fstat(&child_fd)
+                        .map_err(|e| LenrekError::Io(format!("fstat temp dir `{name}`: {e}")))?;
+                    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory
+                        || st.st_uid != uid
+                        || (st.st_mode & 0o077) != 0
+                    {
+                        return Err(LenrekError::Invalid(format!(
+                            "unsafe temp dir {}",
+                            canon_parent.join(&name).display()
+                        )));
+                    }
+                    let root_dev = st.st_dev;
+                    let root_ino = st.st_ino;
+                    drop(child_fd);
+                    // 5. Append exact `(name, dev, ino)` identity to the locked lease.
+                    let active_line = format!("active {name} {root_dev} {root_ino}\n");
+                    write_lease(&lease_fd, active_line.as_bytes())?;
+                    Ok((root_dev, root_ino))
+                })();
+                match post_mkdir {
+                    Ok((root_dev, root_ino)) => {
+                        return Ok(TempDirGuard {
+                            path: canon_parent.join(&name),
+                            parent_fd,
+                            name,
+                            lease_name,
+                            lease_fd,
+                            root_dev,
+                            root_ino,
+                        });
+                    }
+                    Err(e) => {
+                        let _ = unlinkat(&parent_fd, &name, AtFlags::REMOVEDIR);
+                        let _ = unlinkat(&parent_fd, &lease_name, AtFlags::empty());
+                        return Err(e);
+                    }
                 }
-                let root_dev = st.st_dev;
-                let root_ino = st.st_ino;
-                drop(child_fd);
-                // 5. Append exact `(name, dev, ino)` identity to the locked lease.
-                let active_line = format!("active {name} {root_dev} {root_ino}\n");
-                write_all_fd(&lease_fd, active_line.as_bytes())?;
-                return Ok(TempDirGuard {
-                    path: canon_parent.join(&name),
-                    parent_fd,
-                    name,
-                    lease_name,
-                    lease_fd,
-                    root_dev,
-                    root_ino,
-                });
             }
             Err(Errno::EXIST) => {
                 let _ = unlinkat(&parent_fd, &lease_name, AtFlags::empty());
@@ -258,6 +340,16 @@ fn create_temp_dir_in(
     Err(LenrekError::Io(format!(
         "exhausted `{prefix}-*` temp directory names"
     )))
+}
+
+fn create_temp_dir_in(
+    parent_fd: OwnedFd,
+    canon_parent: PathBuf,
+    prefix: &str,
+) -> Result<TempDirGuard> {
+    create_temp_dir_in_with(parent_fd, canon_parent, prefix, |fd, data| {
+        write_all_fd(fd, data)
+    })
 }
 
 pub fn new_work_shadow(ws: &Path, has_store: bool) -> Result<TempDirGuard> {
@@ -1446,6 +1538,124 @@ mod tests {
             Some(home_os),
             &access_msg,
             "EACCES 0000 intermediate dir",
+        );
+    }
+
+    #[test]
+    fn p2_l8_external_base_dir_for_pre_mkdir_rejects_overlap_relative_and_parent_dir() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let outer = root.join("outer");
+        let ws = outer.join("ws");
+        let ws_link = root.join("ws_link");
+        fs::create_dir_all(&ws).unwrap();
+        symlink(&ws, &ws_link).unwrap();
+
+        // 1. `<ws>/sub/lenrek`: rejected BEFORE mkdir; 0 dirs created inside live `ws`.
+        let err_sub = external_base_dir_for(&ws, &ws.join("sub/lenrek")).unwrap_err();
+        assert!(
+            matches!(err_sub, LenrekError::Invalid(ref m) if m == "external sandbox base overlaps workspace"),
+            "unexpected err: {err_sub:?}"
+        );
+        assert!(
+            !ws.join("sub").exists(),
+            "pre-mkdir overlap check must not create `<ws>/sub`"
+        );
+        assert_eq!(fs::read_dir(&ws).unwrap().count(), 0);
+
+        // 2. Symlink to `<ws>` (direct & nested nonexistent sub): rejected BEFORE mkdir; 0 dirs created in live `ws`.
+        for candidate in [ws_link.join("lenrek"), ws_link.join("sub/lenrek")] {
+            let err = external_base_dir_for(&ws, &candidate).unwrap_err();
+            assert!(
+                matches!(err, LenrekError::Invalid(ref m) if m == "external sandbox base overlaps workspace"),
+                "candidate `{}` err: {err:?}",
+                candidate.display()
+            );
+            assert_eq!(
+                fs::read_dir(&ws).unwrap().count(),
+                0,
+                "symlink overlap must not create dirs inside live `ws`"
+            );
+        }
+
+        // 3. Parent of `<ws>` (`outer`, and `/` itself): rejected BEFORE mkdir.
+        let err_parent = external_base_dir_for(&ws, &outer).unwrap_err();
+        assert!(
+            matches!(err_parent, LenrekError::Invalid(ref m) if m == "external sandbox base overlaps workspace"),
+            "parent err: {err_parent:?}"
+        );
+
+        // 4. Relative path: rejected BEFORE mkdir.
+        for rel in [Path::new("rel_tmp/lenrek"), Path::new("./rel_tmp/lenrek")] {
+            let err = external_base_dir_for(&ws, rel).unwrap_err();
+            assert!(
+                matches!(err, LenrekError::Invalid(ref m) if m == "external sandbox base must be an absolute path"),
+                "rel `{}` err: {err:?}",
+                rel.display()
+            );
+        }
+
+        // 5. `..` segment: rejected BEFORE mkdir.
+        for dotdot in [
+            PathBuf::from("/tmp/../bad/lenrek"),
+            ws.join("../sibling/lenrek"),
+        ] {
+            let err = external_base_dir_for(&ws, &dotdot).unwrap_err();
+            assert!(
+                matches!(err, LenrekError::Invalid(ref m) if m == "external sandbox base must not contain `..` segments"),
+                "dotdot `{}` err: {err:?}",
+                dotdot.display()
+            );
+            assert!(!outer.join("sibling").exists());
+        }
+
+        // 6. Valid sibling outside workspace (including intermediate `.` normalized cleanly) succeeds.
+        let ok_base = root.join("./valid_cache/lenrek");
+        let (_fd, canon) = external_base_dir_for(&ws, &ok_base).unwrap();
+        assert_eq!(canon, root.join("valid_cache/lenrek"));
+        assert_eq!(fs::read_dir(&ws).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn p2_l8_create_temp_dir_in_cleans_up_dir_and_lease_on_post_mkdir_error() {
+        let tmp = TempDir::new().unwrap();
+        let base = fs::canonicalize(tmp.path()).unwrap().join("base");
+        fs::create_dir(&base).unwrap();
+        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).unwrap();
+        let (parent_fd, canon_parent) = verify_private_0700_dir_fd(&base).unwrap();
+
+        let mut calls = 0usize;
+        let mut saw_dir_created = false;
+        let res = create_temp_dir_in_with(parent_fd, canon_parent.clone(), "tmp", |fd, data| {
+            calls += 1;
+            if calls == 1 {
+                assert_eq!(data, LEASE_CREATING_HEADER.as_bytes());
+                write_all_fd(fd, data)
+            } else {
+                // Verify `mkdirat` actually ran before the failing active-line write.
+                saw_dir_created = fs::read_dir(&canon_parent)
+                    .unwrap()
+                    .flatten()
+                    .any(|e| e.file_type().is_ok_and(|t| t.is_dir()));
+                Err(LenrekError::Io(
+                    "injected post-mkdir lease write failure".into(),
+                ))
+            }
+        });
+
+        assert!(saw_dir_created, "hook must fire strictly after mkdirat");
+        assert!(
+            matches!(res, Err(LenrekError::Io(ref m)) if m == "injected post-mkdir lease write failure"),
+            "unexpected result: {:?}",
+            res.err()
+        );
+        let remnants: Vec<_> = fs::read_dir(&base)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            remnants.is_empty(),
+            "post-mkdir error must leave 0 remnants (dir + lease removed), found: {remnants:?}"
         );
     }
 }

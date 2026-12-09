@@ -7806,3 +7806,764 @@ fn p1_m16_revert_priority_ordering_and_preview_error_gate() {
         Err(LenrekError::Io(ref m)) if m == "simulated preview read error"
     ));
 }
+
+#[test]
+fn p2_h9a_actor_non_utf8_0000_cleanup_and_reaper_sibling() {
+    use lenrek::fs::{LEASE_CREATING_HEADER, lease_file_name};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    let cfg = r#"
+[law]
+collapse = "ask"
+ignore_names = ["ign_locked"]
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 10
+"#;
+    let (_tmp, ws, cache, home) = setup_ws(cfg);
+    fs::write(ws.join("a.txt"), "v1\n").unwrap();
+    let init = run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"));
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    // 1a. Confined Actor creates tracked 0000 subdir with non-UTF-8 `bad_\xff` and `dir_\xfe` in
+    //     BOTH shadow and `$TMPDIR`; shadow scan fails (`Permission denied`, exit 2) and
+    //     TempDirGuard cleans both trees leaving 0 remnants in `.lenrek/tmp` & `$XDG_RUNTIME_DIR/lenrek`.
+    let actor_script_fail = r#"
+d="$(printf 'dir_\376')"
+f="$(printf 'bad_\377')"
+i="$(printf 'inner_\374')"
+mkdir -p "locked/$d" "$TMPDIR/tlocked/$d"
+printf 'x\n' > "locked/$f"
+printf 'x\n' > "locked/$d/$i"
+printf 'x\n' > "$TMPDIR/tlocked/$f"
+printf 'x\n' > "$TMPDIR/tlocked/$d/$i"
+chmod 0000 "locked/$f" "locked/$d/$i" "locked/$d" locked "$TMPDIR/tlocked/$f" "$TMPDIR/tlocked/$d/$i" "$TMPDIR/tlocked/$d" "$TMPDIR/tlocked"
+"#;
+    let run_bad = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["run", "--trust-law", "--", "sh", "-c", actor_script_fail],
+        None,
+    );
+    assert_eq!(
+        run_bad.status.code(),
+        Some(2),
+        "expected exit 2 on 0000 shadow dir scan, stderr={}",
+        String::from_utf8_lossy(&run_bad.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&run_bad.stderr).contains("Permission denied"),
+        "stderr={}",
+        String::from_utf8_lossy(&run_bad.stderr)
+    );
+    let tmp_leftovers: Vec<_> = fs::read_dir(ws.join(".lenrek/tmp"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        tmp_leftovers.is_empty(),
+        ".lenrek/tmp leaked non-UTF-8 0000 entries: {tmp_leftovers:?}"
+    );
+    let xdg_leftovers: Vec<_> = fs::read_dir(cache.join("lenrek"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert!(
+        xdg_leftovers.is_empty(),
+        "$XDG_RUNTIME_DIR/lenrek leaked non-UTF-8 0000 entries: {xdg_leftovers:?}"
+    );
+
+    // 1b. Confined Actor creates ignored 0000 subdir with non-UTF-8 `bad_\xff` and `dir_\xfe`
+    //     in shadow + `$TMPDIR` while making a valid WorldStep edit -> `lenrek run` succeeds (`rc=0`)
+    //     and still leaves 0 remnants in `.lenrek/tmp` and `$XDG_RUNTIME_DIR/lenrek`.
+    let actor_script_ok = r#"
+d="$(printf 'dir_\376')"
+f="$(printf 'bad_\377')"
+i="$(printf 'inner_\374')"
+mkdir -p "ign_locked/$d" "$TMPDIR/tlocked/$d"
+printf 'x\n' > "ign_locked/$f"
+printf 'x\n' > "ign_locked/$d/$i"
+printf 'x\n' > "$TMPDIR/tlocked/$f"
+printf 'x\n' > "$TMPDIR/tlocked/$d/$i"
+chmod 0000 "ign_locked/$f" "ign_locked/$d/$i" "ign_locked/$d" ign_locked "$TMPDIR/tlocked/$f" "$TMPDIR/tlocked/$d/$i" "$TMPDIR/tlocked/$d" "$TMPDIR/tlocked"
+printf 'v1b\n' > a.txt
+"#;
+    let run_ign = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["run", "--trust-law", "--", "sh", "-c", actor_script_ok],
+        Some("y\n"),
+    );
+    assert_eq!(
+        run_ign.status.code(),
+        Some(0),
+        "run with ignored non-UTF-8 0000 dir failed: {}",
+        String::from_utf8_lossy(&run_ign.stderr)
+    );
+    assert_eq!(fs::read_dir(ws.join(".lenrek/tmp")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(cache.join("lenrek")).unwrap().count(), 0);
+
+    // 2. Dead leased `work-*` next to `.lenrek/tmp/\xff` is reaped during subsequent commit
+    //    without stalling or touching the stray non-UTF-8 sibling.
+    let tmp_root = ws.join(".lenrek/tmp");
+    let stray_raw = tmp_root.join(OsStr::from_bytes(b"\xff"));
+    fs::write(&stray_raw, "keep-stray\n").unwrap();
+
+    let dead_name = "work-1-777";
+    let dead_dir = tmp_root.join(dead_name);
+    let dead_sub = dead_dir.join(OsStr::from_bytes(b"dir_\xfe"));
+    fs::create_dir_all(&dead_sub).unwrap();
+    fs::write(dead_sub.join(OsStr::from_bytes(b"bad_\xff")), "dead\n").unwrap();
+    let dead_meta = fs::symlink_metadata(&dead_dir).unwrap();
+    fs::set_permissions(&dead_sub, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::set_permissions(&dead_dir, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(
+        tmp_root.join(lease_file_name(dead_name)),
+        format!(
+            "{LEASE_CREATING_HEADER}active {dead_name} {} {}\n",
+            dead_meta.dev(),
+            dead_meta.ino()
+        ),
+    )
+    .unwrap();
+
+    let run_ok = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "sh",
+            "-c",
+            "printf 'v2\\n' > a.txt",
+        ],
+        Some("y\n"),
+    );
+    assert_eq!(
+        run_ok.status.code(),
+        Some(0),
+        "run failed: {}",
+        String::from_utf8_lossy(&run_ok.stderr)
+    );
+    assert!(
+        !dead_dir.exists(),
+        "dead work-* next to non-UTF-8 sibling must be reaped"
+    );
+    assert!(!tmp_root.join(lease_file_name(dead_name)).exists());
+    assert_eq!(fs::read_to_string(&stray_raw).unwrap(), "keep-stray\n");
+    fs::remove_file(&stray_raw).unwrap();
+    assert_eq!(fs::read_dir(&tmp_root).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(cache.join("lenrek")).unwrap().count(), 0);
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}
+
+#[test]
+fn p2_h9b_actor_deep_0000_cleanup_and_tracked_over_path_max_under_ulimit_256() {
+    let run_ulimit_256 = |ws: &Path,
+                          cache: &Path,
+                          home: &Path,
+                          prog: &Path,
+                          args: &[&str],
+                          stdin_data: Option<&str>|
+     -> Output {
+        let mut cmd = Command::new("sh");
+        cmd.args(["-c", "ulimit -n 256 && exec \"$@\"", "sh"])
+            .arg(prog)
+            .args(args)
+            .current_dir(ws)
+            .env("XDG_RUNTIME_DIR", cache)
+            .env("XDG_CACHE_HOME", cache)
+            .env("HOME", home)
+            .stdin(if stdin_data.is_some() {
+                Stdio::piped()
+            } else {
+                Stdio::null()
+            })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("spawn under ulimit -n 256");
+        if let Some(data) = stdin_data
+            && let Some(mut sin) = child.stdin.take()
+        {
+            sin.write_all(data.as_bytes()).unwrap();
+        }
+        child.wait_with_output().expect("wait under ulimit -n 256")
+    };
+
+    // Part (a): Confined Actor creates 25 x 200 B (~5 KB) nested tree with 0000 leaf in BOTH
+    //           shadow and `$TMPDIR` -> 0 remnants in `.lenrek/tmp` and `$XDG_RUNTIME_DIR/lenrek`.
+    {
+        let cfg = r#"
+[law]
+collapse = "ask"
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 10
+"#;
+        let (_tmp, ws, cache, home) = setup_ws(cfg);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let pad = "x".repeat(196);
+        let deep_actor_script = format!(
+            r#"
+mk_deep() {{
+  base="$1"
+  (
+    cd "$base" || exit 1
+    i=0
+    while [ "$i" -lt 25 ]; do
+      d="s$(printf '%02d' "$i")_{pad}"
+      mkdir "$d" && cd "$d" || exit 1
+      i=$((i + 1))
+    done
+    printf 'deep-junk\n' > leaf.txt
+    chmod 0000 leaf.txt .
+  )
+}}
+mk_deep "." || exit 2
+mk_deep "$TMPDIR" || exit 2
+exit 1
+"#
+        );
+        let r = run_ulimit_256(
+            &ws,
+            &cache,
+            &home,
+            &bin(),
+            &["run", "--trust-law", "--", "sh", "-c", &deep_actor_script],
+            None,
+        );
+        assert_eq!(
+            r.status.code(),
+            Some(1),
+            "expected actor exit 1 rejection, stderr={}",
+            String::from_utf8_lossy(&r.stderr)
+        );
+        let tmp_rem: Vec<_> = fs::read_dir(ws.join(".lenrek/tmp"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            tmp_rem.is_empty(),
+            ".lenrek/tmp leaked >= 5 KB 0000 tree: {tmp_rem:?}"
+        );
+        let xdg_rem: Vec<_> = fs::read_dir(cache.join("lenrek"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            xdg_rem.is_empty(),
+            "$XDG_RUNTIME_DIR/lenrek leaked >= 5 KB 0000 tree: {xdg_rem:?}"
+        );
+    }
+
+    // Part (b): Tracked files with `rel_len = 3908 / abs_len >= 4155` AND `rel_len >= 5200`
+    //           across `init -> verify -> verify.py -> amend (heredoc TOML) -> revert`
+    //           all under `ulimit -n 256`, plus tamper detection in BOTH verifiers.
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws = root.join("p".repeat(120)).join("q".repeat(120)).join("ws");
+    let cache = root.join("cache");
+    let home = root.join("home");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&cache).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Build exact 3908-byte relative path whose absolute path exceeds 4155 bytes.
+    let mut mid_segs: Vec<String> = (0..19)
+        .map(|i| format!("m{i:02}_{}", "m".repeat(196)))
+        .collect();
+    mid_segs.push(format!("m19_{}", "m".repeat(77))); // 81 bytes -> 19*201 + 81 + 1 + 7 = 3908
+    let mid_rel = format!("{}/mid.txt", mid_segs.join("/"));
+    assert_eq!(mid_rel.len(), 3908);
+    let mid_abs_len = ws.as_os_str().len() + 1 + mid_rel.len();
+    assert!(
+        mid_abs_len >= 4155,
+        "expected abs_len >= 4155, got {mid_abs_len}"
+    );
+
+    // Build >= 5200-byte relative path (26 x 200 B segments + `deep.txt` = 5234 B).
+    let deep_segs: Vec<String> = (0..26)
+        .map(|i| format!("d{i:02}_{}", "d".repeat(196)))
+        .collect();
+    let deep_rel = format!("{}/deep.txt", deep_segs.join("/"));
+    assert!(deep_rel.len() >= 5200);
+
+    let mid_top = &mid_segs[0];
+    let deep_top = &deep_segs[0];
+    let cfg_v1 = format!(
+        "[law]\ncollapse = \"ask\"\nprotect = [{mid_top:?}, {deep_top:?}]\n\n\
+         [[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n"
+    );
+    let cfg_v2 = format!(
+        "[law]\ntimeout_secs = 60\ncollapse = \"ask\"\nprotect = [{mid_top:?}, {deep_top:?}]\n\n\
+         [[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n"
+    );
+    fs::write(ws.join("lenrek.toml"), &cfg_v1).unwrap();
+
+    // Populate both deep tracked files via SafeDir (O(1)-FD, PATH_MAX-free).
+    {
+        let ws_safe = SafeDir::open_root(&ws).unwrap();
+        let (p_mid, l_mid) = ws_safe.open_parent_create(&mid_rel).unwrap();
+        write_atomic_fsync(&p_mid, &l_mid, b"mid-v1\n", 0o644).unwrap();
+        let (p_deep, l_deep) = ws_safe.open_parent_create(&deep_rel).unwrap();
+        write_atomic_fsync(&p_deep, &l_deep, b"deep-v1\n", 0o644).unwrap();
+    }
+
+    let py_bin = Path::new("python3");
+    let vpy = verify_py();
+    let vpy_s = vpy.to_str().unwrap();
+
+    // 1. `lenrek init` under ulimit -n 256.
+    let r_init = run_ulimit_256(&ws, &cache, &home, &bin(), &["init"], Some("y\n"));
+    assert_eq!(
+        r_init.status.code(),
+        Some(0),
+        "init failed: {}",
+        String::from_utf8_lossy(&r_init.stderr)
+    );
+
+    // 2. `lenrek verify` and `python3 verify.py .` under ulimit -n 256.
+    let r_ver1 = run_ulimit_256(&ws, &cache, &home, &bin(), &["verify"], None);
+    assert_eq!(
+        r_ver1.status.code(),
+        Some(0),
+        "verify1 failed: {}",
+        String::from_utf8_lossy(&r_ver1.stderr)
+    );
+    let r_py1 = run_ulimit_256(&ws, &cache, &home, py_bin, &[vpy_s, "."], None);
+    assert_eq!(
+        r_py1.status.code(),
+        Some(0),
+        "verify.py1 failed: {}",
+        String::from_utf8_lossy(&r_py1.stderr)
+    );
+
+    // 3. `lenrek amend` with heredoc TOML AND editing the >= 5200 B protected file under ulimit -n 256.
+    let cd_deep_steps = deep_segs
+        .iter()
+        .map(|s| format!("cd '{s}' || exit 1"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let amend_script = format!(
+        "cat <<'LENREK_H9B_EOF' > lenrek.toml\n{cfg_v2}LENREK_H9B_EOF\n(\n{cd_deep_steps}\nprintf 'deep-v2\\n' > deep.txt\n)\n"
+    );
+    let r_amend = run_ulimit_256(
+        &ws,
+        &cache,
+        &home,
+        &bin(),
+        &["amend", "--", "sh", "-c", &amend_script],
+        Some("y\n"),
+    );
+    assert_eq!(
+        r_amend.status.code(),
+        Some(0),
+        "amend failed: {}",
+        String::from_utf8_lossy(&r_amend.stderr)
+    );
+    assert_eq!(
+        SafeDir::open_root(&ws)
+            .unwrap()
+            .read_file_bytes(&deep_rel)
+            .unwrap(),
+        b"deep-v2\n"
+    );
+
+    let r_ver2 = run_ulimit_256(&ws, &cache, &home, &bin(), &["verify"], None);
+    assert_eq!(
+        r_ver2.status.code(),
+        Some(0),
+        "verify2 failed: {}",
+        String::from_utf8_lossy(&r_ver2.stderr)
+    );
+    let r_py2 = run_ulimit_256(&ws, &cache, &home, py_bin, &[vpy_s, "."], None);
+    assert_eq!(
+        r_py2.status.code(),
+        Some(0),
+        "verify.py2 failed: {}",
+        String::from_utf8_lossy(&r_py2.stderr)
+    );
+
+    // 4. `lenrek revert` under ulimit -n 256 restores `deep-v1\n` and `cfg_v1`.
+    let r_rev = run_ulimit_256(&ws, &cache, &home, &bin(), &["revert"], Some("y\n"));
+    assert_eq!(
+        r_rev.status.code(),
+        Some(0),
+        "revert failed: {}",
+        String::from_utf8_lossy(&r_rev.stderr)
+    );
+    assert_eq!(
+        SafeDir::open_root(&ws)
+            .unwrap()
+            .read_file_bytes(&deep_rel)
+            .unwrap(),
+        b"deep-v1\n"
+    );
+    assert_eq!(
+        run_ulimit_256(&ws, &cache, &home, &bin(), &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(
+        run_ulimit_256(&ws, &cache, &home, py_bin, &[vpy_s, "."], None)
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 5. Tampering the >= 5200 B file is caught (`rc=1`) by BOTH `lenrek verify` and `verify.py`.
+    {
+        let ws_safe = SafeDir::open_root(&ws).unwrap();
+        let (p_deep, l_deep) = ws_safe.open_parent(&deep_rel).unwrap();
+        write_atomic_fsync(&p_deep, &l_deep, b"deep-TAMPERED\n", 0o644).unwrap();
+    }
+    let r_tamp_rs = run_ulimit_256(&ws, &cache, &home, &bin(), &["verify"], None);
+    assert_eq!(
+        r_tamp_rs.status.code(),
+        Some(1),
+        "lenrek verify must catch >= 5200 B tamper, stderr={}",
+        String::from_utf8_lossy(&r_tamp_rs.stderr)
+    );
+    let r_tamp_py = run_ulimit_256(&ws, &cache, &home, py_bin, &[vpy_s, "."], None);
+    assert_eq!(
+        r_tamp_py.status.code(),
+        Some(1),
+        "verify.py must catch >= 5200 B tamper, stderr={}",
+        String::from_utf8_lossy(&r_tamp_py.stderr)
+    );
+    assert_eq!(fs::read_dir(ws.join(".lenrek/tmp")).unwrap().count(), 0);
+    assert_eq!(fs::read_dir(cache.join("lenrek")).unwrap().count(), 0);
+}
+
+#[test]
+fn p2_m6_stage_reaper_preserves_same_fs_bind_mount_and_non_matching() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::symlink;
+
+    if std::env::var_os("LENREK_TEST_M6_MOUNTNS").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new("unshare")
+            .args([
+                "-Urm",
+                "--",
+                exe.to_str().unwrap(),
+                "--exact",
+                "p2_m6_stage_reaper_preserves_same_fs_bind_mount_and_non_matching",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("LENREK_TEST_M6_MOUNTNS", "1")
+            .output()
+            .expect("unshare -Urm failed");
+        assert!(
+            out.status.success(),
+            "M6 mountns subtest failed (rc={:?}):\nstdout:\n{}\nstderr:\n{}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        return;
+    }
+
+    let cfg = r#"
+[law]
+collapse = "ask"
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 10
+"#;
+    let (tmp, ws, cache, home) = setup_ws(cfg);
+    fs::write(ws.join("a.txt"), "v1\n").unwrap();
+    let init = run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"));
+    assert_eq!(
+        init.status.code(),
+        Some(0),
+        "init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+
+    let outside_file = tmp.path().join("outside_canary.txt");
+    fs::write(&outside_file, "OUTSIDE_FILE_CANARY\n").unwrap();
+
+    let outside_bind = tmp.path().join("outside_bind_dir");
+    fs::create_dir(&outside_bind).unwrap();
+    let bind_canary = outside_bind.join("precious.txt");
+    fs::write(&bind_canary, "BIND_DIR_CANARY\n").unwrap();
+    fs::set_permissions(&outside_bind, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let tmp_root = ws.join(".lenrek/tmp");
+    // 1. Seed `.lenrek/tmp` with strict PID-1 orphans, real same-FS bind mount at `stage-1-2/`,
+    //    `stage-foo/` dir, `stage-1`, `stage-1-2-3`, and non-UTF-8 `b"\xff"`.
+    let stage_foo = tmp_root.join("stage-foo");
+    fs::create_dir(&stage_foo).unwrap();
+    fs::write(stage_foo.join("keep.txt"), "keep-foo-dir\n").unwrap();
+    let stage_1 = tmp_root.join("stage-1");
+    fs::write(&stage_1, "keep-stage-1\n").unwrap();
+    let stage_123 = tmp_root.join("stage-1-2-3");
+    fs::write(&stage_123, "keep-stage-123\n").unwrap();
+    let stage_raw = tmp_root.join(OsStr::from_bytes(b"\xff"));
+    fs::write(&stage_raw, "keep-raw\n").unwrap();
+    let stage_pid1_file = tmp_root.join("stage-1-1");
+    fs::write(&stage_pid1_file, "reap-pid1-file\n").unwrap();
+    let stage_pid1_sym = tmp_root.join("stage-1-9");
+    symlink(&outside_file, &stage_pid1_sym).unwrap();
+
+    let stage_bind = tmp_root.join("stage-1-2");
+    fs::create_dir(&stage_bind).unwrap();
+    assert!(
+        Command::new("mount")
+            .args(["--bind"])
+            .arg(&outside_bind)
+            .arg(&stage_bind)
+            .status()
+            .unwrap()
+            .success(),
+        "mount --bind failed"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&tmp_root).unwrap().dev(),
+        fs::symlink_metadata(&stage_bind).unwrap().dev(),
+        "test requires same-filesystem bind mount"
+    );
+
+    // Run a committing WorldStep (`LOCK_EX` triggers `reap_dead_tmp_dirs` -> `reap_stage_files_in`).
+    let run1 = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "sh",
+            "-c",
+            "printf 'v2\\n' > a.txt",
+        ],
+        Some("y\n"),
+    );
+    assert_eq!(
+        run1.status.code(),
+        Some(0),
+        "run1 failed: {}",
+        String::from_utf8_lossy(&run1.stderr)
+    );
+
+    // Reaped:
+    assert!(!stage_pid1_file.exists(), "stage-1-1 must be reaped");
+    assert!(
+        fs::symlink_metadata(&stage_pid1_sym).is_err(),
+        "stage-1-9 must be reaped"
+    );
+    assert_eq!(
+        fs::read_to_string(&outside_file).unwrap(),
+        "OUTSIDE_FILE_CANARY\n"
+    );
+
+    // Preserved 100% untouched:
+    assert!(stage_foo.is_dir());
+    assert_eq!(
+        fs::read_to_string(stage_foo.join("keep.txt")).unwrap(),
+        "keep-foo-dir\n"
+    );
+    assert_eq!(fs::read_to_string(&stage_1).unwrap(), "keep-stage-1\n");
+    assert_eq!(fs::read_to_string(&stage_123).unwrap(), "keep-stage-123\n");
+    assert_eq!(fs::read_to_string(&stage_raw).unwrap(), "keep-raw\n");
+    assert!(stage_bind.is_dir());
+    assert_eq!(
+        fs::symlink_metadata(&outside_bind).unwrap().mode() & 0o777,
+        0o500,
+        "bind mount outside target permissions were altered!"
+    );
+    assert_eq!(
+        fs::read_to_string(&bind_canary).unwrap(),
+        "BIND_DIR_CANARY\n"
+    );
+
+    // 2. Replace `stage-foo/` dir with `stage-foo` regular file + re-seed `stage-1-1` & `stage-1-9`
+    //    so BOTH `stage-foo/` (dir) and `stage-foo` (file) are verified untouched.
+    fs::remove_dir_all(&stage_foo).unwrap();
+    fs::write(&stage_foo, "keep-foo-file\n").unwrap();
+    fs::write(&stage_pid1_file, "reap-again\n").unwrap();
+    symlink(&outside_file, &stage_pid1_sym).unwrap();
+
+    let run2 = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "sh",
+            "-c",
+            "printf 'v3\\n' > a.txt",
+        ],
+        Some("y\n"),
+    );
+    assert_eq!(
+        run2.status.code(),
+        Some(0),
+        "run2 failed: {}",
+        String::from_utf8_lossy(&run2.stderr)
+    );
+    assert!(!stage_pid1_file.exists());
+    assert!(fs::symlink_metadata(&stage_pid1_sym).is_err());
+    assert_eq!(fs::read_to_string(&stage_foo).unwrap(), "keep-foo-file\n");
+    assert_eq!(
+        fs::read_to_string(&outside_file).unwrap(),
+        "OUTSIDE_FILE_CANARY\n"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&outside_bind).unwrap().mode() & 0o777,
+        0o500
+    );
+    assert_eq!(
+        fs::read_to_string(&bind_canary).unwrap(),
+        "BIND_DIR_CANARY\n"
+    );
+
+    // Cleanup mount & permissions so TempDir drops cleanly.
+    assert!(
+        Command::new("umount")
+            .arg(&stage_bind)
+            .status()
+            .unwrap()
+            .success()
+    );
+    fs::set_permissions(&outside_bind, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["verify"], None)
+            .status
+            .code(),
+        Some(0)
+    );
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}
+
+#[test]
+fn p2_l8_external_base_env_fail_closed_without_creating_dirs_in_ws() {
+    use std::os::unix::fs::symlink;
+
+    let cfg = r#"
+[law]
+collapse = "ask"
+
+[[invariant]]
+name = "ok"
+cmd = ["true"]
+weight = 10
+"#;
+    let (tmp, ws, cache, home) = setup_ws(cfg);
+    fs::write(ws.join("a.txt"), "v1\n").unwrap();
+    let ws_link = tmp.path().join("ws_link");
+    symlink(&ws, &ws_link).unwrap();
+
+    let ws_sub = ws.join("sub").to_str().unwrap().to_string();
+    let ws_link_s = ws_link.to_str().unwrap().to_string();
+    let ws_link_sub = ws_link.join("sub").to_str().unwrap().to_string();
+
+    let cases: &[(&str, &str)] = &[
+        (&ws_sub, "external sandbox base overlaps workspace"),
+        (&ws_link_s, "external sandbox base overlaps workspace"),
+        (&ws_link_sub, "external sandbox base overlaps workspace"),
+        ("rel_tmp", "external sandbox base must be an absolute path"),
+        (
+            "/tmp/../bad",
+            "external sandbox base must not contain `..` segments",
+        ),
+    ];
+
+    // Test via `XDG_RUNTIME_DIR` (and again via `XDG_CACHE_HOME` with empty `XDG_RUNTIME_DIR`).
+    for (xdg_val, expected_err) in cases {
+        let out_rt = run_lenrek_with_env(
+            &ws,
+            &cache,
+            &home,
+            &[("XDG_RUNTIME_DIR", xdg_val)],
+            &["status", "--trust-law"],
+            None,
+        );
+        assert_eq!(
+            out_rt.status.code(),
+            Some(2),
+            "XDG_RUNTIME_DIR={xdg_val} expected exit 2, stderr={}",
+            String::from_utf8_lossy(&out_rt.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_rt.stderr).trim(),
+            *expected_err,
+            "XDG_RUNTIME_DIR={xdg_val} stderr mismatch"
+        );
+
+        let out_cache = run_lenrek_with_env(
+            &ws,
+            &cache,
+            &home,
+            &[("XDG_RUNTIME_DIR", ""), ("XDG_CACHE_HOME", xdg_val)],
+            &["status", "--trust-law"],
+            None,
+        );
+        assert_eq!(
+            out_cache.status.code(),
+            Some(2),
+            "XDG_CACHE_HOME={xdg_val} expected exit 2, stderr={}",
+            String::from_utf8_lossy(&out_cache.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out_cache.stderr).trim(),
+            *expected_err,
+            "XDG_CACHE_HOME={xdg_val} stderr mismatch"
+        );
+
+        // Zero directories created in live workspace `W`!
+        assert!(!ws.join("sub").exists(), "<ws>/sub must not be created");
+        assert!(
+            !ws.join("lenrek").exists(),
+            "<ws>/lenrek must not be created"
+        );
+        assert!(
+            !ws.join("rel_tmp").exists(),
+            "<ws>/rel_tmp must not be created"
+        );
+        assert!(!ws.join(".lenrek").exists(), ".lenrek must not be created");
+    }
+
+    // Confirm only original files (`a.txt` and `lenrek.toml`) exist in live `W`.
+    let mut entries: Vec<String> = fs::read_dir(&ws)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    entries.sort();
+    assert_eq!(entries, vec!["a.txt", "lenrek.toml"]);
+}

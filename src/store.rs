@@ -1,7 +1,7 @@
 use crate::fs::{
     SafeDir, UnignoredPutMode, apply_delta_disk, fsync_dir_fd, lock_exclusive,
     lock_shared_existing, preflight_delta_disk, read_dir_names, reap_dead_leased_dirs_in,
-    store_blob_streaming, write_atomic_fsync,
+    reap_stage_files_in, store_blob_streaming, write_atomic_fsync,
 };
 use crate::kernel::{
     AdmittedStep, CONFIG_FILE, Delta, DeltaEntry, Entry, LawConfig, LawSpec, LenrekError,
@@ -13,7 +13,7 @@ use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, unlinkat};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -558,31 +558,9 @@ fn reap_dead_tmp_dirs(ws_path: &Path, tmp_dir: &SafeDir) {
     // Reap crashed flock-leased `work-*`/`tmp-*` directories in `.lenrek/tmp` and verified external base.
     reap_dead_leased_dirs_in(&tmp_dir.fd);
     crate::sandbox::reap_external_base_if_exists(ws_path);
-
-    // Keep existing `stage-*` reaping unchanged (handled separately).
-    let self_pid = std::process::id().to_string();
-    let stage_root = ws_path.join(STORE_DIR).join("tmp");
-    if let Ok(rd) = std::fs::read_dir(stage_root) {
-        for e in rd.flatten() {
-            if let Some(name) = e.file_name().to_str()
-                && let Some(pid_s) = name
-                    .strip_prefix("stage-")
-                    .and_then(|r| r.split('-').next())
-                && pid_s != self_pid
-                && matches!(
-                    std::fs::symlink_metadata(PathBuf::from("/proc").join(pid_s)),
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound
-                )
-            {
-                let p = e.path();
-                if matches!(std::fs::symlink_metadata(&p), Ok(m) if m.is_dir()) {
-                    let _ = std::fs::remove_dir_all(&p);
-                } else {
-                    let _ = std::fs::remove_file(&p);
-                }
-            }
-        }
-    }
+    // Caller holds exclusive `.lenrek/LOCK` (`LOCK_EX`), so no concurrent commit can own any
+    // `stage-<pid>-<seq>` regular file or symlink in `.lenrek/tmp`.
+    reap_stage_files_in(tmp_dir);
 }
 
 pub fn commit_admitted(
@@ -840,6 +818,7 @@ mod tests {
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
+    use std::path::PathBuf;
     use tempfile::TempDir;
 
     const TEST_TOML: &str = "[law]\nignore_names = [\"ign.txt\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
@@ -1254,51 +1233,189 @@ mod tests {
 
     #[test]
     fn t3_stage_name_collision_picks_free_name_and_preserves_existing() {
-        let (tmp, ws, head_v1) = init_ws_genesis();
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+
         let pid = std::process::id();
-        let tmp_root = ws.join(".lenrek/tmp");
-        let occupy_range = |start: u64, count: u64| {
-            for s in start..(start + count) {
-                let p = tmp_root.join(format!("stage-{pid}-{s}"));
-                match s % 4 {
-                    0 => fs::write(&p, "preexisting-file").unwrap(),
-                    1 => std::os::unix::fs::symlink("a.txt", &p).unwrap(),
-                    2 => std::os::unix::fs::symlink("/nonexistent/preexisting", &p).unwrap(),
-                    _ => {
-                        fs::create_dir(&p).unwrap();
-                        fs::write(p.join("sentinel.txt"), "keep-dir").unwrap();
+
+        // Part A: Direct `apply_delta_disk` collision coverage across all 4 entry types
+        // (regular file, live symlink, dangling symlink, directory) — all 256 preserved intact.
+        {
+            let tmp_direct = TempDir::new().unwrap();
+            let ws_d = tmp_direct.path().join("ws");
+            let cas_d = tmp_direct.path().join("cas");
+            let stage_d = tmp_direct.path().join("stage");
+            fs::create_dir_all(&ws_d).unwrap();
+            fs::create_dir_all(&cas_d).unwrap();
+            fs::create_dir_all(&stage_d).unwrap();
+            let payload = b"#!/bin/sh\necho direct\n";
+            let sha = hash_blob(payload);
+            fs::write(cas_d.join(&sha), payload).unwrap();
+
+            let occupy_all4 = |start: u64, count: u64| {
+                for s in start..(start + count) {
+                    let p = stage_d.join(format!("stage-{pid}-{s}"));
+                    match s % 4 {
+                        0 => fs::write(&p, "preexisting-file").unwrap(),
+                        1 => std::os::unix::fs::symlink("a.txt", &p).unwrap(),
+                        2 => std::os::unix::fs::symlink("/nonexistent/preexisting", &p).unwrap(),
+                        _ => {
+                            fs::create_dir(&p).unwrap();
+                            fs::write(p.join("sentinel.txt"), "keep-dir").unwrap();
+                        }
                     }
                 }
+            };
+            let assert_all4_intact = |start: u64, count: u64| {
+                for s in start..(start + count) {
+                    let p = stage_d.join(format!("stage-{pid}-{s}"));
+                    let meta = fs::symlink_metadata(&p).unwrap();
+                    match s % 4 {
+                        0 => {
+                            assert!(meta.file_type().is_file());
+                            assert_eq!(fs::read_to_string(&p).unwrap(), "preexisting-file");
+                        }
+                        1 => {
+                            assert!(meta.file_type().is_symlink());
+                            assert_eq!(fs::read_link(&p).unwrap(), Path::new("a.txt"));
+                        }
+                        2 => {
+                            assert!(meta.file_type().is_symlink());
+                            assert_eq!(
+                                fs::read_link(&p).unwrap(),
+                                Path::new("/nonexistent/preexisting")
+                            );
+                        }
+                        _ => {
+                            assert!(meta.file_type().is_dir());
+                            assert_eq!(
+                                fs::read_to_string(p.join("sentinel.txt")).unwrap(),
+                                "keep-dir"
+                            );
+                        }
+                    }
+                }
+            };
+
+            let ws_safe = SafeDir::open_root(&ws_d).unwrap();
+            let cas_safe = SafeDir::open_root(&cas_d).unwrap();
+            let stage_safe = SafeDir::open_root(&stage_d).unwrap();
+
+            // Direct regular-file delta collision across 256 all-4-type slots.
+            let seq_f = crate::fs::peek_tmp_seq();
+            occupy_all4(seq_f, 256);
+            apply_delta_disk(
+                &ws_safe,
+                &cas_safe,
+                &stage_safe,
+                &[DeltaEntry {
+                    path: "direct.sh".into(),
+                    old: None,
+                    new: Some(Entry::File {
+                        sha256: sha,
+                        exec: true,
+                    }),
+                }],
+                None,
+                None,
+                UnignoredPutMode::RequireExistingMatch,
+            )
+            .unwrap();
+            assert!(crate::fs::peek_tmp_seq() > seq_f + 256);
+            assert_eq!(
+                fs::read_to_string(ws_d.join("direct.sh")).unwrap(),
+                "#!/bin/sh\necho direct\n"
+            );
+            assert_eq!(
+                fs::symlink_metadata(ws_d.join("direct.sh"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o755
+            );
+            assert_eq!(fs::read_dir(&stage_d).unwrap().count(), 256);
+            assert_all4_intact(seq_f, 256);
+
+            // Direct symlink delta collision across a fresh 256 all-4-type block.
+            let seq_s = crate::fs::peek_tmp_seq();
+            occupy_all4(seq_s, 256);
+            apply_delta_disk(
+                &ws_safe,
+                &cas_safe,
+                &stage_safe,
+                &[DeltaEntry {
+                    path: "direct_link".into(),
+                    old: None,
+                    new: Some(Entry::Symlink {
+                        target: "direct.sh".into(),
+                    }),
+                }],
+                None,
+                None,
+                UnignoredPutMode::RequireExistingMatch,
+            )
+            .unwrap();
+            assert!(crate::fs::peek_tmp_seq() > seq_s + 256);
+            assert_eq!(
+                fs::read_link(ws_d.join("direct_link")).unwrap(),
+                Path::new("direct.sh")
+            );
+            assert_eq!(fs::read_dir(&stage_d).unwrap().count(), 512);
+            assert_all4_intact(seq_f, 256);
+            assert_all4_intact(seq_s, 256);
+        }
+
+        // Part B: End-to-end `commit_admitted` with `LOCK_EX` reaper:
+        // (a) reaps orphan `stage-1-1` (PID 1 reuse) and `stage-<self_pid>-<s>` regular files +
+        //     live/dangling symlinks without touching symlink targets,
+        // (b) NEVER removes `stage-<self_pid>-<s>` directories (forcing collision dodging in both
+        //     `stage_create_file` and `stage_create_symlink`), `stage-foo/` (dir & file),
+        //     `stage-1`, `stage-1-2-3`, or non-UTF-8 files.
+        let (tmp, ws, head_v1) = init_ws_genesis();
+        let tmp_root = ws.join(".lenrek/tmp");
+        let outside_canary = tmp.path().join("outside_canary.txt");
+        fs::write(&outside_canary, "canary-untouched\n").unwrap();
+
+        let seed_non_matching = || {
+            fs::write(tmp_root.join("stage-1"), "keep-stage-1").unwrap();
+            fs::write(tmp_root.join("stage-1-2-3"), "keep-stage-123").unwrap();
+            fs::write(tmp_root.join(OsStr::from_bytes(b"stage-\xff")), "keep-raw").unwrap();
+        };
+        let assert_non_matching_intact = || {
+            assert_eq!(
+                fs::read_to_string(tmp_root.join("stage-1")).unwrap(),
+                "keep-stage-1"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp_root.join("stage-1-2-3")).unwrap(),
+                "keep-stage-123"
+            );
+            assert_eq!(
+                fs::read_to_string(tmp_root.join(OsStr::from_bytes(b"stage-\xff"))).unwrap(),
+                "keep-raw"
+            );
+            assert_eq!(
+                fs::read_to_string(&outside_canary).unwrap(),
+                "canary-untouched\n"
+            );
+        };
+        let occupy_dirs = |start: u64, count: u64| {
+            for s in start..(start + count) {
+                let p = tmp_root.join(format!("stage-{pid}-{s}"));
+                fs::create_dir(&p).unwrap();
+                fs::write(p.join("sentinel.txt"), "keep-dir").unwrap();
             }
         };
-        let assert_range_intact = |start: u64, count: u64| {
+        let assert_dirs_intact = |start: u64, count: u64| {
             for s in start..(start + count) {
                 let p = tmp_root.join(format!("stage-{pid}-{s}"));
                 let meta = fs::symlink_metadata(&p).unwrap();
-                match s % 4 {
-                    0 => {
-                        assert!(meta.file_type().is_file());
-                        assert_eq!(fs::read_to_string(&p).unwrap(), "preexisting-file");
-                    }
-                    1 => {
-                        assert!(meta.file_type().is_symlink());
-                        assert_eq!(fs::read_link(&p).unwrap(), Path::new("a.txt"));
-                    }
-                    2 => {
-                        assert!(meta.file_type().is_symlink());
-                        assert_eq!(
-                            fs::read_link(&p).unwrap(),
-                            Path::new("/nonexistent/preexisting")
-                        );
-                    }
-                    _ => {
-                        assert!(meta.file_type().is_dir());
-                        assert_eq!(
-                            fs::read_to_string(p.join("sentinel.txt")).unwrap(),
-                            "keep-dir"
-                        );
-                    }
-                }
+                assert!(meta.file_type().is_dir());
+                assert_eq!(
+                    fs::read_to_string(p.join("sentinel.txt")).unwrap(),
+                    "keep-dir"
+                );
             }
         };
         let assert_wal_order = |log: &[String]| {
@@ -1321,7 +1438,11 @@ mod tests {
             assert!(pos_wal < pos_rename && pos_rename < pos_head && pos_head < pos_unlink);
         };
 
-        // Phase 1: Regular-file-only commit colliding on stage-* entries.
+        seed_non_matching();
+        fs::create_dir(tmp_root.join("stage-foo")).unwrap();
+        fs::write(tmp_root.join("stage-foo/sentinel.txt"), "keep-foo-dir").unwrap();
+
+        // Phase 1: Regular-file commit. Seed orphan PID-1 + self-PID files/symlinks + 64 colliding dirs.
         let cand_file = tmp.path().join("cand_file");
         copy_tree_raw(&ws, &cand_file);
         let _ = fs::remove_dir_all(cand_file.join(".lenrek"));
@@ -1350,7 +1471,15 @@ mod tests {
         let cand_file_safe = SafeDir::open_root(&cand_file).unwrap();
 
         let seq_file_start = crate::fs::peek_tmp_seq();
-        occupy_range(seq_file_start, 256);
+        occupy_dirs(seq_file_start, 64);
+        let orphan_pid1 = tmp_root.join("stage-1-1");
+        let orphan_self_reg = tmp_root.join(format!("stage-{pid}-{}", seq_file_start + 1000));
+        let orphan_self_live_sym = tmp_root.join(format!("stage-{pid}-{}", seq_file_start + 1001));
+        let orphan_self_dang_sym = tmp_root.join(format!("stage-{pid}-{}", seq_file_start + 1002));
+        fs::write(&orphan_pid1, "stale-pid1").unwrap();
+        fs::write(&orphan_self_reg, "stale-self-reg").unwrap();
+        std::os::unix::fs::symlink(&outside_canary, &orphan_self_live_sym).unwrap();
+        std::os::unix::fs::symlink("/nonexistent/dangling", &orphan_self_dang_sym).unwrap();
 
         let guard1 = fsync_fault::arm("__none__", 0);
         commit_admitted(
@@ -1367,8 +1496,12 @@ mod tests {
         let log1 = fsync_fault::take_log();
         drop(guard1);
 
-        assert!(crate::fs::peek_tmp_seq() > seq_file_start + 256);
+        assert!(crate::fs::peek_tmp_seq() > seq_file_start + 64);
         assert!(!ws.join(".lenrek/WAL").exists());
+        assert!(!orphan_pid1.exists(), "PID-1 stage file must be reaped");
+        assert!(!orphan_self_reg.exists());
+        assert!(fs::symlink_metadata(&orphan_self_live_sym).is_err());
+        assert!(fs::symlink_metadata(&orphan_self_dang_sym).is_err());
         assert_eq!(
             fs::read_to_string(ws.join("bin.sh")).unwrap(),
             "#!/bin/sh\necho ok\n"
@@ -1381,8 +1514,12 @@ mod tests {
                 & 0o777,
             0o755
         );
-        assert_eq!(fs::read_dir(&tmp_root).unwrap().count(), 256);
-        assert_range_intact(seq_file_start, 256);
+        assert_dirs_intact(seq_file_start, 64);
+        assert_eq!(
+            fs::read_to_string(tmp_root.join("stage-foo/sentinel.txt")).unwrap(),
+            "keep-foo-dir"
+        );
+        assert_non_matching_intact();
         assert_wal_order(&log1);
         assert_eq!(
             load_verified_baseline(&ws)
@@ -1394,7 +1531,11 @@ mod tests {
             head_v2
         );
 
-        // Phase 2: Symlink-only commit directly colliding on a fresh stage-* block.
+        // Phase 2: Symlink commit. Replace `stage-foo/` dir with `stage-foo` regular file to cover
+        // both dir and file variants, seed fresh colliding dirs + orphan symlinks.
+        fs::remove_dir_all(tmp_root.join("stage-foo")).unwrap();
+        fs::write(tmp_root.join("stage-foo"), "keep-foo-file").unwrap();
+
         let cand_sym = tmp.path().join("cand_sym");
         copy_tree_raw(&ws, &cand_sym);
         let _ = fs::remove_dir_all(cand_sym.join(".lenrek"));
@@ -1426,7 +1567,9 @@ mod tests {
         let cand_sym_safe = SafeDir::open_root(&cand_sym).unwrap();
 
         let seq_sym_start = crate::fs::peek_tmp_seq();
-        occupy_range(seq_sym_start, 256);
+        occupy_dirs(seq_sym_start, 64);
+        let orphan_pid1_sym = tmp_root.join("stage-1-9");
+        std::os::unix::fs::symlink(&outside_canary, &orphan_pid1_sym).unwrap();
 
         let guard2 = fsync_fault::arm("__none__", 0);
         commit_admitted(
@@ -1443,8 +1586,9 @@ mod tests {
         let log2 = fsync_fault::take_log();
         drop(guard2);
 
-        assert!(crate::fs::peek_tmp_seq() > seq_sym_start + 256);
+        assert!(crate::fs::peek_tmp_seq() > seq_sym_start + 64);
         assert!(!ws.join(".lenrek/WAL").exists());
+        assert!(fs::symlink_metadata(&orphan_pid1_sym).is_err());
         let link_meta = fs::symlink_metadata(ws.join("link_a")).unwrap();
         assert!(link_meta.file_type().is_symlink());
         assert_eq!(
@@ -1452,9 +1596,13 @@ mod tests {
             Path::new("a.txt")
         );
         assert_eq!(fs::read_to_string(ws.join("ign.txt")).unwrap(), "keep\n");
-        assert_eq!(fs::read_dir(&tmp_root).unwrap().count(), 512);
-        assert_range_intact(seq_file_start, 256);
-        assert_range_intact(seq_sym_start, 256);
+        assert_dirs_intact(seq_file_start, 64);
+        assert_dirs_intact(seq_sym_start, 64);
+        assert_eq!(
+            fs::read_to_string(tmp_root.join("stage-foo")).unwrap(),
+            "keep-foo-file"
+        );
+        assert_non_matching_intact();
         assert_wal_order(&log2);
         assert_eq!(
             load_verified_baseline(&ws)

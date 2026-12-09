@@ -92,6 +92,13 @@ def hash_blob_file(path: pathlib.Path) -> str:
     return h.hexdigest()
 
 
+def hash_blob_fd(fd: int) -> str:
+    h = hashlib.sha256(b"lenrek:blob:v1\0")
+    while chunk := os.read(fd, BUF_SIZE):
+        h.update(chunk)
+    return h.hexdigest()
+
+
 def hash_map(domain: bytes, m: dict[str, dict]) -> str:
     items = sorted(m.items(), key=lambda kv: kv[0].encode("utf-8"))
     return h256(domain + struct.pack(">Q", len(items)) + b"".join(enc_str(norm_rel(k)) + enc_opt_e(v) for k, v in items))
@@ -263,44 +270,97 @@ def verify_energy(spec: dict, m: dict) -> None:
         fail(f"energy mismatch: expected {expected}, got {m['energy']}")
 
 
+def open_dir_segments(root_fd: int, segs: list[str], root_dev: int) -> int:
+    dir_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    if not segs:
+        fd = os.open(".", dir_flags, dir_fd=root_fd)
+        try:
+            if os.fstat(fd).st_dev != root_dev:
+                fail("cross-device root directory")
+            return fd
+        except BaseException:
+            os.close(fd)
+            raise
+    step_flags = dir_flags | os.O_NOFOLLOW
+    cur: int | None = None
+    try:
+        for seg in segs:
+            if seg in ("", ".", "..") or "/" in seg or "\0" in seg:
+                fail(f"invalid path segment `{seg}`")
+            nxt = os.open(seg, step_flags, dir_fd=root_fd if cur is None else cur)
+            if cur is not None:
+                os.close(cur)
+            cur = nxt
+            if os.fstat(cur).st_dev != root_dev:
+                fail(f"cross-device dir `{'/'.join(segs)}`")
+        assert cur is not None
+        return cur
+    except BaseException:
+        if cur is not None:
+            os.close(cur)
+        raise
+
+
 def scan_live_disk(ws: pathlib.Path, law: dict) -> dict[str, dict]:
-    root_dev = os.lstat(ws).st_dev
-    out: dict[str, dict] = {}
-    stack = [""]
-    while stack:
-        prefix = stack.pop()
-        dir_path = ws if not prefix else ws / prefix
-        subdirs = []
-        with os.scandir(dir_path) as it:
-            for entry in it:
-                try:
-                    entry.name.encode("utf-8", "strict")
-                except UnicodeEncodeError:
-                    fail(f"non-UTF-8 filename in `{prefix or '.'}`")
-                rel = entry.name if not prefix else f"{prefix}/{entry.name}"
-                if is_ignored(law, rel):
-                    continue
-                norm_rel(rel)
-                st = os.lstat(entry.path)
-                if stat.S_ISLNK(st.st_mode):
-                    if rel == "lenrek.toml":
-                        fail("live lenrek.toml cannot be symlink")
-                    tgt = os.readlink(entry.path)
+    root_fd = os.open(ws, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        root_dev = os.fstat(root_fd).st_dev
+        out: dict[str, dict] = {}
+        stack: list[list[str]] = [[]]
+        while stack:
+            segs = stack.pop()
+            prefix = "/".join(segs)
+            subdirs: list[list[str]] = []
+            cur_fd = open_dir_segments(root_fd, segs, root_dev)
+            try:
+                for name in os.listdir(cur_fd):
                     try:
-                        tgt.encode("utf-8", "strict")
+                        name.encode("utf-8", "strict")
                     except UnicodeEncodeError:
-                        fail(f"non-UTF-8 symlink target `{rel}`")
-                    out[rel] = {"type": "symlink", "target": tgt}
-                elif stat.S_ISDIR(st.st_mode):
-                    if st.st_dev != root_dev:
-                        fail(f"cross-device dir `{rel}`")
-                    subdirs.append(rel)
-                elif stat.S_ISREG(st.st_mode):
-                    if st.st_dev != root_dev:
-                        fail(f"cross-device file `{rel}`")
-                    out[rel] = {"type": "file", "sha256": hash_blob_file(pathlib.Path(entry.path)), "exec": bool(st.st_mode & 0o111)}
-        stack.extend(reversed(subdirs))
-    return out
+                        fail(f"non-UTF-8 filename in `{prefix or '.'}`")
+                    rel = name if not prefix else f"{prefix}/{name}"
+                    if is_ignored(law, rel):
+                        continue
+                    norm_rel(rel)
+                    st = os.lstat(name, dir_fd=cur_fd)
+                    if stat.S_ISLNK(st.st_mode):
+                        if rel == "lenrek.toml":
+                            fail("live lenrek.toml cannot be symlink")
+                        tgt = os.readlink(name, dir_fd=cur_fd)
+                        try:
+                            tgt.encode("utf-8", "strict")
+                        except UnicodeEncodeError:
+                            fail(f"non-UTF-8 symlink target `{rel}`")
+                        out[rel] = {"type": "symlink", "target": tgt}
+                    elif stat.S_ISDIR(st.st_mode):
+                        if st.st_dev != root_dev:
+                            fail(f"cross-device dir `{rel}`")
+                        subdirs.append(segs + [name])
+                    elif stat.S_ISREG(st.st_mode):
+                        if st.st_dev != root_dev:
+                            fail(f"cross-device file `{rel}`")
+                        ffd = os.open(
+                            name,
+                            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                            dir_fd=cur_fd,
+                        )
+                        try:
+                            fst = os.fstat(ffd)
+                            if not stat.S_ISREG(fst.st_mode) or fst.st_dev != root_dev:
+                                fail(f"file changed during scan `{rel}`")
+                            out[rel] = {
+                                "type": "file",
+                                "sha256": hash_blob_fd(ffd),
+                                "exec": bool(fst.st_mode & 0o111),
+                            }
+                        finally:
+                            os.close(ffd)
+            finally:
+                os.close(cur_fd)
+            stack.extend(reversed(subdirs))
+        return out
+    finally:
+        os.close(root_fd)
 
 
 def no_dup_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
