@@ -5,7 +5,7 @@ use lenrek::kernel::{
     CONFIG_FILE, CollapseMode, DeltaEntry, Entry, LawConfig, LenrekError, ProofNode, Result,
     STORE_DIR, WorldOutcome, admit_genesis, admit_law_step, admit_world_step, authorize_law_amend,
     authorize_world_law, check_law_orthogonality, check_world_orthogonality, diff, hash_blob,
-    hash_law, hash_world, is_protected, project,
+    hash_law, hash_world, is_protected, project, reject_actor_newly_unignored,
 };
 use lenrek::sandbox::{self, ProbeOutcome, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
@@ -867,16 +867,15 @@ fn cmd_amend(args: &[String]) -> Result<()> {
         std::str::from_utf8(&cfg2_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
     )?;
     let mut u2 = actor_dir.scan_tree(&spec2.law)?;
+    // P3: un-ignoring a path and creating/modifying a file on that newly visible path must be
+    // separate steps (including for protected paths); newly un-ignored entries come strictly from
+    // already-existing live disk files.
+    reject_actor_newly_unignored(&u2, &base.law().law)?;
     if spec2.law != base.law().law {
         let live_under_new = ws_dir.scan_tree(&spec2.law)?;
         let mut newly_unignored = lenrek::kernel::Tree::new();
         for (k, entry) in live_under_new {
             if lenrek::kernel::is_ignored(&base.law().law, &k) {
-                if u2.contains_key(&k) {
-                    return Err(LenrekError::Rejected(format!(
-                        "newly un-ignored live path `{k}` collides with actor output"
-                    )));
-                }
                 newly_unignored.insert(k, entry);
             }
         }

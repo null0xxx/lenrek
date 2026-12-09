@@ -779,6 +779,71 @@ pub fn check_law_orthogonality(delta: &[DeltaEntry], c1: &LawConfig, c2: &LawCon
     Ok(())
 }
 
+/// P3 runtime precondition: in a LawStep, the actor must not create or modify any entry at a
+/// path that was ignored under `c1` (even if the path becomes visible and/or protected under
+/// `c2`). Un-ignoring a path and creating a new file on it must be separate steps.
+pub fn reject_actor_newly_unignored(actor_u2: &Tree, c1: &LawConfig) -> Result<()> {
+    for k in actor_u2.keys() {
+        if is_ignored(c1, k) {
+            return Err(LenrekError::Rejected(format!(
+                "LawStep cannot create or modify newly un-ignored path `{k}` (un-ignore first, then create in a separate step)"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// P3 lock-time precondition: every `delta` entry whose path was ignored under `c1` must match an
+/// already-existing live disk entry scanned under `c2` 1-to-1, and no unexpected newly un-ignored
+/// live file may have appeared concurrently.
+pub fn verify_newly_unignored_sources(
+    delta: &[DeltaEntry],
+    c1: &LawConfig,
+    live_under_c2: &Tree,
+) -> Result<()> {
+    let mut delta_unignored = BTreeMap::new();
+    for d in delta {
+        if is_ignored(c1, &d.path) {
+            let (None, Some(new_e)) = (&d.old, &d.new) else {
+                return Err(LenrekError::Tampered(format!(
+                    "invalid newly un-ignored delta entry `{}`",
+                    d.path
+                )));
+            };
+            delta_unignored.insert(d.path.as_str(), new_e);
+        }
+    }
+    let mut live_unignored = BTreeMap::new();
+    for (k, v) in live_under_c2 {
+        if is_ignored(c1, k) {
+            live_unignored.insert(k.as_str(), v);
+        }
+    }
+    for (k, expected) in &delta_unignored {
+        match live_unignored.get(k) {
+            None => {
+                return Err(LenrekError::Rejected(format!(
+                    "newly un-ignored live source `{k}` no longer exists under lock"
+                )));
+            }
+            Some(actual) if actual != expected => {
+                return Err(LenrekError::Rejected(format!(
+                    "newly un-ignored live source `{k}` changed under lock"
+                )));
+            }
+            Some(_) => {}
+        }
+    }
+    for k in live_unignored.keys() {
+        if !delta_unignored.contains_key(k) {
+            return Err(LenrekError::Rejected(format!(
+                "concurrent newly un-ignored live file `{k}` appeared under lock"
+            )));
+        }
+    }
+    Ok(())
+}
+
 pub fn admit_genesis(
     u0: &Tree,
     auth: &AuthorizedLaw,
@@ -1411,5 +1476,71 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn p3_newly_unignored_actor_and_source_checks() {
+        let mut c1 = mk_law(&["sec"], &["target"]).law;
+        c1.ignore_prefixes = vec!["sec".into()];
+
+        let entry_a = Entry::File {
+            sha256: hash_blob(b"live\n"),
+            exec: false,
+        };
+        let entry_b = Entry::File {
+            sha256: hash_blob(b"changed\n"),
+            exec: false,
+        };
+
+        // Actor-created unprotected or protected path that was ignored under C1 is rejected.
+        let mut actor_unprot = Tree::new();
+        actor_unprot.insert("target/backdoor.rs".into(), entry_a.clone());
+        assert!(matches!(
+            reject_actor_newly_unignored(&actor_unprot, &c1),
+            Err(LenrekError::Rejected(_))
+        ));
+
+        let mut actor_prot = Tree::new();
+        actor_prot.insert("sec/key.txt".into(), entry_a.clone());
+        assert!(matches!(
+            reject_actor_newly_unignored(&actor_prot, &c1),
+            Err(LenrekError::Rejected(_))
+        ));
+
+        let mut actor_clean = Tree::new();
+        actor_clean.insert("lenrek.toml".into(), entry_a.clone());
+        assert!(reject_actor_newly_unignored(&actor_clean, &c1).is_ok());
+
+        // Lock-time 1-to-1 live source check.
+        let delta = vec![DeltaEntry {
+            path: "sec/key.txt".into(),
+            old: None,
+            new: Some(entry_a.clone()),
+        }];
+        let mut live_match = Tree::new();
+        live_match.insert("sec/key.txt".into(), entry_a.clone());
+        assert!(verify_newly_unignored_sources(&delta, &c1, &live_match).is_ok());
+
+        // Missing source on live disk -> rejected.
+        assert!(matches!(
+            verify_newly_unignored_sources(&delta, &c1, &Tree::new()),
+            Err(LenrekError::Rejected(_))
+        ));
+
+        // Modified source on live disk -> rejected.
+        let mut live_changed = Tree::new();
+        live_changed.insert("sec/key.txt".into(), entry_b);
+        assert!(matches!(
+            verify_newly_unignored_sources(&delta, &c1, &live_changed),
+            Err(LenrekError::Rejected(_))
+        ));
+
+        // Concurrent extra newly un-ignored file on live disk -> rejected.
+        let mut live_extra = live_match.clone();
+        live_extra.insert("target/extra.rs".into(), entry_a);
+        assert!(matches!(
+            verify_newly_unignored_sources(&delta, &c1, &live_extra),
+            Err(LenrekError::Rejected(_))
+        ));
     }
 }

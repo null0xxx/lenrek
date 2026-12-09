@@ -4716,3 +4716,387 @@ fn t4_p7_run_requires_explicit_law_authorization() {
         );
     }
 }
+
+#[test]
+fn t2_p3_amend_unignore_separation_no_overwrite_revert_and_source_toctou() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::process::{Command, Stdio};
+
+    let cfg_v1 = "[law]\nprotect = [\"sec\"]\nignore_prefixes = [\"target\", \"sec\"]\nignore_suffixes = [\".tmp\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let cfg_unignore_target = "[law]\nprotect = [\"sec\"]\nignore_prefixes = [\"sec\"]\nignore_suffixes = [\".tmp\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let cfg_unignore_sec = "[law]\nprotect = [\"sec\"]\nignore_prefixes = [\"target\"]\nignore_suffixes = [\".tmp\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+    let cfg_unignore_all = "[law]\nprotect = [\"sec\"]\nignore_prefixes = []\nignore_suffixes = []\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+
+    // Part 1: Un-ignoring and creating a new file on the newly visible path must be separate steps,
+    // for BOTH unprotected and protected paths (including dry-run and existing live collisions).
+    {
+        let (_tmp, ws, cache, home) = setup_ws(cfg_v1);
+        fs::write(ws.join("live.tmp"), "live-ignored\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let head0 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // 1a. Un-ignore unprotected `target/` + fabricate `target/backdoor.rs` in one step -> REJECTED!
+        let cmd_unprot = format!(
+            "cat > lenrek.toml << 'EOF'\n{cfg_unignore_target}EOF\nmkdir -p target && printf 'backdoor\\n' > target/backdoor.rs"
+        );
+        for extra in [&[][..], &["--collapse", "never"][..]] {
+            let mut argv = vec!["amend"];
+            argv.extend_from_slice(extra);
+            argv.extend_from_slice(&["--", "sh", "-c", &cmd_unprot]);
+            let out = run_lenrek(&ws, &cache, &home, &argv, Some("y\n"));
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "unprotected un-ignore+create must fail: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("newly un-ignored path"),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert!(!ws.join("target/backdoor.rs").exists());
+            assert_eq!(
+                fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+                head0
+            );
+        }
+
+        // 1b. Un-ignore PROTECTED `sec/` + create `sec/key.txt` in one step -> REJECTED!
+        let cmd_prot = format!(
+            "cat > lenrek.toml << 'EOF'\n{cfg_unignore_sec}EOF\nmkdir -p sec && printf 'secret\\n' > sec/key.txt"
+        );
+        let out_prot = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", &cmd_prot],
+            Some("y\n"),
+        );
+        assert_eq!(
+            out_prot.status.code(),
+            Some(1),
+            "protected un-ignore+create must fail: {}",
+            String::from_utf8_lossy(&out_prot.stderr)
+        );
+        assert!(String::from_utf8_lossy(&out_prot.stderr).contains("newly un-ignored path"));
+        assert!(!ws.join("sec/key.txt").exists());
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head0
+        );
+
+        // 1c. Actor writing to an already-existing live ignored file (`live.tmp`) while un-ignoring -> REJECTED!
+        let cmd_collide = format!(
+            "cat > lenrek.toml << 'EOF'\n{cfg_unignore_all}EOF\nprintf 'actor-tamper\\n' > live.tmp"
+        );
+        let out_col = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", &cmd_collide],
+            Some("y\n"),
+        );
+        assert_eq!(out_col.status.code(), Some(1));
+        assert_eq!(
+            fs::read_to_string(ws.join("live.tmp")).unwrap(),
+            "live-ignored\n"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head0
+        );
+
+        // 1d. Lawful 2-step workflow for protected path:
+        // Step 1: un-ignore `sec/` without creating `sec/key.txt`.
+        let cmd_step1 = format!("cat > lenrek.toml << 'EOF'\n{cfg_unignore_sec}EOF");
+        let s1 = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", &cmd_step1],
+            Some("y\n"),
+        );
+        assert_eq!(
+            s1.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&s1.stderr)
+        );
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+        // Step 2: create protected `sec/key.txt` in a separate `amend`.
+        let s2 = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "amend",
+                "--",
+                "sh",
+                "-c",
+                "mkdir -p sec && printf 'secret\\n' > sec/key.txt",
+            ],
+            Some("y\n"),
+        );
+        assert_eq!(
+            s2.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&s2.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("sec/key.txt")).unwrap(),
+            "secret\n"
+        );
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+    }
+
+    // Part 2: Reclassifying already-existing live files (unprotected file, protected file,
+    // protected symlink) must NOT physically overwrite them, and `revert` restores the old
+    // classification while preserving the exact same inodes, modes, and mtimes.
+    {
+        let (_tmp, ws, cache, home) = setup_ws(cfg_v1);
+        fs::create_dir_all(ws.join("sec")).unwrap();
+        let draft = ws.join("draft.tmp");
+        let sec_file = ws.join("sec/existing.txt");
+        let sec_link = ws.join("sec/link.sym");
+        fs::write(&draft, "draft-bytes\n").unwrap();
+        fs::set_permissions(&draft, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&sec_file, "protected-existing\n").unwrap();
+        fs::set_permissions(&sec_file, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("existing.txt", &sec_link).unwrap();
+
+        let snap = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.ino(), m.mode(), m.mtime(), m.mtime_nsec())
+        };
+        let draft_s0 = snap(&draft);
+        let sec_s0 = snap(&sec_file);
+        let link_s0 = snap(&sec_link);
+
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+        // Amend removes ignore rules without actor touching any of the 3 live entries.
+        let cmd_unignore = format!("cat > lenrek.toml << 'EOF'\n{cfg_unignore_all}EOF");
+        let am = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", &cmd_unignore],
+            Some("y\n"),
+        );
+        assert_eq!(
+            am.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&am.stderr)
+        );
+        assert_eq!(snap(&draft), draft_s0, "draft.tmp was physically rewritten");
+        assert_eq!(
+            snap(&sec_file),
+            sec_s0,
+            "sec/existing.txt was physically rewritten"
+        );
+        assert_eq!(
+            snap(&sec_link),
+            link_s0,
+            "sec/link.sym was physically rewritten"
+        );
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+        // Revert restores old ignore rules AND preserves every file untouched.
+        let rev = run_lenrek(&ws, &cache, &home, &["revert"], Some("y\n"));
+        assert_eq!(
+            rev.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&rev.stderr)
+        );
+        assert_eq!(snap(&draft), draft_s0);
+        assert_eq!(snap(&sec_file), sec_s0);
+        assert_eq!(snap(&sec_link), link_s0);
+        assert_eq!(fs::read_to_string(&draft).unwrap(), "draft-bytes\n");
+        assert_eq!(
+            fs::read_to_string(&sec_file).unwrap(),
+            "protected-existing\n"
+        );
+        assert_eq!(fs::read_link(&sec_link).unwrap(), Path::new("existing.txt"));
+        assert_eq!(fs::read_to_string(ws.join("lenrek.toml")).unwrap(), cfg_v1);
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+        // Reverse direction: amend ADDS ignore rule for tracked file -> revert restores tracking
+        // without physical overwrite in either direction!
+        let tracked = ws.join("keep.txt");
+        fs::write(&tracked, "keep-me\n").unwrap();
+        fs::set_permissions(&tracked, fs::Permissions::from_mode(0o600)).unwrap();
+        let cfg_base = "[law]\nignore_names = []\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+        let cfg_ign_keep = "[law]\nignore_names = [\"keep.txt\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+        let (_tmp_r, ws_r, cache_r, home_r) = setup_ws(cfg_base);
+        let tracked_r = ws_r.join("keep.txt");
+        fs::write(&tracked_r, "keep-me\n").unwrap();
+        fs::set_permissions(&tracked_r, fs::Permissions::from_mode(0o600)).unwrap();
+        let tracked_s0 = snap(&tracked_r);
+        assert_eq!(
+            run_lenrek(&ws_r, &cache_r, &home_r, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let cmd_add_ign = format!("cat > lenrek.toml << 'EOF'\n{cfg_ign_keep}EOF");
+        assert_eq!(
+            run_lenrek(
+                &ws_r,
+                &cache_r,
+                &home_r,
+                &["amend", "--", "sh", "-c", &cmd_add_ign],
+                Some("y\n")
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        assert_eq!(snap(&tracked_r), tracked_s0);
+        assert_eq!(
+            run_lenrek(&ws_r, &cache_r, &home_r, &["revert"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(snap(&tracked_r), tracked_s0);
+        assert_eq!(
+            run_lenrek(&ws_r, &cache_r, &home_r, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws_r).status.code(), Some(0));
+    }
+
+    // Part 3: Live source TOCTOU during `lenrek amend` confirmation (modify & delete before LOCK_EX).
+    for mutate_mode in ["modify", "delete"] {
+        let (_tmp, ws, cache, home) = setup_ws(cfg_v1);
+        let live_tmp = ws.join("source.tmp");
+        fs::write(&live_tmp, "orig-source\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let head0 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let cmd_unignore = format!("cat > lenrek.toml << 'EOF'\n{cfg_unignore_all}EOF");
+        let mut child = Command::new(bin())
+            .current_dir(&ws)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .args(["amend", "--", "sh", "-c", &cmd_unignore])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut seen = String::new();
+        let mut chunk = [0u8; 512];
+        loop {
+            let n = stderr.read(&mut chunk).unwrap();
+            assert!(n > 0, "amend exited before prompt ({mutate_mode}): {seen}");
+            seen.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            if seen.contains("Execute invariants under amended Law?") {
+                break;
+            }
+        }
+
+        // Mutate or delete the live source while `amend` is waiting for confirmation!
+        if mutate_mode == "modify" {
+            fs::write(&live_tmp, "MODIFIED_LIVE_SOURCE\n").unwrap();
+        } else {
+            fs::remove_file(&live_tmp).unwrap();
+        }
+
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"y\n").unwrap();
+            stdin.flush().unwrap();
+        }
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        assert_eq!(
+            status.code(),
+            Some(1),
+            "source {mutate_mode} must reject amend before WAL: {seen}{rest}"
+        );
+        assert!(
+            rest.contains("newly un-ignored live source"),
+            "unexpected stderr ({mutate_mode}): {rest}"
+        );
+        assert!(!ws.join(".lenrek/WAL").exists());
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head0
+        );
+        if mutate_mode == "modify" {
+            assert_eq!(
+                fs::read_to_string(&live_tmp).unwrap(),
+                "MODIFIED_LIVE_SOURCE\n"
+            );
+        } else {
+            assert!(
+                !live_tmp.exists(),
+                "deleted source must not be recreated on failed amend"
+            );
+        }
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+    }
+}

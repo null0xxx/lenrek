@@ -640,11 +640,20 @@ fn ensure_dir_writable(dir_fd: &impl AsFd) {
     }
 }
 
-fn entry_matches_disk(pfd: &OwnedFd, leaf: &str, st: Stat, expected: &Entry) -> Result<bool> {
+fn entry_matches_disk(
+    root_dev: u64,
+    pfd: &OwnedFd,
+    leaf: &str,
+    st: Stat,
+    expected: &Entry,
+) -> Result<bool> {
     let ft = FileType::from_raw_mode(st.st_mode as _);
     match expected {
         Entry::File { sha256, exec } => {
-            if ft != FileType::RegularFile || ((st.st_mode & 0o111) != 0) != *exec {
+            if ft != FileType::RegularFile
+                || st.st_dev != root_dev
+                || ((st.st_mode & 0o111) != 0) != *exec
+            {
                 return Ok(false);
             }
             let fd = openat(
@@ -654,6 +663,13 @@ fn entry_matches_disk(pfd: &OwnedFd, leaf: &str, st: Stat, expected: &Entry) -> 
                 Mode::empty(),
             )
             .map_err(io_err)?;
+            let fst = fstat(&fd).map_err(io_err)?;
+            if FileType::from_raw_mode(fst.st_mode as _) != FileType::RegularFile
+                || fst.st_dev != root_dev
+                || ((fst.st_mode & 0o111) != 0) != *exec
+            {
+                return Ok(false);
+            }
             Ok(hash_blob_fd(&fd)? == *sha256)
         }
         Entry::Symlink { target } => {
@@ -708,7 +724,7 @@ pub fn preflight_delta_disk(
             if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
                 check_dir_empty_after(ws, &d.path, &deletes)?;
             } else if d.old.is_none()
-                && !entry_matches_disk(&pfd, &leaf, st, d.new.as_ref().unwrap())?
+                && !entry_matches_disk(ws.root_dev, &pfd, &leaf, st, d.new.as_ref().unwrap())?
             {
                 return Err(LenrekError::Invalid(format!(
                     "untracked entry exists at `{}`",
@@ -811,12 +827,24 @@ fn stage_create_symlink(tmp_dir: &SafeDir, target: &str) -> Result<String> {
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnignoredPutMode {
+    /// Forward LawStep adoption: a newly un-ignored entry must already exist on disk and match;
+    /// never physically create or overwrite it.
+    RequireExistingMatch,
+    /// Revert or WAL recovery: preserve an already-matching live entry without physical overwrite,
+    /// or materialize it from CAS if absent/stale.
+    PreserveIfMatchingOrRestore,
+}
+
 pub fn apply_delta_disk(
     ws: &SafeDir,
     cas: &SafeDir,
     tmp_dir: &SafeDir,
     delta: &[DeltaEntry],
+    source_law: Option<&LawConfig>,
     target_law: Option<&LawConfig>,
+    unignored_put: UnignoredPutMode,
 ) -> Result<()> {
     ensure_no_store_delta(delta)?;
     // Phase 1: deletes deepest-first so directory replacements and empty-dir pruning work cleanly.
@@ -875,6 +903,30 @@ pub fn apply_delta_disk(
             .then(a.path.cmp(&b.path))
     });
     for d in put_list {
+        let expected = d.new.as_ref().unwrap();
+        if d.old.is_none() && source_law.is_some_and(|c1| is_ignored(c1, &d.path)) {
+            let matches = ws
+                .open_parent(&d.path)
+                .ok()
+                .and_then(|(pfd, leaf)| {
+                    statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
+                        .ok()
+                        .map(|st| (pfd, leaf, st))
+                })
+                .map(|(pfd, leaf, st)| entry_matches_disk(ws.root_dev, &pfd, &leaf, st, expected))
+                .transpose()?
+                .unwrap_or(false);
+            if matches {
+                // Reclassifying an already-existing live entry must not physically overwrite it.
+                continue;
+            }
+            if unignored_put == UnignoredPutMode::RequireExistingMatch {
+                return Err(LenrekError::Rejected(format!(
+                    "newly un-ignored live source `{}` missing or changed during apply",
+                    d.path
+                )));
+            }
+        }
         let (pfd, leaf) = ws.open_parent_create(&d.path)?;
         ensure_dir_writable(&pfd);
         if let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)

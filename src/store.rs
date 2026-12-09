@@ -1,11 +1,13 @@
 use crate::fs::{
-    SafeDir, apply_delta_disk, fsync_dir_fd, lock_exclusive, lock_shared_existing,
-    preflight_delta_disk, read_dir_names, store_blob_streaming, write_atomic_fsync,
+    SafeDir, UnignoredPutMode, apply_delta_disk, fsync_dir_fd, lock_exclusive,
+    lock_shared_existing, preflight_delta_disk, read_dir_names, store_blob_streaming,
+    write_atomic_fsync,
 };
 use crate::kernel::{
     AdmittedStep, CONFIG_FILE, Delta, DeltaEntry, Entry, LawConfig, LawSpec, LenrekError,
     ProofNode, Result, STORE_DIR, StepKind, Tree, VerifiedChain, hash_blob, invert, is_ignored,
     is_valid_hex64, project, validate_law, verify_cas, verify_chain, verify_genesis_cas,
+    verify_newly_unignored_sources,
 };
 use rustix::fd::OwnedFd;
 use rustix::fs::{AtFlags, unlinkat};
@@ -343,27 +345,72 @@ pub fn load_verified_baseline(
     Ok((ws, objs, nodes_dir, verified))
 }
 
-fn derive_target_law(objs: &SafeDir, delta: &[DeltaEntry]) -> Result<Option<LawConfig>> {
+fn parse_config_blob(objs: &SafeDir, entry: &Option<Entry>, which: &str) -> Result<LawConfig> {
+    let Some(Entry::File { sha256, .. }) = entry else {
+        return Err(LenrekError::Tampered(format!(
+            "delta {which} removes or symlinks lenrek.toml"
+        )));
+    };
+    let bytes = objs
+        .read_file_bytes(sha256)
+        .map_err(|_| LenrekError::Tampered(format!("missing {which} lenrek.toml blob")))?;
+    let raw = std::str::from_utf8(&bytes)
+        .map_err(|_| LenrekError::Tampered(format!("non-UTF-8 {which} lenrek.toml")))?;
+    Ok(parse_law_toml(raw)?.law)
+}
+
+fn derive_delta_laws(
+    objs: &SafeDir,
+    delta: &[DeltaEntry],
+) -> Result<(Option<LawConfig>, Option<LawConfig>)> {
     let Some(d) = delta.iter().find(|d| d.path == CONFIG_FILE) else {
-        return Ok(None);
+        return Ok((None, None));
+    };
+    let src = if d.old.is_some() {
+        Some(parse_config_blob(objs, &d.old, "source")?)
+    } else {
+        None
+    };
+    let dst = Some(parse_config_blob(objs, &d.new, "target")?);
+    Ok((src, dst))
+}
+
+fn derive_next_law_from_dir(
+    src_tree_dir: &SafeDir,
+    delta: &[DeltaEntry],
+    fallback: &LawConfig,
+) -> Result<LawConfig> {
+    let Some(d) = delta.iter().find(|d| d.path == CONFIG_FILE) else {
+        return Ok(fallback.clone());
     };
     let Some(Entry::File { sha256, .. }) = &d.new else {
         return Err(LenrekError::Tampered(
             "delta removes or symlinks lenrek.toml".into(),
         ));
     };
-    let bytes = objs
-        .read_file_bytes(sha256)
-        .map_err(|_| LenrekError::Tampered("missing target lenrek.toml blob".into()))?;
+    let bytes = src_tree_dir.read_file_bytes(CONFIG_FILE)?;
+    if hash_blob(&bytes) != *sha256 {
+        return Err(LenrekError::Tampered(
+            "source lenrek.toml digest mismatch before commit".into(),
+        ));
+    }
     let raw = std::str::from_utf8(&bytes)
         .map_err(|_| LenrekError::Tampered("non-UTF-8 target lenrek.toml".into()))?;
-    Ok(Some(parse_law_toml(raw)?.law))
+    Ok(parse_law_toml(raw)?.law)
+}
+
+fn ignore_rules_equal(a: &LawConfig, b: &LawConfig) -> bool {
+    a.ignore_names == b.ignore_names
+        && a.ignore_prefixes == b.ignore_prefixes
+        && a.ignore_suffixes == b.ignore_suffixes
 }
 
 struct WalCommitTarget<'a> {
     next_head: &'a str,
     delta: &'a [DeltaEntry],
+    source_law: Option<&'a LawConfig>,
     target_law: Option<&'a LawConfig>,
+    unignored_put: UnignoredPutMode,
     expected_tree: &'a Tree,
     expected_w2: &'a str,
     expected_l2: &'a str,
@@ -377,8 +424,18 @@ fn try_rollback_and_cleanup_wal(
     delta: &[DeltaEntry],
 ) {
     let inv = invert(delta);
-    let rollback_ok = derive_target_law(objs, &inv)
-        .and_then(|law| apply_delta_disk(ws, objs, tmp_dir, &inv, law.as_ref()))
+    let rollback_ok = derive_delta_laws(objs, &inv)
+        .and_then(|(src_law, dst_law)| {
+            apply_delta_disk(
+                ws,
+                objs,
+                tmp_dir,
+                &inv,
+                src_law.as_ref(),
+                dst_law.as_ref(),
+                UnignoredPutMode::PreserveIfMatchingOrRestore,
+            )
+        })
         .is_ok();
     if rollback_ok && unlinkat(&store.fd, "WAL", AtFlags::empty()).is_ok() {
         let _ = fsync_dir_fd(&store.fd, "rollback_wal:unlink");
@@ -400,7 +457,15 @@ fn apply_wal_commit_locked(
     let wal_bytes = serde_json::to_vec_pretty(&wal).map_err(|e| LenrekError::Io(e.to_string()))?;
     write_atomic_fsync(&store.fd, "WAL", &wal_bytes, 0o600)?;
 
-    if let Err(e) = apply_delta_disk(ws, objs, tmp_dir, target.delta, target.target_law) {
+    if let Err(e) = apply_delta_disk(
+        ws,
+        objs,
+        tmp_dir,
+        target.delta,
+        target.source_law,
+        target.target_law,
+        target.unignored_put,
+    ) {
         try_rollback_and_cleanup_wal(ws, store, objs, tmp_dir, target.delta);
         return Err(e);
     }
@@ -452,14 +517,30 @@ fn recover_wal_locked(
         .map_err(|e| LenrekError::Tampered(format!("corrupt WAL: {e}")))?;
     let head = read_head_from_store(store)?;
     if wal.target_head.is_some() && head == wal.target_head {
-        let target_law = derive_target_law(objs, &wal.delta)?;
-        apply_delta_disk(ws, objs, tmp_dir, &wal.delta, target_law.as_ref())?;
+        let (source_law, target_law) = derive_delta_laws(objs, &wal.delta)?;
+        apply_delta_disk(
+            ws,
+            objs,
+            tmp_dir,
+            &wal.delta,
+            source_law.as_ref(),
+            target_law.as_ref(),
+            UnignoredPutMode::PreserveIfMatchingOrRestore,
+        )?;
         // Ensure persisted HEAD entry is durably synced before unlinking WAL.
         fsync_dir_fd(&store.fd, "recover_wal:head")?;
     } else {
         let inv = invert(&wal.delta);
-        let target_law = derive_target_law(objs, &inv)?;
-        apply_delta_disk(ws, objs, tmp_dir, &inv, target_law.as_ref())?;
+        let (source_law, target_law) = derive_delta_laws(objs, &inv)?;
+        apply_delta_disk(
+            ws,
+            objs,
+            tmp_dir,
+            &inv,
+            source_law.as_ref(),
+            target_law.as_ref(),
+            UnignoredPutMode::PreserveIfMatchingOrRestore,
+        )?;
     }
     unlinkat(&store.fd, "WAL", AtFlags::empty())
         .map_err(|e| LenrekError::Io(format!("unlink WAL: {e}")))?;
@@ -518,13 +599,30 @@ pub fn commit_admitted(
         Some((ew, el, eh)) => verify_cas(ew, el, eh, &live_u, &live_law, live_head.as_deref())?,
     }
 
+    // P3 lock-time precondition: before writing blobs, node JSON, or WAL, confirm that every
+    // newly un-ignored entry in a LawStep still exists unchanged on live disk (1-to-1).
+    if admitted.node.kind == StepKind::Law {
+        let next_law = derive_next_law_from_dir(src_tree_dir, &admitted.node.delta, &live_law.law)?;
+        if ignore_rules_equal(&live_law.law, &next_law) {
+            verify_newly_unignored_sources(&admitted.node.delta, &live_law.law, &Tree::new())?;
+        } else {
+            let live_under_c2 = ws.scan_tree(&next_law)?;
+            verify_newly_unignored_sources(&admitted.node.delta, &live_law.law, &live_under_c2)?;
+        }
+    }
+
     // Stream and verify every blob referenced by delta into objects/<sha256> before writing metadata.
     for d in &admitted.node.delta {
         if let Some(Entry::File { sha256, .. }) = &d.old {
             store_blob_streaming(&objs, &ws, &d.path, sha256)?;
         }
         if let Some(Entry::File { sha256, .. }) = &d.new {
-            store_blob_streaming(&objs, src_tree_dir, &d.path, sha256)?;
+            let src = if admitted.node.kind == StepKind::Law && is_ignored(&live_law.law, &d.path) {
+                &ws
+            } else {
+                src_tree_dir
+            };
+            store_blob_streaming(&objs, src, &d.path, sha256)?;
         }
     }
 
@@ -551,7 +649,7 @@ pub fn commit_admitted(
         return Ok(());
     }
 
-    let target_law = derive_target_law(&objs, &admitted.node.delta)?;
+    let (source_law, target_law) = derive_delta_laws(&objs, &admitted.node.delta)?;
     preflight_delta_disk(&ws, &admitted.node.delta, target_law.as_ref())?;
     apply_wal_commit_locked(
         ws_path,
@@ -562,7 +660,9 @@ pub fn commit_admitted(
         WalCommitTarget {
             next_head: &admitted.node.node_hash,
             delta: &admitted.node.delta,
+            source_law: source_law.as_ref(),
             target_law: target_law.as_ref(),
+            unignored_put: UnignoredPutMode::RequireExistingMatch,
             expected_tree: &admitted.next_tree,
             expected_w2: &admitted.node.w2,
             expected_l2: &admitted.node.l2,
@@ -570,13 +670,15 @@ pub fn commit_admitted(
     )
 }
 
+type RevertPlan = (String, Delta, Option<LawConfig>, Option<LawConfig>);
+
 fn validate_revert_plan(
     ws: &SafeDir,
     objs: &SafeDir,
     live_u: &Tree,
     live_law: &LawSpec,
     head: &ProofNode,
-) -> Result<(String, Delta, Option<LawConfig>)> {
+) -> Result<RevertPlan> {
     if head.kind == StepKind::Genesis {
         return Err(LenrekError::Rejected("cannot revert Genesis node".into()));
     }
@@ -608,9 +710,9 @@ fn validate_revert_plan(
     }
 
     let inv = invert(&head.delta);
-    let target_law = derive_target_law(objs, &inv)?;
+    let (source_law, target_law) = derive_delta_laws(objs, &inv)?;
     preflight_delta_disk(ws, &inv, target_law.as_ref())?;
-    Ok((parent_id.to_string(), inv, target_law))
+    Ok((parent_id.to_string(), inv, source_law, target_law))
 }
 
 fn load_and_validate_revert(
@@ -619,12 +721,7 @@ fn load_and_validate_revert(
     store: &SafeDir,
     objs: &SafeDir,
     nodes_dir: &SafeDir,
-) -> Result<(
-    crate::kernel::VerifiedBaseline,
-    String,
-    Delta,
-    Option<LawConfig>,
-)> {
+) -> Result<(crate::kernel::VerifiedBaseline, RevertPlan)> {
     let (_, live_u, live_law) = scan_workspace(ws_path)?;
     let chain = walk_chronological(store, nodes_dir)?;
     let verified = verify_chain(
@@ -635,14 +732,14 @@ fn load_and_validate_revert(
         &live_u,
         &live_law,
     )?;
-    let (parent_id, inv, target_law) = validate_revert_plan(
+    let plan = validate_revert_plan(
         ws,
         objs,
         verified.baseline().tree(),
         verified.baseline().law(),
         verified.baseline().head(),
     )?;
-    Ok((verified.into_baseline(), parent_id, inv, target_law))
+    Ok((verified.into_baseline(), plan))
 }
 
 pub fn revert_head(
@@ -667,7 +764,7 @@ pub fn revert_head(
     let (expected_head, expected_parent, expected_w, expected_l) = {
         let lock = lock_exclusive(&store.fd, "LOCK")?;
         recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
-        let (base, parent_id, _, _) =
+        let (base, (parent_id, _, _, _)) =
             load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
         let expected_w = base.world_hash().to_string();
         let expected_l = base.law_hash().to_string();
@@ -684,7 +781,7 @@ pub fn revert_head(
             "revert preconditions changed during confirmation (HEAD changed); re-run `lenrek revert` to confirm".into(),
         ));
     }
-    let (base, parent_id, inv, target_law) =
+    let (base, (parent_id, inv, source_law, target_law)) =
         load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
     if base.head().node_hash != expected_head.node_hash
         || parent_id != expected_parent
@@ -709,7 +806,9 @@ pub fn revert_head(
         WalCommitTarget {
             next_head: &parent_id,
             delta: &inv,
+            source_law: source_law.as_ref(),
             target_law: target_law.as_ref(),
+            unignored_put: UnignoredPutMode::PreserveIfMatchingOrRestore,
             expected_tree: &parent_tree,
             expected_w2: &parent_node.w2,
             expected_l2: &parent_node.l2,
@@ -1353,5 +1452,133 @@ mod tests {
                 .node_hash,
             head_v3
         );
+    }
+
+    #[test]
+    fn t2_p3_lock_time_newly_unignored_source_checks_and_no_overwrite() {
+        use crate::kernel::admit_law_step;
+        use std::os::unix::fs::MetadataExt;
+
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("sec")).unwrap();
+        let cfg1 = "[law]\nprotect = [\"sec\"]\nignore_prefixes = [\"sec\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+        let cfg2 = "[law]\nprotect = [\"sec\"]\nignore_prefixes = []\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+        fs::write(ws.join("lenrek.toml"), cfg1).unwrap();
+        let secret = ws.join("sec/key.txt");
+        fs::write(&secret, "live-secret-v1\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+
+        // Genesis with `sec/key.txt` ignored.
+        let (ws_safe, u0, law0) = scan_workspace(&ws).unwrap();
+        assert!(!u0.contains_key("sec/key.txt"));
+        let auth0 = authorize_law_amend(&law0, true).unwrap();
+        let g = admit_genesis(&u0, &auth0, test_metrics(), None).unwrap();
+        let head_v1 = g.node.node_hash.clone();
+        commit_admitted(&ws, &ws_safe, &g, None).unwrap();
+
+        // Prepare an admitted LawStep un-ignoring `sec/` from the live `sec/key.txt`.
+        let cand = tmp.path().join("cand");
+        copy_tree_raw(&ws, &cand);
+        let _ = fs::remove_dir_all(cand.join(".lenrek"));
+        fs::write(cand.join("lenrek.toml"), cfg2).unwrap();
+
+        let (_, _, _, verified_v1) = load_verified_baseline(&ws).unwrap();
+        let (cand_safe, u2, law2) = scan_workspace(&cand).unwrap();
+        assert!(u2.contains_key("sec/key.txt"));
+        let auth2 = authorize_law_amend(&law2, true).unwrap();
+        let admitted = admit_law_step(
+            verified_v1.baseline(),
+            &u2,
+            &auth2,
+            test_metrics(),
+            Some("unignore_sec".to_string()),
+        )
+        .unwrap();
+        let cas = (
+            verified_v1.baseline().world_hash(),
+            verified_v1.baseline().law_hash(),
+            head_v1.as_str(),
+        );
+
+        let assert_rejected_before_wal = |label: &str| {
+            let guard = fsync_fault::arm("__none__", 0);
+            let res = commit_admitted(&ws, &cand_safe, &admitted, Some(cas));
+            let log = fsync_fault::take_log();
+            drop(guard);
+            assert!(
+                matches!(res, Err(LenrekError::Rejected(_))),
+                "{label}: expected Rejected, got {res:?}"
+            );
+            assert!(
+                !log.iter().any(|x| x == "write_atomic:WAL"),
+                "{label}: must reject BEFORE writing WAL; log={log:?}"
+            );
+            assert!(!ws.join(".lenrek/WAL").exists());
+            assert_eq!(
+                fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+                head_v1
+            );
+        };
+
+        // 1. Live source content changed before LOCK_EX.
+        fs::write(&secret, "live-secret-v2\n").unwrap();
+        assert_rejected_before_wal("content_changed");
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "live-secret-v2\n");
+
+        // 2. Live source exec bit toggled before LOCK_EX.
+        fs::write(&secret, "live-secret-v1\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_rejected_before_wal("exec_changed");
+
+        // 3. Live source deleted before LOCK_EX.
+        fs::remove_file(&secret).unwrap();
+        assert_rejected_before_wal("source_deleted");
+        assert!(!secret.exists(), "deleted source must not be recreated");
+
+        // 4. Live source replaced by an empty directory before LOCK_EX.
+        fs::create_dir(&secret).unwrap();
+        assert_rejected_before_wal("replaced_with_empty_dir");
+        assert!(secret.is_dir(), "empty dir must not be deleted");
+        fs::remove_dir(&secret).unwrap();
+
+        // 5. Concurrent extra newly un-ignored file appeared before LOCK_EX.
+        fs::write(&secret, "live-secret-v1\n").unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o600)).unwrap();
+        let extra = ws.join("sec/extra.txt");
+        fs::write(&extra, "surprise\n").unwrap();
+        assert_rejected_before_wal("concurrent_extra_file");
+        fs::remove_file(&extra).unwrap();
+
+        // 6. With exact unchanged live source, commit succeeds WITHOUT physically overwriting it!
+        let meta_before = fs::symlink_metadata(&secret).unwrap();
+        let ino_before = meta_before.ino();
+        let mode_before = meta_before.mode() & 0o777;
+        assert_eq!(mode_before, 0o600);
+
+        commit_admitted(&ws, &cand_safe, &admitted, Some(cas)).unwrap();
+        let meta_after = fs::symlink_metadata(&secret).unwrap();
+        assert_eq!(
+            meta_after.ino(),
+            ino_before,
+            "reclassifying existing file must not physically overwrite it (inode changed)"
+        );
+        assert_eq!(meta_after.mode() & 0o777, 0o600);
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            admitted.node.node_hash
+        );
+
+        // 7. Revert restores old classification and preserves exact same inode & mode.
+        revert_head(&ws, false, |_| true).unwrap();
+        let meta_reverted = fs::symlink_metadata(&secret).unwrap();
+        assert_eq!(meta_reverted.ino(), ino_before);
+        assert_eq!(meta_reverted.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&secret).unwrap(), "live-secret-v1\n");
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v1
+        );
+        assert!(load_verified_baseline(&ws).is_ok());
     }
 }
