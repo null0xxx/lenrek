@@ -1581,4 +1581,301 @@ mod tests {
         );
         assert!(load_verified_baseline(&ws).is_ok());
     }
+
+    #[test]
+    fn t2_p3_reclassified_live_entry_fsync_durability_and_recovery() {
+        use crate::kernel::admit_law_step;
+        use std::os::unix::fs::{MetadataExt, symlink};
+
+        let snap = |p: &Path| {
+            let m = fs::symlink_metadata(p).unwrap();
+            (m.ino(), m.mode(), m.mtime(), m.mtime_nsec())
+        };
+
+        // Part A: Nested regular file (`0o600`) + nested dangling symlink (`-> /nonexistent/...`).
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(ws.join("sec/nested")).unwrap();
+        let cfg1 = "[law]\nprotect = [\"sec\"]\nignore_prefixes = [\"sec\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+        let cfg2 = "[law]\nprotect = [\"sec\"]\nignore_prefixes = []\n[[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 1\n";
+        fs::write(ws.join("lenrek.toml"), cfg1).unwrap();
+        let reg = ws.join("sec/nested/key.txt");
+        let sym = ws.join("sec/nested/link.sym");
+        fs::write(&reg, "durable-secret\n").unwrap();
+        fs::set_permissions(&reg, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink("/nonexistent/outside/target", &sym).unwrap();
+        let reg_s0 = snap(&reg);
+        let sym_s0 = snap(&sym);
+
+        let (ws_safe, u0, law0) = scan_workspace(&ws).unwrap();
+        let auth0 = authorize_law_amend(&law0, true).unwrap();
+        let g = admit_genesis(&u0, &auth0, test_metrics(), None).unwrap();
+        let head_v1 = g.node.node_hash.clone();
+        commit_admitted(&ws, &ws_safe, &g, None).unwrap();
+
+        let cand = tmp.path().join("cand");
+        copy_tree_raw(&ws, &cand);
+        let _ = fs::remove_dir_all(cand.join(".lenrek"));
+        fs::write(cand.join("lenrek.toml"), cfg2).unwrap();
+
+        let (_, _, _, verified_v1) = load_verified_baseline(&ws).unwrap();
+        let (cand_safe, u2, law2) = scan_workspace(&cand).unwrap();
+        assert!(u2.contains_key("sec/nested/key.txt"));
+        assert!(u2.contains_key("sec/nested/link.sym"));
+        let auth2 = authorize_law_amend(&law2, true).unwrap();
+        let admitted = admit_law_step(
+            verified_v1.baseline(),
+            &u2,
+            &auth2,
+            test_metrics(),
+            Some("unignore_nested".to_string()),
+        )
+        .unwrap();
+        let head_v2 = admitted.node.node_hash.clone();
+        let cas = (
+            verified_v1.baseline().world_hash(),
+            verified_v1.baseline().law_hash(),
+            head_v1.as_str(),
+        );
+
+        // 1. Injected fsync faults on preserve_file and preserve_dir must block HEAD publication.
+        for fault_tag in ["apply_delta:preserve_file", "apply_delta:preserve_dir"] {
+            let guard = fsync_fault::arm(fault_tag, 1);
+            let res = commit_admitted(&ws, &cand_safe, &admitted, Some(cas));
+            let log = fsync_fault::take_log();
+            drop(guard);
+            assert!(
+                matches!(res, Err(LenrekError::Io(_))),
+                "{fault_tag}: expected Io err, got {res:?}"
+            );
+            assert!(
+                !log.iter().any(|x| x == "write_atomic:HEAD"),
+                "{fault_tag}: HEAD must not be published when fsync fails; log={log:?}"
+            );
+            assert_eq!(
+                fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+                head_v1
+            );
+            assert_eq!(fs::read_to_string(ws.join("lenrek.toml")).unwrap(), cfg1);
+            assert!(!ws.join(".lenrek/WAL").exists());
+            assert_eq!(snap(&reg), reg_s0);
+            assert_eq!(snap(&sym), sym_s0);
+            assert!(load_verified_baseline(&ws).is_ok());
+        }
+
+        // 2. Successful commit fsyncs regular file (1x) + all ancestor dir links (3x per nested entry)
+        //    BEFORE publishing HEAD, without changing inode, mode, or mtime.
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        commit_admitted(&ws, &cand_safe, &admitted, Some(cas)).unwrap();
+        let log_ok = fsync_fault::take_log();
+        drop(guard_ok);
+
+        let pos_head = log_ok
+            .iter()
+            .position(|x| x == "write_atomic:HEAD")
+            .expect("missing HEAD write");
+        let file_syncs: Vec<usize> = log_ok
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| (x == "apply_delta:preserve_file").then_some(i))
+            .collect();
+        let dir_syncs: Vec<usize> = log_ok
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| (x == "apply_delta:preserve_dir").then_some(i))
+            .collect();
+        assert_eq!(
+            file_syncs.len(),
+            1,
+            "regular file synced once, symlink target never opened: {log_ok:?}"
+        );
+        assert_eq!(
+            dir_syncs.len(),
+            6,
+            "3 ancestor dirs (nested, sec, ws) per nested entry: {log_ok:?}"
+        );
+        assert!(file_syncs[0] < dir_syncs[0] && *dir_syncs.last().unwrap() < pos_head);
+        assert_eq!(snap(&reg), reg_s0);
+        assert_eq!(snap(&sym), sym_s0);
+        assert_eq!(
+            fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+            head_v2
+        );
+        assert!(!ws.join(".lenrek/WAL").exists());
+
+        // 3. Recovery path (active WAL with existing WalEntry format): injected fsync error on
+        //    either preserve_file or preserve_dir MUST retain WAL on disk until recovery succeeds.
+        let store = ws_safe.open_subdir(STORE_DIR).unwrap();
+        let wal = WalEntry {
+            target_head: Some(head_v2.clone()),
+            delta: admitted.node.delta.clone(),
+        };
+        let wal_bytes = serde_json::to_vec_pretty(&wal).unwrap();
+        write_atomic_fsync(&store.fd, "WAL", &wal_bytes, 0o600).unwrap();
+
+        for fault_tag in ["apply_delta:preserve_file", "apply_delta:preserve_dir"] {
+            let guard = fsync_fault::arm(fault_tag, 1);
+            let res = recover_wal_if_present(&ws, &ws_safe);
+            let log = fsync_fault::take_log();
+            drop(guard);
+            assert!(
+                matches!(res, Err(LenrekError::Io(_))),
+                "recovery {fault_tag}: expected Io err, got {res:?}"
+            );
+            assert!(
+                ws.join(".lenrek/WAL").exists(),
+                "recovery {fault_tag}: WAL must remain on disk on fsync failure; log={log:?}"
+            );
+            assert_eq!(snap(&reg), reg_s0);
+            assert_eq!(snap(&sym), sym_s0);
+        }
+
+        let guard_rec = fsync_fault::arm("__none__", 0);
+        assert!(recover_wal_if_present(&ws, &ws_safe).unwrap());
+        let log_rec = fsync_fault::take_log();
+        drop(guard_rec);
+
+        let pos_rec_head = log_rec
+            .iter()
+            .position(|x| x == "recover_wal:head")
+            .expect("missing recover_wal:head");
+        let pos_rec_unlink = log_rec
+            .iter()
+            .position(|x| x == "recover_wal:unlink")
+            .expect("missing recover_wal:unlink");
+        let rec_file_syncs = log_rec
+            .iter()
+            .filter(|x| x.as_str() == "apply_delta:preserve_file")
+            .count();
+        let rec_dir_syncs: Vec<usize> = log_rec
+            .iter()
+            .enumerate()
+            .filter_map(|(i, x)| (x == "apply_delta:preserve_dir").then_some(i))
+            .collect();
+        assert_eq!(rec_file_syncs, 1);
+        assert_eq!(rec_dir_syncs.len(), 6);
+        assert!(*rec_dir_syncs.last().unwrap() < pos_rec_head && pos_rec_head < pos_rec_unlink);
+        assert!(!ws.join(".lenrek/WAL").exists());
+        assert_eq!(snap(&reg), reg_s0);
+        assert_eq!(snap(&sym), sym_s0);
+        assert_eq!(
+            load_verified_baseline(&ws)
+                .unwrap()
+                .3
+                .baseline()
+                .head()
+                .node_hash,
+            head_v2
+        );
+
+        // Part B: Symlink-only un-ignore (`sec/only.sym -> /does/not/exist`) syncs ONLY directory
+        //         entries (0 preserve_file calls, never follows dangling target) on commit & recovery.
+        let tmp_s = TempDir::new().unwrap();
+        let ws_s = tmp_s.path().join("ws");
+        fs::create_dir_all(ws_s.join("sec")).unwrap();
+        fs::write(ws_s.join("lenrek.toml"), cfg1).unwrap();
+        let only_sym = ws_s.join("sec/only.sym");
+        symlink("/does/not/exist/target", &only_sym).unwrap();
+        let only_s0 = snap(&only_sym);
+
+        let (ws_s_safe, u0_s, law0_s) = scan_workspace(&ws_s).unwrap();
+        let g_s = admit_genesis(
+            &u0_s,
+            &authorize_law_amend(&law0_s, true).unwrap(),
+            test_metrics(),
+            None,
+        )
+        .unwrap();
+        let head_s1 = g_s.node.node_hash.clone();
+        commit_admitted(&ws_s, &ws_s_safe, &g_s, None).unwrap();
+
+        let cand_s = tmp_s.path().join("cand");
+        copy_tree_raw(&ws_s, &cand_s);
+        let _ = fs::remove_dir_all(cand_s.join(".lenrek"));
+        fs::write(cand_s.join("lenrek.toml"), cfg2).unwrap();
+
+        let (_, _, _, ver_s1) = load_verified_baseline(&ws_s).unwrap();
+        let (cand_s_safe, u2_s, law2_s) = scan_workspace(&cand_s).unwrap();
+        let adm_s = admit_law_step(
+            ver_s1.baseline(),
+            &u2_s,
+            &authorize_law_amend(&law2_s, true).unwrap(),
+            test_metrics(),
+            Some("unignore_symlink_only".to_string()),
+        )
+        .unwrap();
+        let cas_s = (
+            ver_s1.baseline().world_hash(),
+            ver_s1.baseline().law_hash(),
+            head_s1.as_str(),
+        );
+
+        // Fault on symlink parent/ancestor dir fsync blocks HEAD publish.
+        let guard_sf = fsync_fault::arm("apply_delta:preserve_dir", 1);
+        assert!(matches!(
+            commit_admitted(&ws_s, &cand_s_safe, &adm_s, Some(cas_s)),
+            Err(LenrekError::Io(_))
+        ));
+        let log_sf = fsync_fault::take_log();
+        drop(guard_sf);
+        assert!(!log_sf.iter().any(|x| x == "write_atomic:HEAD"));
+        assert_eq!(
+            fs::read_to_string(ws_s.join(".lenrek/HEAD"))
+                .unwrap()
+                .trim(),
+            head_s1
+        );
+        assert_eq!(snap(&only_sym), only_s0);
+
+        // Success path: 0 preserve_file, 2 preserve_dir (`sec` + `ws`) before HEAD.
+        let guard_sok = fsync_fault::arm("__none__", 0);
+        commit_admitted(&ws_s, &cand_s_safe, &adm_s, Some(cas_s)).unwrap();
+        let log_sok = fsync_fault::take_log();
+        drop(guard_sok);
+        assert_eq!(
+            log_sok
+                .iter()
+                .filter(|x| x.as_str() == "apply_delta:preserve_file")
+                .count(),
+            0
+        );
+        assert_eq!(
+            log_sok
+                .iter()
+                .filter(|x| x.as_str() == "apply_delta:preserve_dir")
+                .count(),
+            2
+        );
+        assert_eq!(snap(&only_sym), only_s0);
+        assert_eq!(
+            fs::read_link(&only_sym).unwrap(),
+            Path::new("/does/not/exist/target")
+        );
+
+        // Recovery path on symlink-only WAL: fault on preserve_dir retains WAL; retry clears it.
+        let store_s = ws_s_safe.open_subdir(STORE_DIR).unwrap();
+        let wal_s = WalEntry {
+            target_head: Some(adm_s.node.node_hash.clone()),
+            delta: adm_s.node.delta.clone(),
+        };
+        write_atomic_fsync(
+            &store_s.fd,
+            "WAL",
+            &serde_json::to_vec_pretty(&wal_s).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let guard_srf = fsync_fault::arm("apply_delta:preserve_dir", 1);
+        assert!(matches!(
+            recover_wal_if_present(&ws_s, &ws_s_safe),
+            Err(LenrekError::Io(_))
+        ));
+        drop(guard_srf);
+        assert!(ws_s.join(".lenrek/WAL").exists());
+
+        assert!(recover_wal_if_present(&ws_s, &ws_s_safe).unwrap());
+        assert!(!ws_s.join(".lenrek/WAL").exists());
+        assert_eq!(snap(&only_sym), only_s0);
+        assert!(load_verified_baseline(&ws_s).is_ok());
+    }
 }

@@ -19,10 +19,14 @@ fn io_err(e: Errno) -> LenrekError {
     LenrekError::Io(std::io::Error::from_raw_os_error(e.raw_os_error()).to_string())
 }
 
-pub(crate) fn fsync_dir_fd(fd: &impl AsFd, label: &str) -> Result<()> {
+fn fsync_labeled(fd: &impl AsFd, label: &str) -> Result<()> {
     #[cfg(test)]
     fsync_fault::check(label)?;
     fsync(fd).map_err(|e| LenrekError::Io(format!("fsync {label}: {e}")))
+}
+
+pub(crate) fn fsync_dir_fd(fd: &impl AsFd, label: &str) -> Result<()> {
+    fsync_labeled(fd, label)
 }
 
 pub struct SafeDir {
@@ -133,6 +137,31 @@ impl SafeDir {
                 Ok((pfd, leaf.to_string()))
             }
         }
+    }
+
+    fn open_parent_chain(&self, rel: &str) -> Result<Option<(Vec<OwnedFd>, String)>> {
+        let norm = normalize_rel_path(rel)?;
+        let mut dirs = vec![self.dup_fd()?];
+        let Some((parent, leaf)) = norm.rsplit_once('/') else {
+            return Ok(Some((dirs, norm)));
+        };
+        for seg in parent.split('/') {
+            let next = match openat(
+                dirs.last().unwrap(),
+                seg,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(fd) => fd,
+                Err(Errno::NOENT | Errno::NOTDIR | Errno::LOOP) => return Ok(None),
+                Err(e) => return Err(io_err(e)),
+            };
+            if fstat(&next).map_err(io_err)?.st_dev != self.root_dev {
+                return Err(LenrekError::Invalid("cross-device parent".into()));
+            }
+            dirs.push(next);
+        }
+        Ok(Some((dirs, leaf.to_string())))
     }
 
     pub fn open_parent_create(&self, rel: &str) -> Result<(OwnedFd, String)> {
@@ -640,13 +669,13 @@ fn ensure_dir_writable(dir_fd: &impl AsFd) {
     }
 }
 
-fn entry_matches_disk(
+fn match_live_entry(
     root_dev: u64,
     pfd: &OwnedFd,
     leaf: &str,
     st: Stat,
     expected: &Entry,
-) -> Result<bool> {
+) -> Result<Option<Option<OwnedFd>>> {
     let ft = FileType::from_raw_mode(st.st_mode as _);
     match expected {
         Entry::File { sha256, exec } => {
@@ -654,7 +683,7 @@ fn entry_matches_disk(
                 || st.st_dev != root_dev
                 || ((st.st_mode & 0o111) != 0) != *exec
             {
-                return Ok(false);
+                return Ok(None);
             }
             let fd = openat(
                 pfd,
@@ -668,18 +697,59 @@ fn entry_matches_disk(
                 || fst.st_dev != root_dev
                 || ((fst.st_mode & 0o111) != 0) != *exec
             {
-                return Ok(false);
+                return Ok(None);
             }
-            Ok(hash_blob_fd(&fd)? == *sha256)
+            if hash_blob_fd(&fd)? != *sha256 {
+                return Ok(None);
+            }
+            Ok(Some(Some(fd)))
         }
         Entry::Symlink { target } => {
             if ft != FileType::Symlink {
-                return Ok(false);
+                return Ok(None);
             }
             let raw = readlinkat(pfd, leaf, Vec::new()).map_err(io_err)?;
-            Ok(raw.into_bytes() == target.as_bytes())
+            if raw.into_bytes() != target.as_bytes() {
+                return Ok(None);
+            }
+            Ok(Some(None))
         }
     }
+}
+
+fn entry_matches_disk(
+    root_dev: u64,
+    pfd: &OwnedFd,
+    leaf: &str,
+    st: Stat,
+    expected: &Entry,
+) -> Result<bool> {
+    Ok(match_live_entry(root_dev, pfd, leaf, st, expected)?.is_some())
+}
+
+/// If the live entry at `rel` already exists and matches `expected`, make it durable in-place
+/// without overwriting it: fsync the regular file fd for `Entry::File`, never open/follow
+/// `Entry::Symlink` targets, and fsync every ancestor directory link from parent up to `ws`.
+fn sync_preserved_live_entry(ws: &SafeDir, rel: &str, expected: &Entry) -> Result<bool> {
+    let Some((dirs, leaf)) = ws.open_parent_chain(rel)? else {
+        return Ok(false);
+    };
+    let pfd = dirs.last().expect("parent chain always contains ws root");
+    let st = match statat(pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(io_err(e)),
+    };
+    let Some(maybe_file_fd) = match_live_entry(ws.root_dev, pfd, &leaf, st, expected)? else {
+        return Ok(false);
+    };
+    if let Some(fd) = &maybe_file_fd {
+        fsync_labeled(fd, "apply_delta:preserve_file")?;
+    }
+    for dir_fd in dirs.iter().rev() {
+        fsync_dir_fd(dir_fd, "apply_delta:preserve_dir")?;
+    }
+    Ok(true)
 }
 
 fn ensure_no_store_delta(delta: &[DeltaEntry]) -> Result<()> {
@@ -905,19 +975,9 @@ pub fn apply_delta_disk(
     for d in put_list {
         let expected = d.new.as_ref().unwrap();
         if d.old.is_none() && source_law.is_some_and(|c1| is_ignored(c1, &d.path)) {
-            let matches = ws
-                .open_parent(&d.path)
-                .ok()
-                .and_then(|(pfd, leaf)| {
-                    statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
-                        .ok()
-                        .map(|st| (pfd, leaf, st))
-                })
-                .map(|(pfd, leaf, st)| entry_matches_disk(ws.root_dev, &pfd, &leaf, st, expected))
-                .transpose()?
-                .unwrap_or(false);
-            if matches {
-                // Reclassifying an already-existing live entry must not physically overwrite it.
+            if sync_preserved_live_entry(ws, &d.path, expected)? {
+                // Reclassifying an already-existing live entry must not physically overwrite it,
+                // while still durably fsyncing its file data (regular files) and directory links.
                 continue;
             }
             if unignored_put == UnignoredPutMode::RequireExistingMatch {
