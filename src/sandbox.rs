@@ -19,8 +19,10 @@ use rustix::mount::{MountPropagationFlags, mount_bind, mount_change};
 use rustix::process::{Signal, getgid, getppid, getuid, set_parent_process_death_signal, setsid};
 use rustix::thread::{UnshareFlags, set_no_new_privs};
 use std::collections::BTreeSet;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -300,15 +302,251 @@ fn scrubbed_env(law: &LawConfig, include_law_env: bool) -> Vec<(String, String)>
         .collect()
 }
 
-fn expand_tilde(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/")
-        && let Some(home) = std::env::var_os("HOME")
-    {
-        return PathBuf::from(home).join(rest);
-    }
-    PathBuf::from(raw)
+struct OpenedAllowEntry {
+    fd: OwnedFd,
+    is_dir: bool,
 }
 
+struct OpenedAllowlist {
+    read: Vec<OpenedAllowEntry>,
+    rw: Vec<OpenedAllowEntry>,
+}
+
+fn is_blank_allow(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_whitespace() || matches!(c, '\u{001c}'..='\u{001f}'))
+}
+
+fn validate_allow_suffix(rest: &str, kind: &str, raw: &str) -> Result<()> {
+    if rest.is_empty() {
+        return Err(LenrekError::Invalid(format!(
+            "invalid {kind} path `{raw}`: empty path suffix"
+        )));
+    }
+    for seg in rest.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return Err(LenrekError::Invalid(format!(
+                "invalid {kind} path `{raw}`: must not contain empty, `.`, or `..` segments"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn resolve_home_dir(home: Option<&OsStr>, kind: &str, raw: &str) -> Result<PathBuf> {
+    let Some(h) = home else {
+        return Err(LenrekError::Invalid(format!(
+            "cannot resolve {kind} path `{raw}`: HOME is not set"
+        )));
+    };
+    let bytes = h.as_bytes();
+    if bytes.is_empty() {
+        return Err(LenrekError::Invalid(format!(
+            "cannot resolve {kind} path `{raw}`: HOME is empty"
+        )));
+    }
+    if !bytes.starts_with(b"/") {
+        return Err(LenrekError::Invalid(format!(
+            "cannot resolve {kind} path `{raw}`: HOME must be an absolute path"
+        )));
+    }
+    if bytes.contains(&b'\0') {
+        return Err(LenrekError::Invalid(format!(
+            "cannot resolve {kind} path `{raw}`: HOME contains NUL byte"
+        )));
+    }
+    let mut normalized = Vec::with_capacity(bytes.len());
+    let mut has_segment = false;
+    for seg in bytes.split(|&b| b == b'/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if seg == b"." || seg == b".." {
+            return Err(LenrekError::Invalid(format!(
+                "cannot resolve {kind} path `{raw}`: HOME must not contain `.` or `..` segments"
+            )));
+        }
+        has_segment = true;
+        normalized.push(b'/');
+        normalized.extend_from_slice(seg);
+    }
+    if !has_segment {
+        return Err(LenrekError::Invalid(format!(
+            "cannot resolve {kind} path `{raw}`: HOME must not be `/`"
+        )));
+    }
+    Ok(PathBuf::from(OsString::from_vec(normalized)))
+}
+
+fn open_allow_entries(
+    root_fd: &OwnedFd,
+    canon_w_live: &Path,
+    w_live_id: (u64, u64),
+    entries: &[String],
+    kind: &str,
+    home: Option<&OsStr>,
+) -> Result<Vec<OpenedAllowEntry>> {
+    let mut opened = Vec::new();
+    for raw in entries {
+        if raw.contains('\0') || is_blank_allow(raw) {
+            return Err(LenrekError::Invalid(format!(
+                "invalid {kind} path `{raw}`: must be non-blank and contain no NUL"
+            )));
+        }
+        let must_be_dir = raw.ends_with('/');
+        let expanded = if raw == "~" || raw == "~/" {
+            return Err(LenrekError::Invalid(format!(
+                "invalid {kind} path `{raw}`: bare `~` or `~/` is forbidden; specify a subpath such as `~/.cargo`"
+            )));
+        } else if let Some(rest) = raw.strip_prefix("~/") {
+            if rest.is_empty() || rest.starts_with('/') {
+                return Err(LenrekError::Invalid(format!(
+                    "invalid {kind} path `{raw}`: invalid `~/` subpath"
+                )));
+            }
+            let rest = rest.strip_suffix('/').unwrap_or(rest);
+            validate_allow_suffix(rest, kind, raw)?;
+            let home_path = resolve_home_dir(home, kind, raw)?;
+            home_path.join(rest)
+        } else if let Some(rest) = raw.strip_prefix('/') {
+            let rest = rest.strip_suffix('/').unwrap_or(rest);
+            if rest.is_empty() {
+                return Err(LenrekError::Invalid(format!(
+                    "invalid {kind} path `{raw}`: blanket root `/` is forbidden"
+                )));
+            }
+            validate_allow_suffix(rest, kind, raw)?;
+            PathBuf::from("/").join(rest)
+        } else {
+            return Err(LenrekError::Invalid(format!(
+                "invalid {kind} path `{raw}`: relative paths are forbidden; use an explicit absolute path or `~/...`"
+            )));
+        };
+
+        if expanded == canon_w_live || expanded.starts_with(canon_w_live) {
+            return Err(LenrekError::Invalid(format!(
+                "invalid {kind} path `{raw}` (resolved `{}`): must lie outside workspace `{}`",
+                expanded.display(),
+                canon_w_live.display()
+            )));
+        }
+
+        let rel = expanded.strip_prefix("/").map_err(|_| {
+            LenrekError::Invalid(format!(
+                "invalid {kind} path `{raw}`: resolved path is not absolute"
+            ))
+        })?;
+        match openat2(
+            root_fd,
+            rel,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(fd) => {
+                let st = fstat(&fd).map_err(|e| {
+                    LenrekError::Invalid(format!(
+                        "invalid {kind} path `{raw}` (resolved `{}`): fstat failed: {e}",
+                        expanded.display()
+                    ))
+                })?;
+                let ft = FileType::from_raw_mode(st.st_mode as _);
+                if ft == FileType::Symlink {
+                    return Err(LenrekError::Invalid(format!(
+                        "invalid {kind} path `{raw}` (resolved `{}`): symlinks are not allowed in {kind}; declare the real target path instead",
+                        expanded.display()
+                    )));
+                }
+                if (st.st_dev, st.st_ino) == w_live_id {
+                    return Err(LenrekError::Invalid(format!(
+                        "invalid {kind} path `{raw}` (resolved `{}`): must not alias workspace `{}`",
+                        expanded.display(),
+                        canon_w_live.display()
+                    )));
+                }
+                let is_dir = ft == FileType::Directory;
+                if must_be_dir && !is_dir {
+                    return Err(LenrekError::Invalid(format!(
+                        "invalid {kind} path `{raw}` (resolved `{}`): trailing `/` requires a directory",
+                        expanded.display()
+                    )));
+                }
+                opened.push(OpenedAllowEntry { fd, is_dir });
+            }
+            Err(Errno::NOENT) => {
+                // Absent path under verified non-symlink prefix: grant zero Landlock access.
+            }
+            Err(Errno::LOOP) => {
+                return Err(LenrekError::Invalid(format!(
+                    "invalid {kind} path `{raw}` (resolved `{}`): symlinks are not allowed in {kind}; declare the real target path instead",
+                    expanded.display()
+                )));
+            }
+            Err(e) => {
+                return Err(LenrekError::Invalid(format!(
+                    "invalid {kind} path `{raw}` (resolved `{}`): {e}",
+                    expanded.display()
+                )));
+            }
+        }
+    }
+    Ok(opened)
+}
+
+fn open_probe_allowlist_with_home(
+    w_live: &Path,
+    read_allow: &[String],
+    rw_allow: &[String],
+    home: Option<&OsStr>,
+) -> Result<OpenedAllowlist> {
+    let canon_w_live = fs::canonicalize(w_live)?;
+    let w_live_fd = open(
+        &canon_w_live,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| LenrekError::Io(format!("open workspace `{}`: {e}", canon_w_live.display())))?;
+    let w_live_st = fstat(&w_live_fd).map_err(|e| {
+        LenrekError::Io(format!("fstat workspace `{}`: {e}", canon_w_live.display()))
+    })?;
+    let w_live_id = (w_live_st.st_dev, w_live_st.st_ino);
+    let root_fd = open(
+        "/",
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| LenrekError::Io(format!("open `/`: {e}")))?;
+
+    let read = open_allow_entries(
+        &root_fd,
+        &canon_w_live,
+        w_live_id,
+        read_allow,
+        "read_allow",
+        home,
+    )?;
+    let rw = open_allow_entries(
+        &root_fd,
+        &canon_w_live,
+        w_live_id,
+        rw_allow,
+        "rw_allow",
+        home,
+    )?;
+    Ok(OpenedAllowlist { read, rw })
+}
+
+fn open_probe_allowlist(
+    w_live: &Path,
+    read_allow: &[String],
+    rw_allow: &[String],
+) -> Result<OpenedAllowlist> {
+    let home = std::env::var_os("HOME");
+    open_probe_allowlist_with_home(w_live, read_allow, rw_allow, home.as_deref())
+}
+
+// Strictly for hardcoded OS runtime `sys_ro` paths (which legitimately traverse distro symlinks).
+// User `read_allow` / `rw_allow` MUST NEVER be passed here.
 fn add_landlock_opt(
     rs: RulesetCreated,
     p: &Path,
@@ -370,15 +608,22 @@ fn apply_landlock(
         "/dev/urandom",
         "/dev/fd",
     ];
-    for p in sys_ro
-        .into_iter()
-        .map(PathBuf::from)
-        .chain(read_allow.iter().map(|s| expand_tilde(s)))
-    {
-        rs = add_landlock_opt(rs, &p, ro_dir, ro_file)?;
+    for p in sys_ro {
+        rs = add_landlock_opt(rs, Path::new(p), ro_dir, ro_file)?;
     }
-    for p in rw_allow.iter().map(|s| expand_tilde(s)) {
-        rs = add_landlock_opt(rs, &p, rw_dir, rw_file)?;
+    let allow = open_probe_allowlist(w_live, read_allow, rw_allow)
+        .map_err(|e| std::io::Error::other(e.to_string()))?;
+    for entry in allow.read {
+        let acc = if entry.is_dir { ro_dir } else { ro_file };
+        rs = rs
+            .add_rule(PathBeneath::new(entry.fd, acc))
+            .map_err(std::io::Error::other)?;
+    }
+    for entry in allow.rw {
+        let acc = if entry.is_dir { rw_dir } else { rw_file };
+        rs = rs
+            .add_rule(PathBeneath::new(entry.fd, acc))
+            .map_err(std::io::Error::other)?;
     }
     for (p, acc) in [
         (
@@ -720,6 +965,7 @@ pub fn run_probes(
 ) -> Result<ProbeReport> {
     let spec = auth.spec();
     let w_live = fs::canonicalize(ws_path)?;
+    let _ = open_probe_allowlist(&w_live, &spec.law.read_allow, &spec.law.rw_allow)?;
     let mut passed_set = BTreeSet::new();
     let mut outcomes = Vec::with_capacity(spec.invariant.len());
 
@@ -768,4 +1014,438 @@ pub fn run_probes(
 
     let metrics = compute_energy(spec, &passed_set)?;
     Ok(ProbeReport { metrics, outcomes })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    use tempfile::TempDir;
+
+    struct ChmodGuard {
+        path: PathBuf,
+        mode: u32,
+    }
+
+    impl Drop for ChmodGuard {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
+        }
+    }
+
+    fn assert_both_rejected(
+        w_live: &Path,
+        entry: &str,
+        home: Option<&OsStr>,
+        expected_substr: &str,
+        ctx: &str,
+    ) {
+        let e = vec![entry.to_string()];
+        let r_ro = open_probe_allowlist_with_home(w_live, &e, &[], home);
+        match r_ro {
+            Err(LenrekError::Invalid(msg)) => assert!(
+                msg.contains(expected_substr) && msg.contains("read_allow"),
+                "read_allow `{entry}` ({ctx}) error `{msg}` did not contain `{expected_substr}`"
+            ),
+            other => panic!(
+                "read_allow should reject `{entry}` ({ctx}), got: {:?}",
+                other.map(|a| a.read.len())
+            ),
+        }
+        let r_rw = open_probe_allowlist_with_home(w_live, &[], &e, home);
+        match r_rw {
+            Err(LenrekError::Invalid(msg)) => assert!(
+                msg.contains(expected_substr) && msg.contains("rw_allow"),
+                "rw_allow `{entry}` ({ctx}) error `{msg}` did not contain `{expected_substr}`"
+            ),
+            other => panic!(
+                "rw_allow should reject `{entry}` ({ctx}), got: {:?}",
+                other.map(|a| a.rw.len())
+            ),
+        }
+    }
+
+    #[test]
+    fn h1_allowlist_valid_grants_and_enoent_skip() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let ws_sibling = root.join("ws_sibling");
+        let home = root.join("home");
+        let abs_dir = root.join("abs_dir");
+        let abs_file = root.join("abs_file.txt");
+        let home_dir = home.join(".cargo");
+        let home_file = home.join("tool.conf");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ws_sibling).unwrap();
+        fs::create_dir_all(&home_dir).unwrap();
+        fs::create_dir_all(&abs_dir).unwrap();
+        fs::write(&abs_file, "abs\n").unwrap();
+        fs::write(&home_file, "home\n").unwrap();
+
+        let abs_dir_s = abs_dir.to_str().unwrap().to_string();
+        let abs_dir_slash = format!("{abs_dir_s}/");
+        let abs_file_s = abs_file.to_str().unwrap().to_string();
+        let ws_sibling_s = ws_sibling.to_str().unwrap().to_string();
+        let absent_abs = root.join("does_not_exist").to_str().unwrap().to_string();
+        let absent_abs_slash = format!("{absent_abs}/");
+
+        // Absolute grants succeed even when HOME is None; absent paths under real prefix yield 0 rules.
+        let al_abs = open_probe_allowlist_with_home(
+            &ws,
+            &[
+                abs_dir_s.clone(),
+                abs_dir_slash.clone(),
+                abs_file_s.clone(),
+                ws_sibling_s.clone(),
+                absent_abs.clone(),
+                absent_abs_slash.clone(),
+            ],
+            &[abs_dir_s.clone(), abs_file_s.clone(), absent_abs],
+            None,
+        )
+        .unwrap();
+        assert_eq!(al_abs.read.len(), 4);
+        assert!(al_abs.read[0].is_dir);
+        assert!(al_abs.read[1].is_dir);
+        assert!(!al_abs.read[2].is_dir);
+        assert!(al_abs.read[3].is_dir);
+        assert_eq!(al_abs.rw.len(), 2);
+        assert!(al_abs.rw[0].is_dir);
+        assert!(!al_abs.rw[1].is_dir);
+
+        // Verify returned FD identity matches target inode (single-lookup guarantee).
+        let dir_st = fstat(&al_abs.read[0].fd).unwrap();
+        let dir_meta = fs::symlink_metadata(&abs_dir).unwrap();
+        assert_eq!(
+            (dir_st.st_dev, dir_st.st_ino),
+            (dir_meta.dev(), dir_meta.ino())
+        );
+        let file_st = fstat(&al_abs.rw[1].fd).unwrap();
+        let file_meta = fs::symlink_metadata(&abs_file).unwrap();
+        assert_eq!(
+            (file_st.st_dev, file_st.st_ino),
+            (file_meta.dev(), file_meta.ino())
+        );
+
+        // ~/... grants with normalized trailing/duplicate slashes in HOME + ENOENT skip.
+        let messy_home = format!("//{}///", home.to_str().unwrap().trim_start_matches('/'));
+        let al_home = open_probe_allowlist_with_home(
+            &ws,
+            &[
+                "~/.cargo".into(),
+                "~/.cargo/".into(),
+                "~/tool.conf".into(),
+                "~/.rustup".into(),
+                "~/.missing_dir/".into(),
+            ],
+            &["~/.cargo".into(), "~/tool.conf".into(), "~/.absent".into()],
+            Some(OsStr::new(&messy_home)),
+        )
+        .unwrap();
+        assert_eq!(al_home.read.len(), 3);
+        assert!(al_home.read[0].is_dir);
+        assert!(al_home.read[1].is_dir);
+        assert!(!al_home.read[2].is_dir);
+        assert_eq!(al_home.rw.len(), 2);
+        assert!(al_home.rw[0].is_dir);
+        assert!(!al_home.rw[1].is_dir);
+    }
+
+    #[test]
+    fn h1_allowlist_rejects_bad_syntax_home_workspace_symlinks_and_errors() {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let ws_sub = ws.join("sub");
+        let home = root.join("home");
+        let real_dir = root.join("real_dir");
+        let real_file = root.join("real_file.txt");
+        let home_file = home.join("f.txt");
+        fs::create_dir_all(&ws_sub).unwrap();
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&real_dir).unwrap();
+        fs::write(&real_file, "x\n").unwrap();
+        fs::write(real_dir.join("leaf.txt"), "y\n").unwrap();
+        fs::write(&home_file, "z\n").unwrap();
+
+        let home_os = home.as_os_str();
+
+        // Syntax rejections (blank/NUL, relative, bare ~/~, ~//, ./.., //, blanket /)
+        for (bad, expected) in [
+            ("", "non-blank"),
+            ("   ", "non-blank"),
+            ("\u{001c}", "non-blank"),
+            ("/tmp/a\0b", "non-blank"),
+            ("cache", "relative paths are forbidden"),
+            ("./a", "relative paths are forbidden"),
+            ("../b", "relative paths are forbidden"),
+            ("~other/x", "relative paths are forbidden"),
+            (" /tmp/a", "relative paths are forbidden"),
+            ("~", "bare `~` or `~/` is forbidden"),
+            ("~/", "bare `~` or `~/` is forbidden"),
+            ("~//etc", "invalid `~/` subpath"),
+            ("~//", "invalid `~/` subpath"),
+            ("~/.", "must not contain empty, `.`, or `..` segments"),
+            ("~/..", "must not contain empty, `.`, or `..` segments"),
+            ("~/./", "must not contain empty, `.`, or `..` segments"),
+            ("~/a/.", "must not contain empty, `.`, or `..` segments"),
+            ("~/a/..", "must not contain empty, `.`, or `..` segments"),
+            ("~/a//b", "must not contain empty, `.`, or `..` segments"),
+            ("~/a//", "must not contain empty, `.`, or `..` segments"),
+            ("/", "blanket root `/` is forbidden"),
+            ("//", "blanket root `/` is forbidden"),
+            ("///", "must not contain empty, `.`, or `..` segments"),
+            ("//etc", "must not contain empty, `.`, or `..` segments"),
+            ("/.", "must not contain empty, `.`, or `..` segments"),
+            ("/..", "must not contain empty, `.`, or `..` segments"),
+            ("/tmp/.", "must not contain empty, `.`, or `..` segments"),
+            ("/tmp/..", "must not contain empty, `.`, or `..` segments"),
+            ("/tmp/./a", "must not contain empty, `.`, or `..` segments"),
+            (
+                "/tmp/../etc",
+                "must not contain empty, `.`, or `..` segments",
+            ),
+            ("/tmp//a", "must not contain empty, `.`, or `..` segments"),
+            ("/tmp/a//", "must not contain empty, `.`, or `..` segments"),
+        ] {
+            assert_both_rejected(&ws, bad, Some(home_os), expected, "syntax");
+        }
+
+        // Invalid HOME values for ~/...
+        assert_both_rejected(&ws, "~/.cargo", None, "HOME is not set", "unset HOME");
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::new("")),
+            "HOME is empty",
+            "empty HOME",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::new("relative/home")),
+            "HOME must be an absolute path",
+            "relative HOME",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::new("./home")),
+            "HOME must be an absolute path",
+            "dot-relative HOME",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::new("/")),
+            "HOME must not be `/`",
+            "root HOME",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::new("///")),
+            "HOME must not be `/`",
+            "multi-slash root HOME",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::new("/tmp/a/../b")),
+            "HOME must not contain `.` or `..` segments",
+            "HOME with ..",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::new("/tmp/./b")),
+            "HOME must not contain `.` or `..` segments",
+            "HOME with .",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/.cargo",
+            Some(OsStr::from_bytes(b"/tmp/h\0x")),
+            "HOME contains NUL byte",
+            "HOME with NUL",
+        );
+
+        // Workspace boundary rejections (== w_live, inside w_live, existing or absent, via HOME == w_live)
+        assert_both_rejected(
+            &ws,
+            ws.to_str().unwrap(),
+            Some(home_os),
+            "must lie outside workspace",
+            "eq w_live",
+        );
+        assert_both_rejected(
+            &ws,
+            &format!("{}/", ws.to_str().unwrap()),
+            Some(home_os),
+            "must lie outside workspace",
+            "eq w_live trailing slash",
+        );
+        assert_both_rejected(
+            &ws,
+            ws_sub.to_str().unwrap(),
+            Some(home_os),
+            "must lie outside workspace",
+            "inside w_live",
+        );
+        assert_both_rejected(
+            &ws,
+            ws.join("nonexistent").to_str().unwrap(),
+            Some(home_os),
+            "must lie outside workspace",
+            "absent inside w_live",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/sub",
+            Some(ws.as_os_str()),
+            "must lie outside workspace",
+            "HOME == w_live",
+        );
+
+        // Symlinked w_live passed directly still canonicalizes and rejects canonical w_live & descendants.
+        let ws_link = root.join("ws_link");
+        symlink(&ws, &ws_link).unwrap();
+        assert_both_rejected(
+            &ws_link,
+            ws.to_str().unwrap(),
+            Some(home_os),
+            "must lie outside workspace",
+            "symlinked w_live rejects canonical w_live",
+        );
+        assert_both_rejected(
+            &ws_link,
+            ws_sub.to_str().unwrap(),
+            Some(home_os),
+            "must lie outside workspace",
+            "symlinked w_live rejects canonical descendant",
+        );
+        assert_both_rejected(
+            &ws_link,
+            ws_link.to_str().unwrap(),
+            Some(home_os),
+            "symlinks are not allowed",
+            "symlinked w_live rejects symlink path itself",
+        );
+
+        // Symlink rejections (leaf dir, leaf file, dangling leaf, intermediate with existing/missing leaf, symlinked HOME)
+        let sym_dir = root.join("sym_dir");
+        let sym_file = root.join("sym_file");
+        let sym_dangling = root.join("sym_dangling");
+        symlink(&real_dir, &sym_dir).unwrap();
+        symlink(&real_file, &sym_file).unwrap();
+        symlink(root.join("no_such_target"), &sym_dangling).unwrap();
+
+        assert_both_rejected(
+            &ws,
+            sym_dir.to_str().unwrap(),
+            Some(home_os),
+            "symlinks are not allowed",
+            "leaf dir symlink",
+        );
+        assert_both_rejected(
+            &ws,
+            &format!("{}/", sym_dir.to_str().unwrap()),
+            Some(home_os),
+            "symlinks are not allowed",
+            "leaf dir symlink with slash",
+        );
+        assert_both_rejected(
+            &ws,
+            sym_file.to_str().unwrap(),
+            Some(home_os),
+            "symlinks are not allowed",
+            "leaf file symlink",
+        );
+        assert_both_rejected(
+            &ws,
+            sym_dangling.to_str().unwrap(),
+            Some(home_os),
+            "symlinks are not allowed",
+            "dangling leaf symlink",
+        );
+        assert_both_rejected(
+            &ws,
+            sym_dir.join("leaf.txt").to_str().unwrap(),
+            Some(home_os),
+            "symlinks are not allowed",
+            "intermediate symlink existing leaf",
+        );
+        assert_both_rejected(
+            &ws,
+            sym_dir.join("missing.txt").to_str().unwrap(),
+            Some(home_os),
+            "symlinks are not allowed",
+            "intermediate symlink missing leaf",
+        );
+        assert_both_rejected(
+            &ws,
+            sym_dangling.join("missing.txt").to_str().unwrap(),
+            Some(home_os),
+            "symlinks are not allowed",
+            "intermediate dangling symlink",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/leaf.txt",
+            Some(sym_dir.as_os_str()),
+            "symlinks are not allowed",
+            "symlinked HOME",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/missing.txt",
+            Some(sym_dir.as_os_str()),
+            "symlinks are not allowed",
+            "symlinked HOME missing leaf",
+        );
+
+        // Trailing `/` on regular file (absolute and via ~/)
+        assert_both_rejected(
+            &ws,
+            &format!("{}/", real_file.to_str().unwrap()),
+            Some(home_os),
+            "trailing `/` requires a directory",
+            "trailing slash on regular file",
+        );
+        assert_both_rejected(
+            &ws,
+            "~/f.txt/",
+            Some(home_os),
+            "trailing `/` requires a directory",
+            "trailing slash on ~/ regular file",
+        );
+
+        // Intermediate regular file (ENOTDIR) must fail closed, never skipped
+        let notdir_msg = Errno::NOTDIR.to_string();
+        assert_both_rejected(
+            &ws,
+            real_file.join("child").to_str().unwrap(),
+            Some(home_os),
+            &notdir_msg,
+            "ENOTDIR intermediate regular file",
+        );
+
+        // 0000 intermediate dir (EACCES) must fail closed, never skipped
+        let locked_dir = root.join("locked_dir");
+        fs::create_dir_all(locked_dir.join("child")).unwrap();
+        fs::set_permissions(&locked_dir, fs::Permissions::from_mode(0o000)).unwrap();
+        let _restore = ChmodGuard {
+            path: locked_dir.clone(),
+            mode: 0o700,
+        };
+        let access_msg = Errno::ACCESS.to_string();
+        assert_both_rejected(
+            &ws,
+            locked_dir.join("child").to_str().unwrap(),
+            Some(home_os),
+            &access_msg,
+            "EACCES 0000 intermediate dir",
+        );
+    }
 }

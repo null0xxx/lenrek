@@ -5901,3 +5901,786 @@ fn t5_crashed_work_and_tmp_reaping_preserves_active_run_and_zero_write() {
     );
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
+
+#[derive(Clone, Copy)]
+enum HomeEnv<'a> {
+    Set(&'a Path),
+    Raw(&'a str),
+    Unset,
+}
+
+fn run_lenrek_home_env(
+    ws: &Path,
+    cache: &Path,
+    home_env: HomeEnv<'_>,
+    args: &[&str],
+    stdin_data: Option<&str>,
+) -> Output {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .current_dir(ws)
+        .env("XDG_RUNTIME_DIR", cache)
+        .env("XDG_CACHE_HOME", cache)
+        .stdin(if stdin_data.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    match home_env {
+        HomeEnv::Set(p) => {
+            cmd.env("HOME", p);
+        }
+        HomeEnv::Raw(s) => {
+            cmd.env("HOME", s);
+        }
+        HomeEnv::Unset => {
+            cmd.env_remove("HOME");
+        }
+    }
+    let mut child = cmd.spawn().expect("spawn lenrek");
+    if let Some(data) = stdin_data
+        && let Some(mut sin) = child.stdin.take()
+    {
+        sin.write_all(data.as_bytes()).unwrap();
+    }
+    child.wait_with_output().expect("wait lenrek")
+}
+
+fn seed_historical_schema_v1_genesis(ws: &Path, toml_body: &str, extra_files: &[(&str, &str)]) {
+    let spec: lenrek::kernel::LawSpec = toml::from_str(toml_body).unwrap();
+    let objs_dir = ws.join(".lenrek/objects");
+    let nodes_dir = ws.join(".lenrek/nodes");
+    fs::create_dir_all(&objs_dir).unwrap();
+    fs::create_dir_all(&nodes_dir).unwrap();
+
+    let mut u0 = Tree::new();
+    let mut insert_file = |rel: &str, body: &str| {
+        fs::write(ws.join(rel), body).unwrap();
+        let sha = hash_blob(body.as_bytes());
+        fs::write(objs_dir.join(&sha), body.as_bytes()).unwrap();
+        u0.insert(
+            rel.to_string(),
+            Entry::File {
+                sha256: sha,
+                exec: false,
+            },
+        );
+    };
+    insert_file("lenrek.toml", toml_body);
+    for (rel, body) in extra_files {
+        insert_file(rel, body);
+    }
+
+    let (w0, p0) = project(&u0, &spec.law);
+    let mut passed: Vec<String> = spec.invariant.iter().map(|i| i.name.clone()).collect();
+    passed.sort();
+    let delta: Vec<DeltaEntry> = u0
+        .iter()
+        .map(|(k, v)| DeltaEntry {
+            path: k.clone(),
+            old: None,
+            new: Some(v.clone()),
+        })
+        .collect();
+    let n0 = ProofNode {
+        version: SCHEMA_VERSION,
+        kind: StepKind::Genesis,
+        parent: None,
+        message: Some("historical schema v1 genesis".to_string()),
+        w1: hash_world(&Tree::new()).unwrap(),
+        w2: hash_world(&w0).unwrap(),
+        l1: hash_law(&Tree::new()).unwrap(),
+        l2: hash_law(&p0).unwrap(),
+        before: None,
+        after: Metrics { energy: 0, passed },
+        confirmation: Confirmation::LawAmend,
+        delta,
+        node_hash: String::new(),
+    }
+    .seal()
+    .unwrap();
+    fs::write(
+        nodes_dir.join(format!("{}.json", n0.node_hash)),
+        serde_json::to_vec_pretty(&n0).unwrap(),
+    )
+    .unwrap();
+    fs::write(ws.join(".lenrek/HEAD"), format!("{}\n", n0.node_hash)).unwrap();
+}
+
+#[test]
+fn h1_legitimate_narrow_allowlist_grants_and_confinement() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws = root.join("ws");
+    let cache = root.join("cache");
+    let home = root.join("home");
+    let abs_ro_dir = root.join("abs_ro_dir");
+    let abs_ro_file = root.join("abs_ro_file.txt");
+    let abs_rw_dir = root.join("abs_rw_dir");
+    let abs_rw_file = root.join("abs_rw_file.txt");
+    let home_ro_dir = home.join(".ro_dir");
+    let home_ro_file = home.join("ro_file.txt");
+    let home_rw_dir = home.join(".rw_dir");
+    let home_rw_file = home.join("rw_file.txt");
+    let sibling_secret = root.join("sibling_secret.txt");
+    let home_secret = home.join("home_secret.txt");
+
+    for d in [
+        &ws,
+        &cache,
+        &home,
+        &abs_ro_dir,
+        &abs_rw_dir,
+        &home_ro_dir,
+        &home_rw_dir,
+    ] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::write(abs_ro_dir.join("in.txt"), "ABS_RO_DIR\n").unwrap();
+    fs::write(&abs_ro_file, "ABS_RO_FILE\n").unwrap();
+    fs::write(&abs_rw_file, "init\n").unwrap();
+    fs::write(home_ro_dir.join("in.txt"), "HOME_RO_DIR\n").unwrap();
+    fs::write(&home_ro_file, "HOME_RO_FILE\n").unwrap();
+    fs::write(&home_rw_file, "init\n").unwrap();
+    fs::write(&sibling_secret, "TOP_SECRET_SIBLING\n").unwrap();
+    fs::write(&home_secret, "TOP_SECRET_HOME\n").unwrap();
+
+    // 1. Narrow grants (abs dir with trailing `/`, abs file, ~/ dir, ~/ file, plus ENOENT portable entries)
+    //    succeed for both read_allow and rw_allow, interactively and under --trust-law.
+    let probe_ok_cmd = format!(
+        "grep -qx ABS_RO_DIR '{}' && \
+         grep -qx ABS_RO_FILE '{}' && \
+         grep -qx HOME_RO_DIR '{}' && \
+         grep -qx HOME_RO_FILE '{}' && \
+         printf 'rw1\\n' > '{}' && \
+         printf 'rw2\\n' > '{}' && \
+         printf 'rw3\\n' > '{}' && \
+         printf 'rw4\\n' > '{}'",
+        abs_ro_dir.join("in.txt").display(),
+        abs_ro_file.display(),
+        home_ro_dir.join("in.txt").display(),
+        home_ro_file.display(),
+        abs_rw_dir.join("out.txt").display(),
+        abs_rw_file.display(),
+        home_rw_dir.join("out.txt").display(),
+        home_rw_file.display(),
+    );
+    let absent_abs = root.join("absent_portable");
+    let cfg_ok = format!(
+        "[law]\n\
+         collapse = \"auto\"\n\
+         read_allow = [\"{}/\", \"{}\", \"~/.ro_dir/\", \"~/ro_file.txt\", \"~/.absent_ro\"]\n\
+         rw_allow = [\"{}\", \"{}\", \"~/.rw_dir\", \"~/rw_file.txt\", \"{}\"]\n\n\
+         [[invariant]]\n\
+         name = \"narrow_ok\"\n\
+         cmd = [\"sh\", \"-c\", {:?}]\n\
+         weight = 10\n",
+        abs_ro_dir.display(),
+        abs_ro_file.display(),
+        abs_rw_dir.display(),
+        abs_rw_file.display(),
+        absent_abs.display(),
+        probe_ok_cmd,
+    );
+    fs::write(ws.join("lenrek.toml"), &cfg_ok).unwrap();
+
+    let st_trust = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
+    assert_eq!(
+        st_trust.status.code(),
+        Some(0),
+        "narrow grants failed under --trust-law: {}",
+        String::from_utf8_lossy(&st_trust.stderr)
+    );
+    assert!(String::from_utf8_lossy(&st_trust.stdout).contains("EQUILIBRIUM (E=0)"));
+    assert_eq!(
+        fs::read_to_string(abs_rw_dir.join("out.txt")).unwrap(),
+        "rw1\n"
+    );
+    assert_eq!(fs::read_to_string(&abs_rw_file).unwrap(), "rw2\n");
+    assert_eq!(
+        fs::read_to_string(home_rw_dir.join("out.txt")).unwrap(),
+        "rw3\n"
+    );
+    assert_eq!(fs::read_to_string(&home_rw_file).unwrap(), "rw4\n");
+
+    // 2. Siblings outside allowlist remain denied for both read and write under --trust-law.
+    for (label, cmd_str) in [
+        (
+            "read_sibling",
+            format!("cat '{}'", sibling_secret.display()),
+        ),
+        (
+            "write_sibling",
+            format!("echo pwn > '{}'", sibling_secret.display()),
+        ),
+        (
+            "read_home_sibling",
+            format!("cat '{}'", home_secret.display()),
+        ),
+        (
+            "write_home_sibling",
+            format!("echo pwn > '{}'", home_secret.display()),
+        ),
+    ] {
+        let cfg = format!(
+            "[law]\n\
+             read_allow = [\"{}\", \"{}\", \"~/.ro_dir\", \"~/ro_file.txt\"]\n\
+             rw_allow = [\"{}\", \"{}\", \"~/.rw_dir\", \"~/rw_file.txt\"]\n\n\
+             [[invariant]]\n\
+             name = \"{label}\"\n\
+             cmd = [\"sh\", \"-c\", {:?}]\n\
+             weight = 10\n",
+            abs_ro_dir.display(),
+            abs_ro_file.display(),
+            abs_rw_dir.display(),
+            abs_rw_file.display(),
+            cmd_str,
+        );
+        fs::write(ws.join("lenrek.toml"), &cfg).unwrap();
+        let out = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "sibling access `{label}` must be denied by Landlock: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    assert_eq!(
+        fs::read_to_string(&sibling_secret).unwrap(),
+        "TOP_SECRET_SIBLING\n"
+    );
+    assert_eq!(
+        fs::read_to_string(&home_secret).unwrap(),
+        "TOP_SECRET_HOME\n"
+    );
+
+    // 3. read_allow remains strictly read-only under --trust-law (both abs and ~/ dir/file).
+    for (label, target) in [
+        ("ro_abs_dir", abs_ro_dir.join("pwn.txt")),
+        ("ro_abs_file", abs_ro_file.clone()),
+        ("ro_home_dir", home_ro_dir.join("pwn.txt")),
+        ("ro_home_file", home_ro_file.clone()),
+    ] {
+        let cfg = format!(
+            "[law]\n\
+             read_allow = [\"{}\", \"{}\", \"~/.ro_dir\", \"~/ro_file.txt\"]\n\n\
+             [[invariant]]\n\
+             name = \"{label}\"\n\
+             cmd = [\"sh\", \"-c\", {:?}]\n\
+             weight = 10\n",
+            abs_ro_dir.display(),
+            abs_ro_file.display(),
+            format!("echo pwn > '{}'", target.display()),
+        );
+        fs::write(ws.join("lenrek.toml"), &cfg).unwrap();
+        let out = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "write to read_allow `{label}` must be denied"
+        );
+    }
+    assert!(!abs_ro_dir.join("pwn.txt").exists());
+    assert_eq!(fs::read_to_string(&abs_ro_file).unwrap(), "ABS_RO_FILE\n");
+    assert!(!home_ro_dir.join("pwn.txt").exists());
+    assert_eq!(fs::read_to_string(&home_ro_file).unwrap(), "HOME_RO_FILE\n");
+
+    // 4. Same confinement holds across `init` and `run --trust-law` (Actor never inherits Probe allowlists).
+    fs::write(ws.join("lenrek.toml"), &cfg_ok).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+    let actor_exfil = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "sh",
+            "-c",
+            &format!("cat '{}' > stolen.txt", abs_ro_file.display()),
+        ],
+        None,
+    );
+    assert_eq!(
+        actor_exfil.status.code(),
+        Some(1),
+        "Actor exfil should be rejected with exit 1, got {:?}: {}",
+        actor_exfil.status.code(),
+        String::from_utf8_lossy(&actor_exfil.stderr)
+    );
+    assert!(!ws.join("stolen.txt").exists());
+}
+
+#[test]
+fn h1_invalid_allowlist_fails_closed_before_probes_run() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws = root.join("ws");
+    let cache = root.join("cache");
+    let home = root.join("home");
+    let sentinel_dir = root.join("sentinel_dir");
+    let sentinel_file = sentinel_dir.join("probe_ran");
+    let leak_file = sentinel_dir.join("leaked.txt");
+    let secret_file = root.join("host_secret.txt");
+    let real_host_dir = root.join("real_host_dir");
+
+    for d in [&ws, &cache, &home, &sentinel_dir, &real_host_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    fs::create_dir_all(home.join(".cargo")).unwrap();
+    fs::write(&secret_file, "HOST_SECRET_A09\n").unwrap();
+    fs::write(home.join("secret.txt"), "HOME_SECRET_A09\n").unwrap();
+    fs::write(real_host_dir.join("target.txt"), "TARGET_SECRET\n").unwrap();
+
+    // Plant workspace symlinks for A09 relative & HOME-fallback escape tests.
+    std::os::unix::fs::symlink(&secret_file, ws.join("cache")).unwrap();
+    std::os::unix::fs::symlink(&secret_file, ws.join(".cargo")).unwrap();
+    fs::create_dir_all(ws.join("relhome")).unwrap();
+    std::os::unix::fs::symlink(&secret_file, ws.join("relhome/.cargo")).unwrap();
+
+    // Plant host symlinks (leaf, dangling, intermediate).
+    let leaf_sym = root.join("leaf_sym");
+    let dangling_sym = root.join("dangling_sym");
+    let dir_sym = root.join("dir_sym");
+    std::os::unix::fs::symlink(&secret_file, &leaf_sym).unwrap();
+    std::os::unix::fs::symlink(root.join("no_such_target"), &dangling_sym).unwrap();
+    std::os::unix::fs::symlink(&real_host_dir, &dir_sym).unwrap();
+
+    let assert_rejected_before_probe = |label: &str,
+                                        bad_entry: &str,
+                                        home_env: HomeEnv<'_>,
+                                        expected_err: &str| {
+        let probe_cmd = format!(
+            "printf ran > '{}'; cat '{}' > '{}' 2>/dev/null || true",
+            sentinel_file.display(),
+            secret_file.display(),
+            leak_file.display()
+        );
+        for field in ["read_allow", "rw_allow"] {
+            let _ = fs::remove_file(&sentinel_file);
+            let _ = fs::remove_file(&leak_file);
+            let cfg = if field == "read_allow" {
+                format!(
+                    "[law]\nread_allow = [{bad_entry:?}]\nrw_allow = [{:?}]\n\n\
+                         [[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", {probe_cmd:?}]\nweight = 10\n",
+                    sentinel_dir.display().to_string(),
+                )
+            } else {
+                format!(
+                    "[law]\nrw_allow = [{:?}, {bad_entry:?}]\n\n\
+                         [[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", {probe_cmd:?}]\nweight = 10\n",
+                    sentinel_dir.display().to_string(),
+                )
+            };
+            fs::write(ws.join("lenrek.toml"), &cfg).unwrap();
+            let out = run_lenrek_home_env(&ws, &cache, home_env, &["status", "--trust-law"], None);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "[{label}/{field}] expected exit 2, got {:?}, stdout={}, stderr={stderr}",
+                out.status.code(),
+                String::from_utf8_lossy(&out.stdout),
+            );
+            assert!(
+                stderr.contains(field) && stderr.contains(expected_err),
+                "[{label}/{field}] stderr `{stderr}` did not contain `{field}` and `{expected_err}`"
+            );
+            assert!(
+                !sentinel_file.exists(),
+                "[{label}/{field}] probe ran despite invalid allowlist entry `{bad_entry}`!"
+            );
+            assert!(
+                !leak_file.exists(),
+                "[{label}/{field}] secret leaked via `{bad_entry}`!"
+            );
+        }
+    };
+
+    // 1. Relative path + workspace symlink escape (A09)
+    assert_rejected_before_probe(
+        "rel_a09",
+        "cache",
+        HomeEnv::Set(&home),
+        "relative paths are forbidden",
+    );
+    assert_rejected_before_probe(
+        "rel_dot",
+        "./cache",
+        HomeEnv::Set(&home),
+        "relative paths are forbidden",
+    );
+    assert_rejected_before_probe(
+        "rel_parent",
+        "../host_secret.txt",
+        HomeEnv::Set(&home),
+        "relative paths are forbidden",
+    );
+
+    // 2. Bare `~` and `~/`
+    assert_rejected_before_probe(
+        "bare_tilde",
+        "~",
+        HomeEnv::Set(&home),
+        "bare `~` or `~/` is forbidden",
+    );
+    assert_rejected_before_probe(
+        "bare_tilde_slash",
+        "~/",
+        HomeEnv::Set(&home),
+        "bare `~` or `~/` is forbidden",
+    );
+
+    // 3. `~/...` with unset HOME, empty HOME="", relative HOME, root HOME (with planted ws/.cargo symlink!)
+    assert_rejected_before_probe(
+        "tilde_unset_home",
+        "~/.cargo",
+        HomeEnv::Unset,
+        "HOME is not set",
+    );
+    assert_rejected_before_probe(
+        "tilde_empty_home",
+        "~/.cargo",
+        HomeEnv::Raw(""),
+        "HOME is empty",
+    );
+    assert_rejected_before_probe(
+        "tilde_relative_home",
+        "~/.cargo",
+        HomeEnv::Raw("relhome"),
+        "HOME must be an absolute path",
+    );
+    assert_rejected_before_probe(
+        "tilde_root_home",
+        "~/.cargo",
+        HomeEnv::Raw("/"),
+        "HOME must not be `/`",
+    );
+
+    // 4. `..` traversal, `~//etc`, blanket `/`, path == w_live, path inside w_live
+    assert_rejected_before_probe(
+        "tilde_dotdot",
+        "~/.cargo/../secret.txt",
+        HomeEnv::Set(&home),
+        "must not contain empty, `.`, or `..` segments",
+    );
+    let abs_dotdot = format!("{}/../host_secret.txt", home.display());
+    assert_rejected_before_probe(
+        "abs_dotdot",
+        &abs_dotdot,
+        HomeEnv::Set(&home),
+        "must not contain empty, `.`, or `..` segments",
+    );
+    assert_rejected_before_probe(
+        "tilde_double_slash",
+        "~//etc",
+        HomeEnv::Set(&home),
+        "invalid `~/` subpath",
+    );
+    assert_rejected_before_probe(
+        "blanket_root",
+        "/",
+        HomeEnv::Set(&home),
+        "blanket root `/` is forbidden",
+    );
+    assert_rejected_before_probe(
+        "eq_w_live",
+        ws.to_str().unwrap(),
+        HomeEnv::Set(&home),
+        "must lie outside workspace",
+    );
+    assert_rejected_before_probe(
+        "inside_w_live",
+        ws.join("sub").to_str().unwrap(),
+        HomeEnv::Set(&home),
+        "must lie outside workspace",
+    );
+
+    // 5. Host symlinks: leaf, dangling, intermediate (existing and missing leaf)
+    assert_rejected_before_probe(
+        "host_leaf_sym",
+        leaf_sym.to_str().unwrap(),
+        HomeEnv::Set(&home),
+        "symlinks are not allowed",
+    );
+    assert_rejected_before_probe(
+        "host_dangling_sym",
+        dangling_sym.to_str().unwrap(),
+        HomeEnv::Set(&home),
+        "symlinks are not allowed",
+    );
+    assert_rejected_before_probe(
+        "host_inter_sym_existing",
+        dir_sym.join("target.txt").to_str().unwrap(),
+        HomeEnv::Set(&home),
+        "symlinks are not allowed",
+    );
+    assert_rejected_before_probe(
+        "host_inter_sym_missing",
+        dir_sym.join("missing.txt").to_str().unwrap(),
+        HomeEnv::Set(&home),
+        "symlinks are not allowed",
+    );
+    assert_eq!(
+        fs::read_to_string(&secret_file).unwrap(),
+        "HOST_SECRET_A09\n"
+    );
+}
+
+#[test]
+fn h1_cross_cli_consistency_and_schema_v1_offline_verify_compat() {
+    // Part A: Pre-H1 historical Schema v1 chain with relative `read_allow = ["cache"]`.
+    // Offline `verify` and `verify.py` MUST remain unaffected (rc=0, zero probes), while
+    // EVERY probe-executing CLI command MUST fail closed (rc=2) BEFORE any probe runs.
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let cache = root.join("cache");
+        let home = root.join("home");
+        let sentinel_dir = root.join("sentinel_dir");
+        let sentinel = sentinel_dir.join("probe_ran");
+        let secret = root.join("secret.txt");
+        for d in [&ws, &cache, &home, &sentinel_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::write(&secret, "HISTORICAL_SECRET\n").unwrap();
+
+        let probe_cmd = format!("printf ran > '{}'", sentinel.display());
+        let hist_toml = format!(
+            "[law]\n\
+             collapse = \"auto\"\n\
+             read_allow = [\"cache\"]\n\
+             rw_allow = [{:?}]\n\n\
+             [[invariant]]\n\
+             name = \"sentinel\"\n\
+             cmd = [\"sh\", \"-c\", {probe_cmd:?}]\n\
+             weight = 10\n",
+            sentinel_dir.display().to_string(),
+        );
+        seed_historical_schema_v1_genesis(&ws, &hist_toml, &[("a.txt", "v1\n")]);
+
+        // Offline verify + verify.py remain 100% compatible with Schema v1 historical chains.
+        let v_rust = run_lenrek(&ws, &cache, &home, &["verify"], None);
+        assert_eq!(
+            v_rust.status.code(),
+            Some(0),
+            "offline verify broke Schema v1 compat: {}",
+            String::from_utf8_lossy(&v_rust.stderr)
+        );
+        let v_py = run_verify_py(&ws);
+        assert_eq!(
+            v_py.status.code(),
+            Some(0),
+            "verify.py broke Schema v1 compat: {}",
+            String::from_utf8_lossy(&v_py.stderr)
+        );
+        assert!(!sentinel.exists());
+
+        // Every probe-executing CLI path enforces the same policy before running any probe.
+        let a09_actor = format!("ln -s '{}' cache && echo v2 > a.txt", secret.display());
+        let cases: &[(&str, Vec<&str>, Option<&str>)] = &[
+            ("status_interactive", vec!["status"], Some("y\n")),
+            ("status_trust", vec!["status", "--trust-law"], None),
+            (
+                "run_candidate_trust",
+                vec!["run", "--trust-law", "--", "sh", "-c", &a09_actor],
+                None,
+            ),
+            (
+                "run_baseline_trust",
+                vec![
+                    "run",
+                    "--verify-baseline",
+                    "--trust-law",
+                    "--",
+                    "sh",
+                    "-c",
+                    "echo v2 > a.txt",
+                ],
+                None,
+            ),
+            (
+                "run_interactive",
+                vec!["run", "--", "sh", "-c", "echo v2 > a.txt"],
+                Some("y\n"),
+            ),
+            ("amend_reprobe", vec!["amend", "--reprobe"], Some("y\n")),
+            (
+                "verify_replay_interactive",
+                vec!["verify", "--replay"],
+                Some("y\n"),
+            ),
+            (
+                "verify_replay_trust",
+                vec!["verify", "--replay", "--trust-law"],
+                None,
+            ),
+        ];
+        for (label, args, stdin_data) in cases {
+            let out = run_lenrek(&ws, &cache, &home, args, *stdin_data);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "[{label}] expected exit 2, got {:?}, stderr={stderr}",
+                out.status.code(),
+            );
+            assert!(
+                stderr.contains("read_allow") && stderr.contains("relative paths are forbidden"),
+                "[{label}] stderr `{stderr}` did not report allowlist relative-path rejection"
+            );
+            assert!(!sentinel.exists(), "[{label}] probe executed!");
+        }
+    }
+
+    // Part B: `init`, `amend -- <cmd>`, and runtime `HOME` unsetting on a valid `~/.cargo` repo.
+    {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let cache = root.join("cache");
+        let home = root.join("home");
+        let sentinel_dir = root.join("sentinel_dir");
+        let sentinel = sentinel_dir.join("probe_ran");
+        for d in [&ws, &cache, &home, &sentinel_dir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(home.join(".cargo")).unwrap();
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+
+        let probe_cmd = format!("printf ran > '{}'", sentinel.display());
+
+        // B1. `lenrek init` rejects invalid allowlist BEFORE creating `.lenrek/` or running probes.
+        let bad_init_toml = format!(
+            "[law]\nread_allow = [\"cache\"]\nrw_allow = [{:?}]\n\n\
+             [[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", {probe_cmd:?}]\nweight = 10\n",
+            sentinel_dir.display().to_string(),
+        );
+        fs::write(ws.join("lenrek.toml"), &bad_init_toml).unwrap();
+        let init_bad = run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"));
+        let init_bad_err = String::from_utf8_lossy(&init_bad.stderr);
+        assert_eq!(
+            init_bad.status.code(),
+            Some(2),
+            "init should reject relative allowlist: {init_bad_err}"
+        );
+        assert!(
+            init_bad_err.contains("read_allow")
+                && init_bad_err.contains("relative paths are forbidden"),
+            "init stderr `{init_bad_err}` did not report allowlist relative-path rejection"
+        );
+        assert!(!sentinel.exists(), "init ran probe on invalid allowlist");
+        assert!(
+            !ws.join(".lenrek").exists(),
+            "init created .lenrek on invalid allowlist"
+        );
+
+        // B2. Valid `~/.cargo` config initializes cleanly with valid HOME.
+        let valid_toml = format!(
+            "[law]\nread_allow = [\"~/.cargo\"]\nrw_allow = [{:?}]\n\n\
+             [[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", {probe_cmd:?}]\nweight = 10\n",
+            sentinel_dir.display().to_string(),
+        );
+        fs::write(ws.join("lenrek.toml"), &valid_toml).unwrap();
+        let init_ok = run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"));
+        assert_eq!(
+            init_ok.status.code(),
+            Some(0),
+            "valid init failed: {}",
+            String::from_utf8_lossy(&init_ok.stderr)
+        );
+        assert!(sentinel.exists());
+        fs::remove_file(&sentinel).unwrap();
+
+        // B3. `amend -- <cmd>` changing read_allow to bare `~` fails closed BEFORE running probes.
+        //     Use a single-quoted heredoc so the actor writes genuine multi-line valid TOML that
+        //     passes `parse_law_toml`, `check_law_orthogonality`, and confirmation, then fails in
+        //     `run_probes -> open_probe_allowlist`.
+        let amend_bad_toml = format!(
+            "[law]\nread_allow = [\"~\"]\nrw_allow = [{:?}]\n\n\
+             [[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", {probe_cmd:?}]\nweight = 10\n",
+            sentinel_dir.display().to_string(),
+        );
+        let amend_script =
+            format!("cat <<'LENREK_TOML_EOF' > lenrek.toml\n{amend_bad_toml}LENREK_TOML_EOF");
+        let amend_bad = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", &amend_script],
+            Some("y\n"),
+        );
+        let amend_bad_err = String::from_utf8_lossy(&amend_bad.stderr);
+        assert_eq!(
+            amend_bad.status.code(),
+            Some(2),
+            "amend should reject bare `~`: {amend_bad_err}"
+        );
+        assert!(
+            amend_bad_err.contains("Execute invariants under amended Law?")
+                && amend_bad_err.contains("read_allow")
+                && amend_bad_err.contains("bare `~` or `~/` is forbidden"),
+            "amend stderr `{amend_bad_err}` did not prove post-parse/post-confirm allowlist rejection"
+        );
+        assert!(
+            !sentinel.exists(),
+            "amend ran probe on invalid amended allowlist"
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("lenrek.toml")).unwrap(),
+            valid_toml
+        );
+
+        // B4. Same valid `~/.cargo` repo with HOME unset: offline verify still passes,
+        //     all probe-executing commands fail closed (exit 2) before any probe runs.
+        assert_eq!(
+            run_lenrek_home_env(&ws, &cache, HomeEnv::Unset, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+        for (label, args, stdin_data) in [
+            ("unset_status", vec!["status", "--trust-law"], None),
+            (
+                "unset_run",
+                vec!["run", "--trust-law", "--", "sh", "-c", "echo v2 > a.txt"],
+                None,
+            ),
+            ("unset_reprobe", vec!["amend", "--reprobe"], Some("y\n")),
+            (
+                "unset_replay",
+                vec!["verify", "--replay", "--trust-law"],
+                None,
+            ),
+        ] {
+            let out = run_lenrek_home_env(&ws, &cache, HomeEnv::Unset, &args, stdin_data);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(
+                out.status.code(),
+                Some(2),
+                "[{label}] expected exit 2 with unset HOME, got {:?}, stderr={stderr}",
+                out.status.code(),
+            );
+            assert!(
+                stderr.contains("read_allow") && stderr.contains("HOME is not set"),
+                "[{label}] stderr `{stderr}` did not report missing HOME for read_allow"
+            );
+            assert!(!sentinel.exists(), "[{label}] probe ran with unset HOME!");
+        }
+    }
+}
