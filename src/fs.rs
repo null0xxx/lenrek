@@ -4,9 +4,9 @@ use crate::kernel::{
 };
 use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::{
-    AtFlags, FileType, FlockOperation, Mode, OFlags, RawDir, RenameFlags, ResolveFlags, Stat,
-    fchmod, flock, fstat, fsync, mkdirat, open, openat, openat2, readlinkat, renameat_with, statat,
-    symlinkat, unlinkat,
+    AtFlags, CWD, FileType, FlockOperation, Mode, OFlags, RawDir, RenameFlags, ResolveFlags,
+    SeekFrom, Stat, StatxFlags, fchmod, flock, fstat, fsync, ioctl_ficlone, linkat, mkdirat, open,
+    openat, openat2, readlinkat, renameat_with, seek, statat, statx, symlinkat, unlinkat,
 };
 use rustix::io::Errno;
 use rustix::process::getuid;
@@ -142,6 +142,7 @@ pub enum LeafKind {
     Other,
 }
 
+#[derive(Debug)]
 pub struct SafeDir {
     pub fd: OwnedFd,
     pub root_dev: u64,
@@ -759,45 +760,20 @@ pub fn write_all_fd(fd: &impl AsFd, mut data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn open_atomic_tmp_excl_flags(
+    dir_fd: &impl AsFd,
+    mode: u32,
+    access: OFlags,
+) -> Result<(String, OwnedFd)> {
+    stage_create_file(dir_fd, StageNaming::Prefixed(".lenrek.tmp"), mode, access)
+}
+
 fn open_atomic_tmp_excl(dir_fd: &impl AsFd, mode: u32) -> Result<(String, OwnedFd)> {
-    let pid = std::process::id();
-    for _ in 0..MAX_STAGE_ATTEMPTS {
-        let tmp = format!(
-            ".lenrek.tmp.{pid}.{}",
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        match openat(
-            dir_fd,
-            &tmp,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(mode),
-        ) {
-            Ok(fd) => return Ok((tmp, fd)),
-            Err(Errno::EXIST) => continue,
-            Err(e) => return Err(io_err(e)),
-        }
-    }
-    Err(LenrekError::Io(
-        "exhausted .lenrek.tmp.* candidate names".into(),
-    ))
+    open_atomic_tmp_excl_flags(dir_fd, mode, OFlags::WRONLY)
 }
 
 fn create_atomic_sym_excl(dir_fd: &impl AsFd, target: &str) -> Result<String> {
-    let pid = std::process::id();
-    for _ in 0..MAX_STAGE_ATTEMPTS {
-        let tmp = format!(
-            ".lenrek.sym.{pid}.{}",
-            TMP_SEQ.fetch_add(1, Ordering::Relaxed)
-        );
-        match symlinkat(target, dir_fd, &tmp) {
-            Ok(()) => return Ok(tmp),
-            Err(Errno::EXIST) => continue,
-            Err(e) => return Err(io_err(e)),
-        }
-    }
-    Err(LenrekError::Io(
-        "exhausted .lenrek.sym.* candidate names".into(),
-    ))
+    stage_create_symlink(dir_fd, StageNaming::Prefixed(".lenrek.sym"), target)
 }
 
 pub fn write_atomic_fsync(dir_fd: &impl AsFd, leaf: &str, bytes: &[u8], mode: u32) -> Result<()> {
@@ -897,9 +873,71 @@ pub fn lock_shared_existing(store: &SafeDir, leaf: &str) -> Result<Option<OwnedF
     }
 }
 
+#[derive(Debug, Clone, Copy)]
 pub enum BlobSource<'a> {
     Dir(&'a SafeDir),
     Cas(&'a SafeDir),
+}
+
+fn open_source_file_ro(src: &BlobSource<'_>, rel: &str, sha256: &str) -> Result<(OwnedFd, Stat)> {
+    match src {
+        BlobSource::Dir(d) => d.open_file_ro(rel),
+        BlobSource::Cas(c) => c.open_file_ro(sha256),
+    }
+}
+
+fn verify_source_symlink(src: &BlobSource<'_>, rel: &str, expected_target: &str) -> Result<()> {
+    if expected_target.contains('\0') {
+        return Err(LenrekError::Invalid("NUL in symlink target".into()));
+    }
+    if let BlobSource::Dir(d) = src {
+        let (pfd, leaf) = d.open_parent(rel)?;
+        let st = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW).map_err(|e| {
+            if e == Errno::NOENT {
+                LenrekError::Tampered(format!("missing source symlink `{rel}`"))
+            } else {
+                io_err(e)
+            }
+        })?;
+        if FileType::from_raw_mode(st.st_mode as _) != FileType::Symlink {
+            return Err(LenrekError::Tampered(format!(
+                "source entry `{rel}` is not a symlink"
+            )));
+        }
+        let raw = readlinkat(&pfd, &leaf, Vec::new()).map_err(io_err)?;
+        if raw.into_bytes() != expected_target.as_bytes() {
+            return Err(LenrekError::Tampered(format!(
+                "source symlink target mismatch at `{rel}`"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn copy_fd(src: &impl AsFd, dst: &impl AsFd, verify: Option<(&str, &str)>) -> Result<()> {
+    let mut hasher = verify.map(|_| BlobHasher::new());
+    let mut buf = [0u8; 65536];
+    loop {
+        match rustix::io::read(src, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                if let Some(h) = hasher.as_mut() {
+                    h.update(&buf[..n]);
+                }
+                write_all_fd(dst, &buf[..n])?;
+            }
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    if let (Some((expected_sha, rel)), Some(h)) = (verify, hasher)
+        && h.finish() != expected_sha
+    {
+        return Err(LenrekError::Tampered(format!(
+            "snapshot hash mismatch while materializing `{rel}`"
+        )));
+    }
+    Ok(())
 }
 
 fn copy_fd_verify_sha(
@@ -908,25 +946,94 @@ fn copy_fd_verify_sha(
     expected_sha: &str,
     rel: &str,
 ) -> Result<()> {
-    let mut hasher = BlobHasher::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        match rustix::io::read(src, &mut buf) {
-            Ok(0) => break,
-            Ok(n) => {
-                hasher.update(&buf[..n]);
-                write_all_fd(dst, &buf[..n])?;
-            }
-            Err(Errno::INTR | Errno::AGAIN) => continue,
-            Err(e) => return Err(io_err(e)),
+    copy_fd(src, dst, Some((expected_sha, rel)))
+}
+
+fn map_seg_open_err(e: SegOpenErr, path: &str) -> LenrekError {
+    match e {
+        SegOpenErr::CrossDev => LenrekError::Invalid(format!("cross-device directory `{path}`")),
+        SegOpenErr::InvalidSeg => LenrekError::Invalid(format!("invalid path `{path}`")),
+        SegOpenErr::Errno(err) => io_err(err),
+    }
+}
+
+fn ensure_parent_nosync(
+    dst: &SafeDir,
+    rel: &str,
+    created_dirs: &mut HashSet<String>,
+) -> Result<(Option<OwnedFd>, String)> {
+    let norm = normalize_rel_path(rel)?;
+    let Some((parent, leaf)) = norm.rsplit_once('/') else {
+        return Ok((None, norm));
+    };
+    if created_dirs.contains(parent) {
+        let pfd = dst
+            .open_dir_rel_raw(parent)
+            .map_err(|e| map_seg_open_err(e, parent))?;
+        return Ok((Some(pfd), leaf.to_string()));
+    }
+
+    let mut cached_prefix: Option<&str> = None;
+    for (idx, _) in parent.rmatch_indices('/') {
+        let prefix = &parent[..idx];
+        if created_dirs.contains(prefix) {
+            cached_prefix = Some(prefix);
+            break;
         }
     }
-    if hasher.finish() != expected_sha {
-        return Err(LenrekError::Tampered(format!(
-            "snapshot hash mismatch while materializing `{rel}`"
-        )));
+
+    let (mut cur, mut cur_rel, tail) = match cached_prefix {
+        Some(prefix) => {
+            let fd = dst
+                .open_dir_rel_raw(prefix)
+                .map_err(|e| map_seg_open_err(e, prefix))?;
+            (fd, prefix.to_string(), &parent[prefix.len() + 1..])
+        }
+        None => (dst.dup_fd()?, String::new(), parent),
+    };
+
+    for seg in tail.split('/') {
+        match mkdirat(&cur, seg, Mode::from_bits_truncate(0o755)) {
+            Ok(()) | Err(Errno::EXIST) => {}
+            Err(Errno::ACCESS) => {
+                ensure_dir_writable(&cur);
+                match mkdirat(&cur, seg, Mode::from_bits_truncate(0o755)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(io_err(e)),
+                }
+            }
+            Err(e) => return Err(io_err(e)),
+        }
+        let next = openat2(
+            &cur,
+            seg,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        )
+        .map_err(io_err)?;
+        let st = fstat(&next).map_err(io_err)?;
+        if st.st_dev != dst.root_dev {
+            return Err(LenrekError::Invalid("cross-device subdir".into()));
+        }
+        if cur_rel.is_empty() {
+            cur_rel.push_str(seg);
+        } else {
+            cur_rel.push('/');
+            cur_rel.push_str(seg);
+        }
+        created_dirs.insert(cur_rel.clone());
+        cur = next;
     }
-    Ok(())
+
+    Ok((Some(cur), leaf.to_string()))
+}
+
+fn is_reflink_unsupported(e: Errno) -> bool {
+    matches!(
+        e,
+        Errno::XDEV | Errno::OPNOTSUPP | Errno::NOSYS | Errno::INVAL
+    )
 }
 
 pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Result<()> {
@@ -934,10 +1041,7 @@ pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Res
         let (pfd, leaf) = dst.open_parent_create(rel)?;
         match entry {
             Entry::File { sha256, exec } => {
-                let (sfd, _) = match src {
-                    BlobSource::Dir(d) => d.open_file_ro(rel)?,
-                    BlobSource::Cas(c) => c.open_file_ro(sha256)?,
-                };
+                let (sfd, _) = open_source_file_ro(src, rel, sha256)?;
                 let mode = if *exec { 0o755 } else { 0o644 };
                 let (tmp, dfd) = open_atomic_tmp_excl(&pfd, mode)?;
                 let prep = (|| {
@@ -958,6 +1062,85 @@ pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Res
                 let tmp = create_atomic_sym_excl(&pfd, target)?;
                 if let Err(e) = renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()) {
                     let _ = unlinkat(&pfd, &tmp, AtFlags::empty());
+                    return Err(io_err(e));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn materialize_tree_nosync(
+    src: &BlobSource<'_>,
+    dst: &SafeDir,
+    tree: &Tree,
+    verify_sha: bool,
+) -> Result<()> {
+    let src_root_dev = match src {
+        BlobSource::Dir(d) | BlobSource::Cas(d) => d.root_dev,
+    };
+    let mut reflink_ok = src_root_dev == dst.root_dev;
+    let must_verify = verify_sha || matches!(src, BlobSource::Dir(_));
+    let mut created_dirs = HashSet::new();
+
+    for (rel, entry) in tree {
+        let (pfd_owned, leaf) = ensure_parent_nosync(dst, rel, &mut created_dirs)?;
+        let pfd = pfd_owned.as_ref().unwrap_or(&dst.fd);
+        match entry {
+            Entry::File { sha256, exec } => {
+                let (sfd, sst) = open_source_file_ro(src, rel, sha256)?;
+                let mode = if *exec { 0o755 } else { 0o644 };
+                let try_reflink = reflink_ok && sst.st_size > 0;
+                let access = if try_reflink && must_verify {
+                    OFlags::RDWR
+                } else {
+                    OFlags::WRONLY
+                };
+                let (tmp, dfd) = open_atomic_tmp_excl_flags(pfd, mode, access)?;
+                let prep = (|| {
+                    let mut cloned = false;
+                    if try_reflink {
+                        match ioctl_ficlone(&dfd, &sfd) {
+                            Ok(()) => {
+                                cloned = true;
+                                if must_verify {
+                                    seek(&dfd, SeekFrom::Start(0)).map_err(io_err)?;
+                                    if hash_blob_fd(&dfd)? != *sha256 {
+                                        return Err(LenrekError::Tampered(format!(
+                                            "snapshot hash mismatch while materializing `{rel}`"
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(e) if is_reflink_unsupported(e) => {
+                                reflink_ok = false;
+                            }
+                            Err(e) => return Err(io_err(e)),
+                        }
+                    }
+                    if !cloned && (sst.st_size > 0 || must_verify) {
+                        let verify = must_verify.then_some((sha256.as_str(), rel.as_str()));
+                        copy_fd(&sfd, &dfd, verify)?;
+                    }
+                    fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)
+                })();
+                drop(dfd);
+                if let Err(e) = prep {
+                    let _ = unlinkat(pfd, &tmp, AtFlags::empty());
+                    return Err(e);
+                }
+                if let Err(e) = renameat_with(pfd, &tmp, pfd, &leaf, RenameFlags::empty()) {
+                    let _ = unlinkat(pfd, &tmp, AtFlags::empty());
+                    return Err(io_err(e));
+                }
+            }
+            Entry::Symlink { target } => {
+                if target.contains('\0') {
+                    return Err(LenrekError::Invalid("NUL in symlink target".into()));
+                }
+                let tmp = create_atomic_sym_excl(pfd, target)?;
+                if let Err(e) = renameat_with(pfd, &tmp, pfd, &leaf, RenameFlags::empty()) {
+                    let _ = unlinkat(pfd, &tmp, AtFlags::empty());
                     return Err(io_err(e));
                 }
             }
@@ -1204,46 +1387,332 @@ fn remove_empty_dir_tree(ws: &SafeDir, root_rel: &str) -> Result<()> {
 }
 
 const MAX_STAGE_ATTEMPTS: usize = 1024;
+const LINUX_NAME_MAX: usize = 255;
+const FALLBACK_STAGE_PREFIX: &str = ".lenrek.stage";
 
-fn next_stage_name() -> String {
-    format!(
-        "stage-{}-{}",
-        std::process::id(),
-        TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+#[derive(Debug, Clone, Copy)]
+pub enum StageLocation<'a> {
+    External(&'a SafeDir),
+    InTargetParent { prefix: &'a str },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum StageNaming<'a> {
+    External,
+    Prefixed(&'a str),
+}
+
+impl StageNaming<'_> {
+    fn format_name(self, pid: u32, seq: u64) -> String {
+        match self {
+            Self::External => format!("stage-{pid}-{seq}"),
+            Self::Prefixed(prefix) => format!("{prefix}.{pid}.{seq}"),
+        }
+    }
+
+    fn exhausted_msg(self) -> String {
+        match self {
+            Self::External => "exhausted stage candidate names in external stage directory".into(),
+            Self::Prefixed(prefix) => format!("exhausted stage candidate names for `{prefix}.*`"),
+        }
+    }
+}
+
+enum ResolvedStage<'a> {
+    External {
+        tmp_dir: &'a SafeDir,
+        mount: (Option<u64>, u64),
+    },
+    InTargetParent {
+        prefix: &'a str,
+    },
+}
+
+impl<'a> ResolvedStage<'a> {
+    fn resolve(stage: StageLocation<'a>) -> Result<Self> {
+        match stage {
+            StageLocation::InTargetParent { prefix } => {
+                validate_stage_prefix(prefix)?;
+                Ok(Self::InTargetParent { prefix })
+            }
+            StageLocation::External(tmp_dir) => Ok(Self::External {
+                tmp_dir,
+                mount: mount_id_or_dev(&tmp_dir.fd, tmp_dir.root_dev)?,
+            }),
+        }
+    }
+}
+
+fn validate_stage_prefix(prefix: &str) -> Result<()> {
+    // `.{u32::MAX}.{u64::MAX}` takes at most 1 + 10 + 1 + 20 = 32 bytes.
+    const MAX_PREFIX_LEN: usize = LINUX_NAME_MAX - 32;
+    if prefix.is_empty()
+        || prefix == "."
+        || prefix == ".."
+        || prefix.contains('/')
+        || prefix.contains('\\')
+        || prefix.contains('\0')
+        || prefix.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || prefix.len() > MAX_PREFIX_LEN
+    {
+        return Err(LenrekError::Invalid(format!(
+            "invalid stage prefix `{prefix}`"
+        )));
+    }
+    Ok(())
+}
+
+fn retry_unique_stage_entry<T>(
+    naming: StageNaming<'_>,
+    mut try_create: impl FnMut(&str) -> std::result::Result<T, Errno>,
+) -> Result<(String, T)> {
+    let pid = std::process::id();
+    for _ in 0..MAX_STAGE_ATTEMPTS {
+        let name = naming.format_name(pid, TMP_SEQ.fetch_add(1, Ordering::Relaxed));
+        if name.len() > LINUX_NAME_MAX {
+            return Err(LenrekError::Invalid(format!(
+                "stage filename exceeds {LINUX_NAME_MAX} bytes"
+            )));
+        }
+        match try_create(&name) {
+            Ok(val) => return Ok((name, val)),
+            Err(Errno::EXIST) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    Err(LenrekError::Io(naming.exhausted_msg()))
+}
+
+fn stage_create_file(
+    dir_fd: &impl AsFd,
+    naming: StageNaming<'_>,
+    mode: u32,
+    access: OFlags,
+) -> Result<(String, OwnedFd)> {
+    retry_unique_stage_entry(naming, |name| {
+        openat(
+            dir_fd,
+            name,
+            access | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(mode),
+        )
+    })
+}
+
+fn stage_create_symlink(
+    dir_fd: &impl AsFd,
+    naming: StageNaming<'_>,
+    target: &str,
+) -> Result<String> {
+    if target.contains('\0') {
+        return Err(LenrekError::Invalid("NUL in symlink target".into()));
+    }
+    let (name, ()) = retry_unique_stage_entry(naming, |name| symlinkat(target, dir_fd, name))?;
+    Ok(name)
+}
+
+fn mount_id_or_dev(fd: &impl AsFd, fallback_dev: u64) -> Result<(Option<u64>, u64)> {
+    match statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
+        Ok(stx) => {
+            let has_mnt = StatxFlags::from_bits_retain(stx.stx_mask).contains(StatxFlags::MNT_ID);
+            Ok((has_mnt.then_some(stx.stx_mnt_id), fallback_dev))
+        }
+        Err(Errno::NOSYS | Errno::INVAL) => Ok((None, fallback_dev)),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+fn is_same_mount(a: (Option<u64>, u64), b: (Option<u64>, u64)) -> bool {
+    a.1 == b.1
+        && match (a.0, b.0) {
+            (Some(m1), Some(m2)) => m1 == m2,
+            _ => true,
+        }
+}
+
+fn is_otmpfile_unsupported(e: Errno) -> bool {
+    matches!(
+        e,
+        Errno::OPNOTSUPP | Errno::INVAL | Errno::ISDIR | Errno::NOENT
     )
 }
 
-fn stage_create_file(tmp_dir: &SafeDir, mode: u32) -> Result<(String, OwnedFd)> {
-    for _ in 0..MAX_STAGE_ATTEMPTS {
-        let name = next_stage_name();
-        match openat(
-            &tmp_dir.fd,
-            &name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::from_bits_truncate(mode),
-        ) {
-            Ok(fd) => return Ok((name, fd)),
-            Err(Errno::EXIST) => continue,
-            Err(e) => return Err(io_err(e)),
-        }
-    }
-    Err(LenrekError::Io(
-        "exhausted stage-* candidate names in .lenrek/tmp".into(),
-    ))
+fn is_linkat_fallback_err(e: Errno) -> bool {
+    matches!(
+        e,
+        Errno::EXIST | Errno::XDEV | Errno::PERM | Errno::NOENT | Errno::OPNOTSUPP | Errno::ACCESS
+    )
 }
 
-fn stage_create_symlink(tmp_dir: &SafeDir, target: &str) -> Result<String> {
-    for _ in 0..MAX_STAGE_ATTEMPTS {
-        let name = next_stage_name();
-        match symlinkat(target, &tmp_dir.fd, &name) {
-            Ok(()) => return Ok(name),
-            Err(Errno::EXIST) => continue,
-            Err(e) => return Err(io_err(e)),
+#[derive(Debug, PartialEq, Eq)]
+enum TmpfileOutcome {
+    Applied,
+    Fallback,
+}
+
+fn populate_staged_file(
+    dfd: &impl AsFd,
+    src: &BlobSource<'_>,
+    rel: &str,
+    sha256: &str,
+    mode: u32,
+) -> Result<()> {
+    let (sfd, _) = open_source_file_ro(src, rel, sha256)?;
+    copy_fd_verify_sha(&sfd, dfd, sha256, rel)?;
+    fchmod(dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
+    fsync_labeled(dfd, "apply_delta:stage_file")
+}
+
+fn try_apply_otmpfile(
+    pfd: &impl AsFd,
+    leaf: &str,
+    src: &BlobSource<'_>,
+    rel: &str,
+    sha256: &str,
+    mode: u32,
+) -> Result<TmpfileOutcome> {
+    let dfd = match openat(
+        pfd,
+        ".",
+        OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
+        Mode::from_bits_truncate(mode),
+    ) {
+        Ok(fd) => fd,
+        Err(e) if is_otmpfile_unsupported(e) => return Ok(TmpfileOutcome::Fallback),
+        Err(e) => return Err(io_err(e)),
+    };
+    populate_staged_file(&dfd, src, rel, sha256, mode)?;
+    let proc_fd = format!("/proc/self/fd/{}", dfd.as_raw_fd());
+    match linkat(CWD, &proc_fd, pfd, leaf, AtFlags::SYMLINK_FOLLOW) {
+        Ok(()) => {
+            drop(dfd);
+            fsync_dir_fd(pfd, "apply_delta:rename")?;
+            Ok(TmpfileOutcome::Applied)
+        }
+        Err(e) if is_linkat_fallback_err(e) => Ok(TmpfileOutcome::Fallback),
+        Err(e) => Err(io_err(e)),
+    }
+}
+
+#[derive(Debug)]
+enum StageRenameErr {
+    Xdev,
+    Fatal(LenrekError),
+}
+
+fn renameat_stage(
+    stage_dir_fd: &impl AsFd,
+    tmp: &str,
+    target_dir_fd: &impl AsFd,
+    leaf: &str,
+    naming: StageNaming<'_>,
+) -> std::result::Result<(), Errno> {
+    let _ = naming;
+    #[cfg(test)]
+    if rename_xdev_fault::take(matches!(naming, StageNaming::External)) {
+        return Err(Errno::XDEV);
+    }
+    renameat_with(stage_dir_fd, tmp, target_dir_fd, leaf, RenameFlags::empty())
+}
+
+fn stage_and_rename_entry(
+    stage_dir_fd: &impl AsFd,
+    target_dir_fd: &impl AsFd,
+    leaf: &str,
+    src: &BlobSource<'_>,
+    rel: &str,
+    entry: &Entry,
+    naming: StageNaming<'_>,
+) -> std::result::Result<(), StageRenameErr> {
+    let tmp = match entry {
+        Entry::File { sha256, exec } => {
+            let mode = if *exec { 0o755 } else { 0o644 };
+            let (name, dfd) = stage_create_file(stage_dir_fd, naming, mode, OFlags::WRONLY)
+                .map_err(StageRenameErr::Fatal)?;
+            let prep = populate_staged_file(&dfd, src, rel, sha256, mode);
+            drop(dfd);
+            if let Err(e) = prep {
+                let _ = unlinkat(stage_dir_fd, &name, AtFlags::empty());
+                return Err(StageRenameErr::Fatal(e));
+            }
+            name
+        }
+        Entry::Symlink { target } => {
+            verify_source_symlink(src, rel, target).map_err(StageRenameErr::Fatal)?;
+            stage_create_symlink(stage_dir_fd, naming, target).map_err(StageRenameErr::Fatal)?
+        }
+    };
+    if let Err(e) = renameat_stage(stage_dir_fd, &tmp, target_dir_fd, leaf, naming) {
+        let _ = unlinkat(stage_dir_fd, &tmp, AtFlags::empty());
+        if e == Errno::XDEV {
+            return Err(StageRenameErr::Xdev);
+        }
+        return Err(StageRenameErr::Fatal(io_err(e)));
+    }
+    fsync_dir_fd(target_dir_fd, "apply_delta:rename").map_err(StageRenameErr::Fatal)?;
+    Ok(())
+}
+
+fn apply_entry_in_target_parent(
+    pfd: &impl AsFd,
+    leaf: &str,
+    src: &BlobSource<'_>,
+    rel: &str,
+    entry: &Entry,
+    sibling_prefix: &str,
+    allow_otmpfile: bool,
+) -> Result<()> {
+    if allow_otmpfile && let Entry::File { sha256, exec } = entry {
+        let mode = if *exec { 0o755 } else { 0o644 };
+        if try_apply_otmpfile(pfd, leaf, src, rel, sha256, mode)? == TmpfileOutcome::Applied {
+            return Ok(());
         }
     }
-    Err(LenrekError::Io(
-        "exhausted stage-* candidate names in .lenrek/tmp".into(),
-    ))
+    stage_and_rename_entry(
+        pfd,
+        pfd,
+        leaf,
+        src,
+        rel,
+        entry,
+        StageNaming::Prefixed(sibling_prefix),
+    )
+    .map_err(|e| match e {
+        StageRenameErr::Xdev => io_err(Errno::XDEV),
+        StageRenameErr::Fatal(err) => err,
+    })
+}
+
+fn apply_entry_external_or_fallback(
+    tmp_dir_fd: &impl AsFd,
+    pfd: &impl AsFd,
+    leaf: &str,
+    src: &BlobSource<'_>,
+    rel: &str,
+    entry: &Entry,
+    allow_otmpfile: bool,
+) -> Result<()> {
+    match stage_and_rename_entry(
+        tmp_dir_fd,
+        pfd,
+        leaf,
+        src,
+        rel,
+        entry,
+        StageNaming::External,
+    ) {
+        Ok(()) => Ok(()),
+        Err(StageRenameErr::Xdev) => apply_entry_in_target_parent(
+            pfd,
+            leaf,
+            src,
+            rel,
+            entry,
+            FALLBACK_STAGE_PREFIX,
+            allow_otmpfile,
+        ),
+        Err(StageRenameErr::Fatal(err)) => Err(err),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1256,16 +1725,11 @@ pub enum UnignoredPutMode {
     PreserveIfMatchingOrRestore,
 }
 
-pub fn apply_delta_disk(
+fn apply_delta_deletes(
     ws: &SafeDir,
-    cas: &SafeDir,
-    tmp_dir: &SafeDir,
     delta: &[DeltaEntry],
-    source_law: Option<&LawConfig>,
     target_law: Option<&LawConfig>,
-    unignored_put: UnignoredPutMode,
 ) -> Result<()> {
-    ensure_no_store_delta(delta)?;
     // Phase 1: deletes deepest-first so directory replacements and empty-dir pruning work cleanly.
     // Delete entries ignored under C_target are preserved losslessly on disk.
     let mut del_list: Vec<&DeltaEntry> = delta
@@ -1312,8 +1776,18 @@ pub fn apply_delta_disk(
             }
         }
     }
+    Ok(())
+}
 
-    // Phase 2: creates/modifies shallowest-first, staging temps in .lenrek/tmp/ (never live W).
+fn apply_delta_puts(
+    ws: &SafeDir,
+    src: &BlobSource<'_>,
+    stage: &ResolvedStage<'_>,
+    delta: &[DeltaEntry],
+    source_law: Option<&LawConfig>,
+    unignored_put: UnignoredPutMode,
+) -> Result<()> {
+    // Phase 2: creates/modifies shallowest-first, staging in tmp_dir when same-mount or in target parent.
     let mut put_list: Vec<&DeltaEntry> = delta.iter().filter(|d| d.new.is_some()).collect();
     put_list.sort_by(|a, b| {
         a.path
@@ -1339,37 +1813,90 @@ pub fn apply_delta_disk(
         }
         let (pfd, leaf) = ws.open_parent_create(&d.path)?;
         ensure_dir_writable(&pfd);
-        if let Ok(st) = statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW)
-            && FileType::from_raw_mode(st.st_mode as _) == FileType::Directory
-        {
-            remove_empty_dir_tree(ws, &d.path)?;
-        }
-        let tmp = match d.new.as_ref().unwrap() {
-            Entry::File { sha256, exec } => {
-                let (sfd, _) = cas.open_file_ro(sha256)?;
-                let mode = if *exec { 0o755 } else { 0o644 };
-                let (name, dfd) = stage_create_file(tmp_dir, mode)?;
-                let prep = (|| {
-                    copy_fd_verify_sha(&sfd, &dfd, sha256, &d.path)?;
-                    fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
-                    fsync_labeled(&dfd, "apply_delta:stage_file")
-                })();
-                drop(dfd);
-                if let Err(e) = prep {
-                    let _ = unlinkat(&tmp_dir.fd, &name, AtFlags::empty());
-                    return Err(e);
+        let leaf_exists = match statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Ok(st) => {
+                if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+                    remove_empty_dir_tree(ws, &d.path)?;
+                    false
+                } else {
+                    true
                 }
-                name
             }
-            Entry::Symlink { target } => stage_create_symlink(tmp_dir, target)?,
+            Err(Errno::NOENT) => false,
+            Err(e) => return Err(io_err(e)),
         };
-        if let Err(e) = renameat_with(&tmp_dir.fd, &tmp, &pfd, &leaf, RenameFlags::empty()) {
-            let _ = unlinkat(&tmp_dir.fd, &tmp, AtFlags::empty());
-            return Err(io_err(e));
-        }
-        fsync_dir_fd(&pfd, "apply_delta:rename")?;
+
+        let sibling_prefix = match stage {
+            ResolvedStage::External { tmp_dir, mount } => {
+                let pfd_id = mount_id_or_dev(&pfd, ws.root_dev)?;
+                if is_same_mount(*mount, pfd_id) {
+                    apply_entry_external_or_fallback(
+                        &tmp_dir.fd,
+                        &pfd,
+                        &leaf,
+                        src,
+                        &d.path,
+                        expected,
+                        !leaf_exists,
+                    )?;
+                    continue;
+                }
+                FALLBACK_STAGE_PREFIX
+            }
+            ResolvedStage::InTargetParent { prefix } => prefix,
+        };
+        apply_entry_in_target_parent(
+            &pfd,
+            &leaf,
+            src,
+            &d.path,
+            expected,
+            sibling_prefix,
+            !leaf_exists,
+        )?;
     }
     Ok(())
+}
+
+pub fn apply_delta_disk_with(
+    ws: &SafeDir,
+    src: &BlobSource<'_>,
+    stage: StageLocation<'_>,
+    delta: &[DeltaEntry],
+    source_law: Option<&LawConfig>,
+    target_law: Option<&LawConfig>,
+    unignored_put: UnignoredPutMode,
+) -> Result<()> {
+    if let StageLocation::InTargetParent { prefix } = stage {
+        validate_stage_prefix(prefix)?;
+    }
+    ensure_no_store_delta(delta)?;
+    apply_delta_deletes(ws, delta, target_law)?;
+    if delta.iter().any(|d| d.new.is_some()) {
+        let resolved_stage = ResolvedStage::resolve(stage)?;
+        apply_delta_puts(ws, src, &resolved_stage, delta, source_law, unignored_put)?;
+    }
+    Ok(())
+}
+
+pub fn apply_delta_disk(
+    ws: &SafeDir,
+    cas: &SafeDir,
+    tmp_dir: &SafeDir,
+    delta: &[DeltaEntry],
+    source_law: Option<&LawConfig>,
+    target_law: Option<&LawConfig>,
+    unignored_put: UnignoredPutMode,
+) -> Result<()> {
+    apply_delta_disk_with(
+        ws,
+        &BlobSource::Cas(cas),
+        StageLocation::External(tmp_dir),
+        delta,
+        source_law,
+        target_law,
+        unignored_put,
+    )
 }
 
 fn ensure_single_segment(name: &str) -> Result<()> {
@@ -2109,11 +2636,73 @@ pub(crate) mod fsync_fault {
 }
 
 #[cfg(test)]
+mod rename_xdev_fault {
+    use std::cell::Cell;
+
+    thread_local! {
+        static STATE: Cell<(usize, bool)> = const { Cell::new((0, false)) };
+    }
+
+    pub(super) struct Guard;
+
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            STATE.with(|c| c.set((0, false)));
+        }
+    }
+
+    pub(super) fn arm(count: usize, external_only: bool) -> Guard {
+        STATE.with(|c| c.set((count, external_only)));
+        Guard
+    }
+
+    pub(super) fn take(is_external: bool) -> bool {
+        STATE.with(|c| {
+            let (n, external_only) = c.get();
+            if n > 0 && (!external_only || is_external) {
+                c.set((n - 1, external_only));
+                true
+            } else {
+                false
+            }
+        })
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
     use tempfile::TempDir;
+
+    fn occupy_prefix(base: &Path, prefix: &str, symlink_target: &Path, start: u64, count: u64) {
+        let pid = std::process::id();
+        for s in start..(start + count) {
+            let p = base.join(format!("{prefix}.{pid}.{s}"));
+            match s % 3 {
+                0 => fs::write(&p, "keep-file").unwrap(),
+                1 => symlink(symlink_target, &p).unwrap(),
+                _ => {
+                    fs::create_dir(&p).unwrap();
+                    fs::write(p.join("keep"), "keep-dir").unwrap();
+                }
+            }
+        }
+    }
+
+    fn assert_prefix_intact(base: &Path, prefix: &str, start: u64, count: u64) {
+        let pid = std::process::id();
+        for s in start..(start + count) {
+            let p = base.join(format!("{prefix}.{pid}.{s}"));
+            let meta = fs::symlink_metadata(&p).unwrap();
+            match s % 3 {
+                0 => assert_eq!(fs::read_to_string(&p).unwrap(), "keep-file"),
+                1 => assert!(meta.file_type().is_symlink()),
+                _ => assert_eq!(fs::read_to_string(p.join("keep")).unwrap(), "keep-dir"),
+            }
+        }
+    }
 
     #[test]
     fn remove_tree_force_cleans_0000_tree_without_following_symlinks() {
@@ -3154,34 +3743,9 @@ mod tests {
         let src = SafeDir::open_root(&src_p).unwrap();
         let dst = SafeDir::open_root(&dst_p).unwrap();
 
-        let occupy_prefix = |base: &Path, prefix: &str, start: u64, count: u64| {
-            for s in start..(start + count) {
-                let p = base.join(format!("{prefix}.{pid}.{s}"));
-                match s % 3 {
-                    0 => fs::write(&p, "keep-file").unwrap(),
-                    1 => symlink(&canary, &p).unwrap(),
-                    _ => {
-                        fs::create_dir(&p).unwrap();
-                        fs::write(p.join("keep"), "keep-dir").unwrap();
-                    }
-                }
-            }
-        };
-        let assert_prefix_intact = |base: &Path, prefix: &str, start: u64, count: u64| {
-            for s in start..(start + count) {
-                let p = base.join(format!("{prefix}.{pid}.{s}"));
-                let meta = fs::symlink_metadata(&p).unwrap();
-                match s % 3 {
-                    0 => assert_eq!(fs::read_to_string(&p).unwrap(), "keep-file"),
-                    1 => assert!(meta.file_type().is_symlink()),
-                    _ => assert_eq!(fs::read_to_string(p.join("keep")).unwrap(), "keep-dir"),
-                }
-            }
-        };
-
         // 1. write_atomic_fsync dodges 64 colliding `.lenrek.tmp.<pid>.<seq>` entries.
         let s1 = peek_tmp_seq();
-        occupy_prefix(&dir_p, ".lenrek.tmp", s1, 64);
+        occupy_prefix(&dir_p, ".lenrek.tmp", &canary, s1, 64);
         write_atomic_fsync(&dir.fd, "target.txt", b"atomic-ok\n", 0o644).unwrap();
         assert!(peek_tmp_seq() > s1 + 64);
         assert_eq!(
@@ -3195,7 +3759,7 @@ mod tests {
         let sha = crate::kernel::hash_blob(payload);
         fs::write(src_p.join("a.txt"), payload).unwrap();
         let s2 = peek_tmp_seq();
-        occupy_prefix(&objs_p, ".lenrek.tmp", s2, 64);
+        occupy_prefix(&objs_p, ".lenrek.tmp", &canary, s2, 64);
         store_blob_streaming(&objs, &src, "a.txt", &sha).unwrap();
         assert!(peek_tmp_seq() > s2 + 64);
         assert_eq!(fs::read(objs_p.join(&sha)).unwrap(), payload);
@@ -3203,8 +3767,8 @@ mod tests {
 
         // 3. materialize_tree dodges 64 colliding `.lenrek.tmp.*` AND `.lenrek.sym.*` entries.
         let s3 = peek_tmp_seq();
-        occupy_prefix(&dst_p, ".lenrek.tmp", s3, 64);
-        occupy_prefix(&dst_p, ".lenrek.sym", s3, 128);
+        occupy_prefix(&dst_p, ".lenrek.tmp", &canary, s3, 64);
+        occupy_prefix(&dst_p, ".lenrek.sym", &canary, s3, 128);
         let mut tree = Tree::new();
         tree.insert(
             "a.txt".into(),
@@ -3571,5 +4135,618 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn materialize_tree_nosync_emits_zero_fsyncs_and_caches_dirs() {
+        let tmp = TempDir::new().unwrap();
+        let cas_p = tmp.path().join("cas");
+        let src_p = tmp.path().join("src");
+        let dst_cas_p = tmp.path().join("dst_cas");
+        let dst_dir_p = tmp.path().join("dst_dir");
+        let dst_sync_p = tmp.path().join("dst_sync");
+        for d in [&cas_p, &src_p, &dst_cas_p, &dst_dir_p, &dst_sync_p] {
+            fs::create_dir_all(d).unwrap();
+        }
+
+        let mut tree = Tree::new();
+        for i in 0..12 {
+            let rel = format!("a/b/c/file_{i:02}.txt");
+            let body = format!("payload-{i}\n");
+            let sha = crate::kernel::hash_blob(body.as_bytes());
+            fs::write(cas_p.join(&sha), &body).unwrap();
+            fs::create_dir_all(src_p.join("a/b/c")).unwrap();
+            fs::write(src_p.join(&rel), &body).unwrap();
+            tree.insert(
+                rel,
+                Entry::File {
+                    sha256: sha,
+                    exec: i % 2 == 0,
+                },
+            );
+        }
+        let empty_sha = crate::kernel::hash_blob(b"");
+        fs::write(cas_p.join(&empty_sha), b"").unwrap();
+        fs::create_dir_all(src_p.join("a/b/d")).unwrap();
+        fs::write(src_p.join("a/b/d/empty"), b"").unwrap();
+        tree.insert(
+            "a/b/d/empty".into(),
+            Entry::File {
+                sha256: empty_sha,
+                exec: false,
+            },
+        );
+        tree.insert(
+            "a/b/d/link".into(),
+            Entry::Symlink {
+                target: "../c/file_00.txt".into(),
+            },
+        );
+
+        let cas = SafeDir::open_root(&cas_p).unwrap();
+        let src = SafeDir::open_root(&src_p).unwrap();
+        let dst_cas = SafeDir::open_root(&dst_cas_p).unwrap();
+        let dst_dir = SafeDir::open_root(&dst_dir_p).unwrap();
+        let dst_sync = SafeDir::open_root(&dst_sync_p).unwrap();
+
+        let guard = fsync_fault::arm("__none__", 0);
+        materialize_tree_nosync(&BlobSource::Cas(&cas), &dst_cas, &tree, false).unwrap();
+        assert!(
+            fsync_fault::take_log().is_empty(),
+            "materialize_tree_nosync(Cas) must perform zero fsync calls"
+        );
+        materialize_tree_nosync(&BlobSource::Dir(&src), &dst_dir, &tree, false).unwrap();
+        assert!(
+            fsync_fault::take_log().is_empty(),
+            "materialize_tree_nosync(Dir) must perform zero fsync calls"
+        );
+
+        // Contrast with `materialize_tree`, which logs per-segment `ensure_subdir:*` fsyncs.
+        materialize_tree(&BlobSource::Cas(&cas), &tree, &dst_sync).unwrap();
+        let sync_log = fsync_fault::take_log();
+        drop(guard);
+        assert!(
+            sync_log.iter().any(|x| x.starts_with("ensure_subdir:")),
+            "expected materialize_tree baseline to emit ensure_subdir fsyncs"
+        );
+        assert_eq!(fs::read(dst_dir_p.join("a/b/d/empty")).unwrap(), b"");
+        assert_eq!(
+            fs::read_link(dst_cas_p.join("a/b/d/link")).unwrap(),
+            Path::new("../c/file_00.txt")
+        );
+    }
+
+    #[test]
+    fn materialize_tree_nosync_reflink_error_classification() {
+        for err in [
+            Errno::XDEV,
+            Errno::OPNOTSUPP,
+            Errno::NOTSUP,
+            Errno::NOSYS,
+            Errno::INVAL,
+        ] {
+            assert!(is_reflink_unsupported(err), "must fallback on {err}");
+        }
+        for err in [Errno::IO, Errno::NOSPC, Errno::ACCESS] {
+            assert!(!is_reflink_unsupported(err), "must not mask {err}");
+        }
+    }
+
+    #[test]
+    fn apply_delta_mount_detection_prefix_validation_and_otmpfile_fallback() {
+        // 1. Mount ID detection requires BOTH stx_mnt_id and st_dev to match (catches btrfs
+        //    subvolumes), distinguishes same-st_dev bind mounts, and falls back to st_dev.
+        assert!(is_same_mount((Some(10), 1), (Some(10), 1)));
+        assert!(!is_same_mount((Some(10), 1), (Some(10), 2)));
+        assert!(!is_same_mount((Some(10), 1), (Some(11), 1)));
+        assert!(is_same_mount((None, 42), (None, 42)));
+        assert!(!is_same_mount((None, 42), (None, 43)));
+        assert!(is_same_mount((Some(10), 42), (None, 42)));
+        assert!(!is_same_mount((Some(10), 42), (None, 43)));
+
+        // 2. O_TMPFILE / linkat fallback errno classification.
+        for err in [Errno::OPNOTSUPP, Errno::INVAL, Errno::ISDIR, Errno::NOENT] {
+            assert!(is_otmpfile_unsupported(err));
+        }
+        assert!(!is_otmpfile_unsupported(Errno::ACCESS));
+        for err in [
+            Errno::EXIST,
+            Errno::XDEV,
+            Errno::PERM,
+            Errno::NOENT,
+            Errno::OPNOTSUPP,
+            Errno::ACCESS,
+        ] {
+            assert!(is_linkat_fallback_err(err));
+        }
+        assert!(!is_linkat_fallback_err(Errno::IO));
+
+        // 3. Prefix validation rejects traversal/control/oversized names and accepts valid ones.
+        for bad in [
+            "",
+            ".",
+            "..",
+            "a/b",
+            "../x",
+            "a\\b",
+            "a\0b",
+            "a\nb",
+            "a\rb",
+            &"x".repeat(224),
+        ] {
+            assert!(
+                matches!(validate_stage_prefix(bad), Err(LenrekError::Invalid(_))),
+                "prefix `{bad:?}` should be rejected"
+            );
+        }
+        validate_stage_prefix(".len-stage").unwrap();
+        validate_stage_prefix(&"x".repeat(223)).unwrap();
+
+        // 3b. StageNaming formats and error contexts remain distinct across external vs sibling modes.
+        assert_eq!(StageNaming::External.format_name(42, 7), "stage-42-7");
+        assert_eq!(
+            StageNaming::Prefixed(".len-stage").format_name(42, 7),
+            ".len-stage.42.7"
+        );
+        assert!(
+            !StageNaming::Prefixed(".len-stage")
+                .exhausted_msg()
+                .contains(".lenrek/tmp")
+        );
+        assert!(
+            !StageNaming::External
+                .exhausted_msg()
+                .contains("target parent")
+        );
+
+        // 4. Exercise O_TMPFILE Applied fast path directly on new leaf, linkat EEXIST fallback, and fsync_fault cleanup.
+        let tmp = TempDir::new().unwrap();
+        let ws_p = tmp.path().join("ws");
+        let cas_p = tmp.path().join("cas");
+        fs::create_dir_all(&ws_p).unwrap();
+        fs::create_dir_all(&cas_p).unwrap();
+        let ws = SafeDir::open_root(&ws_p).unwrap();
+        let cas = SafeDir::open_root(&cas_p).unwrap();
+
+        let otmp_bytes = b"direct-otmpfile-payload\n";
+        let otmp_sha = crate::kernel::hash_blob(otmp_bytes);
+        fs::write(cas_p.join(&otmp_sha), otmp_bytes).unwrap();
+        assert_eq!(
+            try_apply_otmpfile(
+                &ws.fd,
+                "direct_otmp",
+                &BlobSource::Cas(&cas),
+                "direct_otmp",
+                &otmp_sha,
+                0o755,
+            )
+            .unwrap(),
+            TmpfileOutcome::Applied
+        );
+        assert_eq!(fs::read(ws_p.join("direct_otmp")).unwrap(), otmp_bytes);
+        assert_eq!(
+            fs::symlink_metadata(ws_p.join("direct_otmp"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+
+        let v1 = b"old-content\n";
+        let v2 = b"new-content-via-fallback\n";
+        let sha2 = crate::kernel::hash_blob(v2);
+        fs::write(cas_p.join(&sha2), v2).unwrap();
+        fs::write(ws_p.join("dest_file"), v1).unwrap();
+
+        // Direct call on existing leaf hits linkat EEXIST -> Fallback without clobbering dest_file.
+        assert_eq!(
+            try_apply_otmpfile(
+                &ws.fd,
+                "dest_file",
+                &BlobSource::Cas(&cas),
+                "dest_file",
+                &sha2,
+                0o755,
+            )
+            .unwrap(),
+            TmpfileOutcome::Fallback
+        );
+        assert_eq!(fs::read(ws_p.join("dest_file")).unwrap(), v1);
+
+        let entry_v2 = Entry::File {
+            sha256: sha2.clone(),
+            exec: true,
+        };
+        // Passing allow_otmpfile = true when dest_file already exists forces O_TMPFILE to
+        // write & fsync, hit linkat EEXIST, and fall back seamlessly to sibling staging.
+        apply_entry_in_target_parent(
+            &ws.fd,
+            "dest_file",
+            &BlobSource::Cas(&cas),
+            "dest_file",
+            &entry_v2,
+            ".len-stage",
+            true,
+        )
+        .unwrap();
+        assert_eq!(fs::read(ws_p.join("dest_file")).unwrap(), v2);
+        assert_eq!(
+            fs::symlink_metadata(ws_p.join("dest_file"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        let mut entries: Vec<String> = fs::read_dir(&ws_p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["dest_file", "direct_otmp"]);
+
+        // 5. fsync_fault on `apply_delta:stage_file` cleans up both O_TMPFILE new file and sibling overwrite.
+        let v3 = b"v3-bytes\n";
+        let sha3 = crate::kernel::hash_blob(v3);
+        fs::write(cas_p.join(&sha3), v3).unwrap();
+        let delta_new = [DeltaEntry {
+            path: "fresh_file".into(),
+            old: None,
+            new: Some(Entry::File {
+                sha256: sha3.clone(),
+                exec: false,
+            }),
+        }];
+        let guard = fsync_fault::arm("apply_delta:stage_file", 1);
+        let err_new = apply_delta_disk_with(
+            &ws,
+            &BlobSource::Cas(&cas),
+            StageLocation::InTargetParent {
+                prefix: ".len-stage",
+            },
+            &delta_new,
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap_err();
+        drop(guard);
+        assert!(matches!(err_new, LenrekError::Io(ref m) if m.contains("apply_delta:stage_file")));
+        assert!(!ws_p.join("fresh_file").exists());
+        assert_eq!(fs::read_dir(&ws_p).unwrap().count(), 2);
+
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        apply_delta_disk_with(
+            &ws,
+            &BlobSource::Cas(&cas),
+            StageLocation::InTargetParent {
+                prefix: ".len-stage",
+            },
+            &delta_new,
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap();
+        let log_new = fsync_fault::take_log();
+        drop(guard_ok);
+        assert_eq!(
+            log_new,
+            vec!["apply_delta:stage_file", "apply_delta:rename"]
+        );
+        assert_eq!(fs::read(ws_p.join("fresh_file")).unwrap(), v3);
+
+        // Overwrite dest_file under stage_file fault -> preserves v2 and unlinks sibling temp.
+        let delta_overwrite = [DeltaEntry {
+            path: "dest_file".into(),
+            old: Some(entry_v2),
+            new: Some(Entry::File {
+                sha256: sha3,
+                exec: false,
+            }),
+        }];
+        let guard = fsync_fault::arm("apply_delta:stage_file", 1);
+        let err_ow = apply_delta_disk_with(
+            &ws,
+            &BlobSource::Cas(&cas),
+            StageLocation::InTargetParent {
+                prefix: ".len-stage",
+            },
+            &delta_overwrite,
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap_err();
+        drop(guard);
+        assert!(matches!(err_ow, LenrekError::Io(ref m) if m.contains("apply_delta:stage_file")));
+        assert_eq!(fs::read(ws_p.join("dest_file")).unwrap(), v2);
+        let mut names: Vec<String> = fs::read_dir(&ws_p)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["dest_file", "direct_otmp", "fresh_file"]);
+
+        // 6. Deterministic sibling collision dodging across 64 occupied `.len-stage.<pid>.<seq>` slots
+        //    (regular files, symlinks, directories) for both regular-file overwrite and symlink put.
+        let seq_base = peek_tmp_seq();
+        occupy_prefix(&ws_p, ".len-stage", Path::new("fresh_file"), seq_base, 64);
+        let v4 = b"v4-after-collisions\n";
+        let sha4 = crate::kernel::hash_blob(v4);
+        fs::write(cas_p.join(&sha4), v4).unwrap();
+        let delta_collide = [
+            DeltaEntry {
+                path: "fresh_file".into(),
+                old: Some(Entry::File {
+                    sha256: crate::kernel::hash_blob(v3),
+                    exec: false,
+                }),
+                new: Some(Entry::File {
+                    sha256: sha4,
+                    exec: true,
+                }),
+            },
+            DeltaEntry {
+                path: "collide_sym".into(),
+                old: None,
+                new: Some(Entry::Symlink {
+                    target: "fresh_file".into(),
+                }),
+            },
+        ];
+        apply_delta_disk_with(
+            &ws,
+            &BlobSource::Cas(&cas),
+            StageLocation::InTargetParent {
+                prefix: ".len-stage",
+            },
+            &delta_collide,
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap();
+        assert!(peek_tmp_seq() >= seq_base + 64);
+        assert_eq!(fs::read(ws_p.join("fresh_file")).unwrap(), v4);
+        assert_eq!(
+            fs::read_link(ws_p.join("collide_sym")).unwrap(),
+            Path::new("fresh_file")
+        );
+        assert_prefix_intact(&ws_p, ".len-stage", seq_base, 64);
+    }
+
+    #[test]
+    fn apply_delta_external_xdev_fallback_and_upfront_prefix_validation() {
+        let tmp = TempDir::new().unwrap();
+        let ws_p = tmp.path().join("ws");
+        let cas_p = tmp.path().join("cas");
+        let stage_p = tmp.path().join("stage");
+        for d in [&ws_p, &cas_p, &stage_p] {
+            fs::create_dir_all(d).unwrap();
+        }
+        let ws = SafeDir::open_root(&ws_p).unwrap();
+        let cas = SafeDir::open_root(&cas_p).unwrap();
+        let stage = SafeDir::open_root(&stage_p).unwrap();
+
+        let old_bytes = b"old-content\n";
+        let old_sha = crate::kernel::hash_blob(old_bytes);
+        let new_bytes = b"fresh-file-xdev\n";
+        let new_sha = crate::kernel::hash_blob(new_bytes);
+        let ow_bytes = b"overwritten-xdev\n";
+        let ow_sha = crate::kernel::hash_blob(ow_bytes);
+        for (sha, bytes) in [
+            (&old_sha, old_bytes.as_slice()),
+            (&new_sha, new_bytes.as_slice()),
+            (&ow_sha, ow_bytes.as_slice()),
+        ] {
+            fs::write(cas_p.join(sha), bytes).unwrap();
+        }
+        fs::write(ws_p.join("existing.txt"), old_bytes).unwrap();
+        fs::write(ws_p.join("del_guard.txt"), b"keep-until-valid\n").unwrap();
+
+        // 1. Q1 invariant: invalid InTargetParent prefix fails BEFORE apply_delta_deletes runs,
+        //    and delete-only External delta runs cleanly without staging puts.
+        let err_bad = apply_delta_disk_with(
+            &ws,
+            &BlobSource::Cas(&cas),
+            StageLocation::InTargetParent {
+                prefix: "bad/prefix",
+            },
+            &[DeltaEntry {
+                path: "del_guard.txt".into(),
+                old: None,
+                new: None,
+            }],
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap_err();
+        assert!(matches!(err_bad, LenrekError::Invalid(_)));
+        assert!(ws_p.join("del_guard.txt").exists());
+
+        apply_delta_disk_with(
+            &ws,
+            &BlobSource::Cas(&cas),
+            StageLocation::External(&stage),
+            &[DeltaEntry {
+                path: "del_guard.txt".into(),
+                old: None,
+                new: None,
+            }],
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap();
+        assert!(!ws_p.join("del_guard.txt").exists());
+
+        // 2. End-to-end apply_delta_disk_with with same-mount External stage hitting Errno::XDEV:
+        //    unlinks external temp file/symlink and falls back to apply_entry_in_target_parent
+        //    with FALLBACK_STAGE_PREFIX (exercising both O_TMPFILE new-file path and sibling dodge).
+        let seq_base = peek_tmp_seq();
+        occupy_prefix(
+            &ws_p,
+            FALLBACK_STAGE_PREFIX,
+            Path::new("existing.txt"),
+            seq_base,
+            64,
+        );
+        let delta = [
+            DeltaEntry {
+                path: "existing.txt".into(),
+                old: Some(Entry::File {
+                    sha256: old_sha,
+                    exec: false,
+                }),
+                new: Some(Entry::File {
+                    sha256: ow_sha.clone(),
+                    exec: false,
+                }),
+            },
+            DeltaEntry {
+                path: "new.txt".into(),
+                old: None,
+                new: Some(Entry::File {
+                    sha256: new_sha.clone(),
+                    exec: true,
+                }),
+            },
+            DeltaEntry {
+                path: "sym_link".into(),
+                old: None,
+                new: Some(Entry::Symlink {
+                    target: "existing.txt".into(),
+                }),
+            },
+        ];
+        let xdev_guard = rename_xdev_fault::arm(3, true);
+        apply_delta_disk_with(
+            &ws,
+            &BlobSource::Cas(&cas),
+            StageLocation::External(&stage),
+            &delta,
+            None,
+            None,
+            UnignoredPutMode::RequireExistingMatch,
+        )
+        .unwrap();
+        drop(xdev_guard);
+        assert!(peek_tmp_seq() > seq_base + 64);
+        assert_eq!(fs::read_dir(&stage_p).unwrap().count(), 0);
+        assert_eq!(fs::read(ws_p.join("existing.txt")).unwrap(), ow_bytes);
+        assert_eq!(fs::read(ws_p.join("new.txt")).unwrap(), new_bytes);
+        assert_eq!(
+            fs::symlink_metadata(ws_p.join("new.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o755
+        );
+        assert_eq!(
+            fs::read_link(ws_p.join("sym_link")).unwrap(),
+            Path::new("existing.txt")
+        );
+        assert_prefix_intact(&ws_p, FALLBACK_STAGE_PREFIX, seq_base, 64);
+
+        // 3. Direct non-XDEV error (e.g., target is non-empty dir) must NOT fall back and must
+        //    unlink external temp entry cleanly.
+        fs::create_dir_all(ws_p.join("blocked/inner")).unwrap();
+        let blocked_err = stage_and_rename_entry(
+            &stage.fd,
+            &ws.fd,
+            "blocked",
+            &BlobSource::Cas(&cas),
+            "blocked",
+            &Entry::File {
+                sha256: new_sha.clone(),
+                exec: false,
+            },
+            StageNaming::External,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            blocked_err,
+            StageRenameErr::Fatal(LenrekError::Io(_))
+        ));
+        assert_eq!(fs::read_dir(&stage_p).unwrap().count(), 0);
+        assert!(ws_p.join("blocked/inner").exists());
+
+        // 4. Direct in-target-parent failure when Errno::XDEV occurs returns error (no silent pass).
+        let no_fb_guard = rename_xdev_fault::arm(1, false);
+        let no_fb_err = apply_entry_in_target_parent(
+            &ws.fd,
+            "no_fb",
+            &BlobSource::Cas(&cas),
+            "no_fb",
+            &Entry::File {
+                sha256: new_sha.clone(),
+                exec: false,
+            },
+            FALLBACK_STAGE_PREFIX,
+            false,
+        )
+        .unwrap_err();
+        drop(no_fb_guard);
+        assert!(matches!(no_fb_err, LenrekError::Io(_)));
+        assert!(!ws_p.join("no_fb").exists());
+
+        // 5. Exercise real kernel Errno::XDEV across distinct mounts when available (e.g. /tmp vs
+        //    /dev/shm or CARGO_TARGET_TMPDIR), verifying apply_entry_external_or_fallback cleanly
+        //    unlinks the external entry and falls back for both file and symlink.
+        let ws_mnt = mount_id_or_dev(&ws.fd, ws.root_dev).unwrap();
+        let candidates = [
+            Some(Path::new("/dev/shm")),
+            option_env!("CARGO_TARGET_TMPDIR").map(Path::new),
+        ];
+        for cand in candidates.into_iter().flatten() {
+            let Ok(ext_tmp) = TempDir::new_in(cand) else {
+                continue;
+            };
+            let Ok(ext_dir) = SafeDir::open_root(ext_tmp.path()) else {
+                continue;
+            };
+            let Ok(ext_mnt) = mount_id_or_dev(&ext_dir.fd, ext_dir.root_dev) else {
+                continue;
+            };
+            if is_same_mount(ext_mnt, ws_mnt) {
+                continue;
+            }
+            apply_entry_external_or_fallback(
+                &ext_dir.fd,
+                &ws.fd,
+                "real_xdev_file",
+                &BlobSource::Cas(&cas),
+                "real_xdev_file",
+                &Entry::File {
+                    sha256: new_sha.clone(),
+                    exec: false,
+                },
+                true,
+            )
+            .unwrap();
+            apply_entry_external_or_fallback(
+                &ext_dir.fd,
+                &ws.fd,
+                "real_xdev_sym",
+                &BlobSource::Cas(&cas),
+                "real_xdev_sym",
+                &Entry::Symlink {
+                    target: "real_xdev_file".into(),
+                },
+                true,
+            )
+            .unwrap();
+            assert_eq!(fs::read_dir(ext_tmp.path()).unwrap().count(), 0);
+            assert_eq!(fs::read(ws_p.join("real_xdev_file")).unwrap(), new_bytes);
+            assert_eq!(
+                fs::read_link(ws_p.join("real_xdev_sym")).unwrap(),
+                Path::new("real_xdev_file")
+            );
+            break;
+        }
     }
 }
