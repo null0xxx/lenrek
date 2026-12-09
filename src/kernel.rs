@@ -668,11 +668,18 @@ pub struct AdmittedStep {
     pub next_tree: Tree,
 }
 
-pub fn authorize_world_law(base: &VerifiedBaseline, disk: &LawSpec) -> Result<AuthorizedLaw> {
+pub fn authorize_world_law(
+    base: &VerifiedBaseline,
+    disk: &LawSpec,
+    confirmed: bool,
+) -> Result<AuthorizedLaw> {
     if &base.law != disk {
         return Err(LenrekError::Rejected(
             "lenrek.toml changed; use `lenrek amend` for Law steps".into(),
         ));
+    }
+    if !confirmed {
+        return Err(LenrekError::Rejected("law execution declined".into()));
     }
     Ok(AuthorizedLaw {
         spec: validate_law(base.law.clone())?,
@@ -1310,10 +1317,11 @@ mod tests {
             tree: u0.clone(),
             law: spec.clone(),
         };
-        assert!(authorize_world_law(&base, &spec).is_ok());
+        assert!(authorize_world_law(&base, &spec, false).is_err());
+        assert!(authorize_world_law(&base, &spec, true).is_ok());
         let mut alt_spec = spec.clone();
         alt_spec.law.timeout_secs += 1;
-        assert!(authorize_world_law(&base, &alt_spec).is_err());
+        assert!(authorize_world_law(&base, &alt_spec, true).is_err());
 
         // Regression from {a} -> {b} rejected despite lower energy (10 -> 5)!
         let mut u1 = u0.clone();

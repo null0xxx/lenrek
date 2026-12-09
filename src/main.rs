@@ -26,7 +26,7 @@ const HELP: &str = concat!(
     "USAGE:\n",
     "  lenrek init [-m <msg>] [--collapse ask|never]\n",
     "  lenrek status [--json] [--trust-law]\n",
-    "  lenrek run [-m <msg>] [--collapse ask|auto|never] [--host-access] [--verify-baseline] -- <cmd...>\n",
+    "  lenrek run [-m <msg>] [--collapse ask|auto|never] [--host-access] [--verify-baseline] [--trust-law] -- <cmd...>\n",
     "  lenrek amend [-m <msg>] [--reprobe] [--host-access] [--collapse ask|never] [-- <cmd...>]\n",
     "  lenrek log [--limit <N>] [--json]\n",
     "  lenrek show [id] [--json]\n",
@@ -608,8 +608,8 @@ fn cmd_status(args: &[String]) -> Result<()> {
 }
 
 fn cmd_run(args: &[String]) -> Result<()> {
-    let (mut msg, mut col_ov, mut host_access, mut verify_base, mut i, mut child) =
-        (None, None, false, false, 1, vec![]);
+    let (mut msg, mut col_ov, mut host_access, mut verify_base, mut trust_law, mut i, mut child) =
+        (None, None, false, false, false, 1, vec![]);
     while i < args.len() {
         match args[i].as_str() {
             "-m" | "--message" => msg = Some(next_val(args, &mut i, "-m")?),
@@ -622,6 +622,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
             }
             "--host-access" => host_access = true,
             "--verify-baseline" => verify_base = true,
+            "--trust-law" => trust_law = true,
             "--" => {
                 child = args[i + 1..].to_vec();
                 break;
@@ -648,10 +649,46 @@ fn cmd_run(args: &[String]) -> Result<()> {
     if !pre_dry_run && has_store(&ws) {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
+    // LOCK_SH is held inside load_verified_baseline and released BEFORE confirmation, actor, or probes.
     let (_ws_dir, objs, _nodes, verified) = load_verified_baseline(&ws)?;
     let base = verified.baseline();
     let (_, _, live_law) = scan_workspace(&ws)?;
-    let auth = authorize_world_law(base, &live_law)?;
+    if base.law() != &live_law {
+        return Err(LenrekError::Rejected(
+            "lenrek.toml changed; use `lenrek amend` for Law steps".into(),
+        ));
+    }
+    let confirmed = if trust_law {
+        true
+    } else {
+        print_law_execution_preview(
+            "run",
+            Some(&base.head().node_hash),
+            base.world_hash(),
+            base.law_hash(),
+            base.law(),
+        );
+        confirm_tty(&format!(
+            "Execute run probes for HEAD {} under Law L={} (W={})?",
+            &base.head().node_hash[..12],
+            &base.law_hash()[..12],
+            &base.world_hash()[..12]
+        ))
+    };
+    let auth = authorize_world_law(base, &live_law, confirmed)?;
+    if !trust_law {
+        let (_, _, _, re_verified) = load_verified_baseline(&ws)?;
+        let re_base = re_verified.baseline();
+        if re_base.head().node_hash != base.head().node_hash
+            || re_base.world_hash() != base.world_hash()
+            || re_base.law_hash() != base.law_hash()
+            || re_base.law() != base.law()
+        {
+            return Err(LenrekError::Rejected(
+                "baseline changed during confirmation; re-run `lenrek run` to confirm".into(),
+            ));
+        }
+    }
     let col = col_ov.unwrap_or(base.law().law.collapse);
     let use_store_tmp = col != CollapseMode::Never;
 

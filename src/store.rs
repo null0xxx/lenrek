@@ -788,7 +788,7 @@ mod tests {
 
         let (_, _, _, verified) = load_verified_baseline(ws).unwrap();
         let (_, u2, law2) = scan_workspace(cand_dir).unwrap();
-        let auth = authorize_world_law(verified.baseline(), &law2).unwrap();
+        let auth = authorize_world_law(verified.baseline(), &law2, true).unwrap();
         let admitted = match admit_world_step(
             verified.baseline(),
             &u2,
@@ -987,7 +987,7 @@ mod tests {
             fs::write(cand.join("c.txt"), "brand_new_v2\n").unwrap();
             let (_, _, _, verified) = load_verified_baseline(&ws).unwrap();
             let (_, u2, law2) = scan_workspace(&cand).unwrap();
-            let auth = authorize_world_law(verified.baseline(), &law2).unwrap();
+            let auth = authorize_world_law(verified.baseline(), &law2, true).unwrap();
             let admitted_v2 = match admit_world_step(
                 verified.baseline(),
                 &u2,
@@ -1218,7 +1218,7 @@ mod tests {
 
         let (_, _, _, verified_v1) = load_verified_baseline(&ws).unwrap();
         let (_, u2, law2) = scan_workspace(&cand_file).unwrap();
-        let auth2 = authorize_world_law(verified_v1.baseline(), &law2).unwrap();
+        let auth2 = authorize_world_law(verified_v1.baseline(), &law2, true).unwrap();
         let admitted_v2 = match admit_world_step(
             verified_v1.baseline(),
             &u2,
@@ -1290,7 +1290,7 @@ mod tests {
 
         let (_, _, _, verified_v2) = load_verified_baseline(&ws).unwrap();
         let (_, u3, law3) = scan_workspace(&cand_sym).unwrap();
-        let auth3 = authorize_world_law(verified_v2.baseline(), &law3).unwrap();
+        let auth3 = authorize_world_law(verified_v2.baseline(), &law3, true).unwrap();
         let admitted_v3 = match admit_world_step(
             verified_v2.baseline(),
             &u3,

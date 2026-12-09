@@ -126,7 +126,14 @@ weight = 10
         &ws,
         &cache,
         &home,
-        &["run", "--", "sh", "-c", "echo bad > tests/spec.txt"],
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "sh",
+            "-c",
+            "echo bad > tests/spec.txt",
+        ],
         Some("y\n"),
     );
     assert_eq!(r_prot.status.code(), Some(1));
@@ -139,7 +146,14 @@ weight = 10
         &ws,
         &cache,
         &home,
-        &["run", "--", "sh", "-c", "echo '#x' >> lenrek.toml"],
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "sh",
+            "-c",
+            "echo '#x' >> lenrek.toml",
+        ],
         Some("y\n"),
     );
     assert_eq!(r_cfg.status.code(), Some(1));
@@ -229,7 +243,14 @@ weight = 20
         &ws,
         &cache,
         &home,
-        &["run", "--", "sh", "-c", "touch ok_heavy && rm ok_fast"],
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "sh",
+            "-c",
+            "touch ok_heavy && rm ok_fast",
+        ],
         None,
     );
     assert_eq!(r_reg.status.code(), Some(1));
@@ -240,7 +261,7 @@ weight = 20
         &ws,
         &cache,
         &home,
-        &["run", "--", "touch", "ok_heavy"],
+        &["run", "--trust-law", "--", "touch", "ok_heavy"],
         None,
     );
     assert_eq!(
@@ -252,17 +273,11 @@ weight = 20
 
     // 0 -> 0 rejected under auto, rejected under ask+EOF, accepted under ask+y
     assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["run", "--", "touch", "x.txt"], None)
-            .status
-            .code(),
-        Some(1)
-    );
-    assert_eq!(
         run_lenrek(
             &ws,
             &cache,
             &home,
-            &["run", "--collapse", "ask", "--", "touch", "x.txt"],
+            &["run", "--trust-law", "--", "touch", "x.txt"],
             None
         )
         .status
@@ -274,7 +289,35 @@ weight = 20
             &ws,
             &cache,
             &home,
-            &["run", "--collapse", "ask", "--", "touch", "x.txt"],
+            &[
+                "run",
+                "--trust-law",
+                "--collapse",
+                "ask",
+                "--",
+                "touch",
+                "x.txt"
+            ],
+            None
+        )
+        .status
+        .code(),
+        Some(1)
+    );
+    assert_eq!(
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--trust-law",
+                "--collapse",
+                "ask",
+                "--",
+                "touch",
+                "x.txt"
+            ],
             Some("y\n")
         )
         .status
@@ -416,7 +459,13 @@ weight = 10
         &ws,
         &cache,
         &home,
-        &["run", "--", "cat", &home_secret.display().to_string()],
+        &[
+            "run",
+            "--trust-law",
+            "--",
+            "cat",
+            &home_secret.display().to_string(),
+        ],
         None,
     );
     assert_ne!(r_actor_sec.status.code(), Some(0));
@@ -428,6 +477,7 @@ weight = 10
         &home,
         &[
             "run",
+            "--trust-law",
             "--host-access",
             "--collapse",
             "ask",
@@ -470,6 +520,7 @@ weight = 10
         &home,
         &[
             "run",
+            "--trust-law",
             "-m",
             "file-to-dir",
             "--",
@@ -695,6 +746,7 @@ weight = 10
             &home,
             &[
                 "run",
+                "--trust-law",
                 "-m",
                 "flip",
                 "--",
@@ -899,7 +951,13 @@ fn redteam_p2_actor_timeout_ulimit_260_depth_and_law_revert_clobber() {
 
     // #11: Default confined Actor honors timeout_secs = 1
     let t0 = std::time::Instant::now();
-    let act_to = run_lenrek(&ws, &cache, &home, &["run", "--", "sleep", "20"], None);
+    let act_to = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["run", "--trust-law", "--", "sleep", "20"],
+        None,
+    );
     assert_eq!(act_to.status.code(), Some(1));
     assert!(t0.elapsed().as_secs_f64() < 4.0);
 
@@ -1104,7 +1162,7 @@ fn redteam_v022_all_10_findings_closed() {
             &ws6,
             &c6,
             &h6,
-            &["run", "--", "sh", "-c", "touch ok.flag"],
+            &["run", "--trust-law", "--", "sh", "-c", "touch ok.flag"],
             None
         )
         .status
@@ -1165,7 +1223,7 @@ fn redteam_v022_all_10_findings_closed() {
     let r8 = Command::new("sh")
         .arg("-c")
         .arg(format!(
-            "ulimit -n 256 && {} run -- sh -c 'rm -rf x deep && echo fx > x && echo fd > deep && touch ok.flag'",
+            "ulimit -n 256 && {} run --trust-law -- sh -c 'rm -rf x deep && echo fx > x && echo fd > deep && touch ok.flag'",
             bin().display()
         ))
         .current_dir(&ws8)
@@ -1201,6 +1259,7 @@ fn redteam_v022_all_10_findings_closed() {
         &h8,
         &[
             "run",
+            "--trust-law",
             "--",
             "sh",
             "-c",
@@ -1237,6 +1296,7 @@ fn redteam_v023_ipc_pdeathsig_0555_keep_ignored_and_json_strict() {
         &home,
         &[
             "run",
+            "--trust-law",
             "--",
             "sh",
             "-c",
@@ -1374,7 +1434,7 @@ try:
     ctypes.memmove(p, b"SECRET_IPC_023\0", 15)
     libc.shmdt(p)
     r = subprocess.run([
-        {bin_p:?}, "run", "--collapse", "ask", "--", "/usr/bin/python3", "-c",
+        {bin_p:?}, "run", "--trust-law", "--collapse", "ask", "--", "/usr/bin/python3", "-c",
         "import ctypes, sys; l=ctypes.CDLL('libc.so.6', use_errno=True); s=l.shmget(0x4C4E5223, 4096, 0); sys.exit(1) if s >= 0 else open('ipc_ok', 'w').write('1')"
     ], cwd={ws_p:?}, env={{"XDG_RUNTIME_DIR": {c_p:?}, "HOME": {h_p:?}}}, input="y\n", capture_output=True, text=True)
     assert r.returncode == 0, f"IPC leak! rc={{r.returncode}} out={{r.stdout}} err={{r.stderr}}"
@@ -1442,7 +1502,7 @@ fn redteam_ticket2_actor_isolated_from_probe_allowlists() {
         &cache,
         &home,
         &extra_env,
-        &["run", "--", "sh", "-c", &exfil_cmd],
+        &["run", "--trust-law", "--", "sh", "-c", &exfil_cmd],
         None,
     );
     assert_ne!(
@@ -1459,7 +1519,7 @@ fn redteam_ticket2_actor_isolated_from_probe_allowlists() {
         &cache,
         &home,
         &extra_env,
-        &["run", "--", "sh", "-c", &poison_cmd],
+        &["run", "--trust-law", "--", "sh", "-c", &poison_cmd],
         None,
     );
     assert_ne!(
@@ -1477,6 +1537,7 @@ fn redteam_ticket2_actor_isolated_from_probe_allowlists() {
         &extra_env,
         &[
             "run",
+            "--trust-law",
             "--",
             "sh",
             "-c",
@@ -1549,6 +1610,7 @@ fn redteam_ticket3_ansi_safe_confirmation_previews() {
         &home,
         &[
             "run",
+            "--trust-law",
             "--",
             "sh",
             "-c",
@@ -1577,7 +1639,14 @@ fn redteam_ticket3_ansi_safe_confirmation_previews() {
             &ws,
             &cache,
             &home,
-            &["run", "--", "sh", "-c", "echo hi > added.txt"],
+            &[
+                "run",
+                "--trust-law",
+                "--",
+                "sh",
+                "-c",
+                "echo hi > added.txt"
+            ],
             Some("y\n")
         )
         .status
@@ -1650,9 +1719,15 @@ fn redteam_ticket4_zero_write_readonly_store_and_wal_refusal() {
         Some(0)
     );
     assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["run", "--", "touch", "ok.flag"], None)
-            .status
-            .code(),
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--trust-law", "--", "touch", "ok.flag"],
+            None
+        )
+        .status
+        .code(),
         Some(0)
     );
 
@@ -1680,6 +1755,7 @@ fn redteam_ticket4_zero_write_readonly_store_and_wal_refusal() {
             &home,
             &[
                 "run",
+                "--trust-law",
                 "--collapse",
                 "never",
                 "--",
@@ -1750,7 +1826,7 @@ fn redteam_ticket4_zero_write_readonly_store_and_wal_refusal() {
             &ws_cfg,
             &cache_cfg,
             &home_cfg,
-            &["run", "--", "touch", "ok.flag"],
+            &["run", "--trust-law", "--", "touch", "ok.flag"],
             None,
         );
         assert_eq!(
@@ -1772,7 +1848,15 @@ fn redteam_ticket4_zero_write_readonly_store_and_wal_refusal() {
     let wal_body = "{\"target_head\":null,\"delta\":[]}";
     fs::write(&wal_path, wal_body).unwrap();
     for args in [
-        &["run", "--collapse", "never", "--", "touch", "z"][..],
+        &[
+            "run",
+            "--trust-law",
+            "--collapse",
+            "never",
+            "--",
+            "touch",
+            "z",
+        ][..],
         &["amend", "--collapse", "never", "--", "true"][..],
         &["revert", "--collapse", "never"][..],
         &["verify", "--replay"][..],
@@ -1839,6 +1923,7 @@ fn redteam_probe_tail_sanitized_and_json_clean() {
         &home,
         &[
             "run",
+            "--trust-law",
             "--collapse",
             "never",
             "--",
@@ -1998,7 +2083,7 @@ fn redteam_ticket7_myers_sandwich_starvation_and_capped_reads() {
         &ws,
         &cache,
         &home,
-        &["run", "--", "sh", "-c", big_cmd],
+        &["run", "--trust-law", "--", "sh", "-c", big_cmd],
         Some("n\n"),
     );
     assert_eq!(atk_big.status.code(), Some(1));
@@ -2048,6 +2133,7 @@ fn redteam_ticket8_silent_failure_and_timeout_probe_headers() {
         &home,
         &[
             "run",
+            "--trust-law",
             "--collapse",
             "never",
             "--",
@@ -2244,6 +2330,7 @@ fn t1a_historical_u_rejects_ignored_and_preserves_compliant_history() {
             &home3,
             &[
                 "run",
+                "--trust-law",
                 "--collapse",
                 "ask",
                 "--",
@@ -2668,6 +2755,7 @@ fn t3_revert_toctou_unlocks_for_confirm_and_rejects_stale_confirmation() {
                 &home,
                 &[
                     "run",
+                    "--trust-law",
                     "--collapse",
                     "ask",
                     "--",
@@ -2700,6 +2788,7 @@ fn t3_revert_toctou_unlocks_for_confirm_and_rejects_stale_confirmation() {
             &home,
             &[
                 "run",
+                "--trust-law",
                 "--collapse",
                 "ask",
                 "--",
@@ -2806,6 +2895,7 @@ fn t3_revert_toctou_unlocks_for_confirm_and_rejects_stale_confirmation() {
                 &home,
                 &[
                     "run",
+                    "--trust-law",
                     "--collapse",
                     "ask",
                     "--",
@@ -2954,6 +3044,7 @@ fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
             &home,
             &[
                 "run",
+                "--trust-law",
                 "--",
                 "sh",
                 "-c",
@@ -3324,7 +3415,7 @@ fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
 
         let (_, _, _, verified) = load_verified_baseline(&cws_f4).unwrap();
         let (_, u_cand, law_cand) = scan_workspace(&cand).unwrap();
-        let auth = authorize_world_law(verified.baseline(), &law_cand).unwrap();
+        let auth = authorize_world_law(verified.baseline(), &law_cand, true).unwrap();
         let outcome = admit_world_step(
             verified.baseline(),
             &u_cand,
@@ -3542,7 +3633,14 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             .unwrap()
             .expect("LOCK must exist");
         let mut writer_child = Command::new(bin())
-            .args(["run", "--", "sh", "-c", "printf 'after_reader\\n' > a.txt"])
+            .args([
+                "run",
+                "--trust-law",
+                "--",
+                "sh",
+                "-c",
+                "printf 'after_reader\\n' > a.txt",
+            ])
             .current_dir(&ws)
             .env("XDG_RUNTIME_DIR", &cache)
             .env("XDG_CACHE_HOME", &cache)
@@ -3649,7 +3747,14 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             &ws,
             &cache,
             &home,
-            &["run", "--", "sh", "-c", "printf 'v2\\n' > a.txt"],
+            &[
+                "run",
+                "--trust-law",
+                "--",
+                "sh",
+                "-c",
+                "printf 'v2\\n' > a.txt",
+            ],
             Some("y\n"),
         );
         assert_eq!(
@@ -3807,7 +3912,14 @@ fn t3_a23_verify_id_requires_replay_before_opening_store() {
                 &ws,
                 &cache,
                 &home,
-                &["run", "--", "sh", "-c", "printf 'v2\\n' > a.txt"],
+                &[
+                    "run",
+                    "--trust-law",
+                    "--",
+                    "sh",
+                    "-c",
+                    "printf 'v2\\n' > a.txt"
+                ],
                 Some("y\n")
             )
             .status
@@ -4115,7 +4227,14 @@ fn t4_status_and_verify_replay_require_explicit_law_authorization() {
             &ws,
             &cache,
             &home,
-            &["run", "--", "sh", "-c", "printf 'v2\\n' > a.txt"],
+            &[
+                "run",
+                "--trust-law",
+                "--",
+                "sh",
+                "-c",
+                "printf 'v2\\n' > a.txt",
+            ],
             Some("y\n"),
         );
         assert_eq!(
@@ -4168,5 +4287,432 @@ fn t4_status_and_verify_replay_require_explicit_law_authorization() {
             "--trust-law must NOT weaken Landlock confinement!"
         );
         assert!(!ws.join(".lenrek").exists());
+    }
+}
+
+#[test]
+fn t4_p7_run_requires_explicit_law_authorization() {
+    let guard_timeout = std::time::Duration::from_secs(10);
+
+    // Helper workspace with a probe sentinel inside rw_allow and a separate host dir for actor side-effect checks.
+    let make_run_ws = |collapse: &str, require_flag: bool| {
+        let ipc = TempDir::new().unwrap();
+        let probe_sentinel = ipc.path().join("probe_ran");
+        let actor_sentinel = ipc.path().join("actor_ran");
+        let inv_cmd = if require_flag {
+            format!(
+                "printf ran > '{}' && test -f ok.flag",
+                probe_sentinel.display()
+            )
+        } else {
+            format!("printf ran > '{}'", probe_sentinel.display())
+        };
+        let cfg = format!(
+            "[law]\ncollapse = \"{collapse}\"\nrw_allow = [\"{}\"]\nenv_allow = [\"P7_TAG\"]\n[[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", \"{}\"]\nweight = 10\n",
+            ipc.path().display(),
+            inv_cmd
+        );
+        let (tmp, ws, cache, home) = setup_ws(&cfg);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let _ = fs::remove_file(&probe_sentinel);
+        (tmp, ipc, ws, cache, home, probe_sentinel, actor_sentinel)
+    };
+
+    // 1. Cloned initialized repo + closed stdin without `--trust-law`:
+    //    `run`, dry-run (`--collapse never`), `--verify-baseline`, and `--host-access` MUST ALL
+    //    decline before running actor OR probes, and dry-run preserves zero-write on 0500 `.lenrek/`.
+    {
+        let (_tmp, _ipc, orig_ws, cache, home, probe_sentinel, actor_sentinel) =
+            make_run_ws("ask", false);
+        let clone_tmp = TempDir::new().unwrap();
+        let ws = clone_tmp.path().join("cloned_ws");
+        copy_dir_all(&orig_ws, &ws);
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let actor_cmd = format!(
+            "printf actor > '{}' 2>/dev/null || true; printf 'mut\\n' > a.txt",
+            actor_sentinel.display()
+        );
+        for args in [
+            vec!["run", "--", "sh", "-c", &actor_cmd],
+            vec!["run", "--collapse", "never", "--", "sh", "-c", &actor_cmd],
+            vec!["run", "--verify-baseline", "--", "sh", "-c", &actor_cmd],
+            vec!["run", "--host-access", "--", "sh", "-c", &actor_cmd],
+        ] {
+            let _ = fs::remove_file(&probe_sentinel);
+            let _ = fs::remove_file(&actor_sentinel);
+            let out = run_lenrek(&ws, &cache, &home, &args, None);
+            assert_eq!(
+                out.status.code(),
+                Some(1),
+                "expected refusal for {args:?}, stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let err = String::from_utf8_lossy(&out.stderr);
+            assert!(err.contains("Law execution preview (run)"), "{err}");
+            assert!(err.contains(&format!("node: {head_v1}")), "{err}");
+            assert!(err.contains("rw_allow:"), "{err}");
+            assert!(err.contains("P7_TAG"), "{err}");
+            assert!(err.contains("law execution declined"), "{err}");
+            assert!(
+                !probe_sentinel.exists(),
+                "probe ran without consent for {args:?}"
+            );
+            assert!(
+                !actor_sentinel.exists(),
+                "actor ran without consent for {args:?}"
+            );
+            assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v1\n");
+            assert_eq!(
+                fs::read_to_string(ws.join(".lenrek/HEAD")).unwrap().trim(),
+                head_v1
+            );
+        }
+
+        // Dry-run zero-write on read-only 0500 `.lenrek/`: both refused (no flag) and allowed (`--trust-law`) write 0 bytes to `.lenrek/`.
+        let store_p = ws.join(".lenrek");
+        fs::set_permissions(&store_p, fs::Permissions::from_mode(0o500)).unwrap();
+        let ro_declined = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--collapse",
+                "never",
+                "--",
+                "sh",
+                "-c",
+                "printf 'dry\\n' > a.txt",
+            ],
+            None,
+        );
+        let ro_trusted = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--trust-law",
+                "--collapse",
+                "never",
+                "--",
+                "sh",
+                "-c",
+                "printf 'dry\\n' > a.txt",
+            ],
+            None,
+        );
+        fs::set_permissions(&store_p, fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(ro_declined.status.code(), Some(1));
+        assert_eq!(
+            ro_trusted.status.code(),
+            Some(0),
+            "ro dry-run --trust-law failed: {}",
+            String::from_utf8_lossy(&ro_trusted.stderr)
+        );
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v1\n");
+    }
+
+    // 2. Interactive `run`: LOCK_SH is free during confirmation, baseline change during confirmation
+    //    aborts before actor/probes, AND WorldStep publication confirmation stays separate!
+    {
+        let (_tmp, _ipc, ws, cache, home, probe_sentinel, _actor_sentinel) =
+            make_run_ws("ask", false);
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let lock_ino = fs::metadata(ws.join(".lenrek/LOCK")).unwrap().ino();
+
+        // Spawn interactive `lenrek run` without `--trust-law`, wait for law prompt, mutate HEAD concurrently.
+        let mut run_child = Command::new(bin())
+            .args(["run", "--", "sh", "-c", "printf 'stale\\n' > a.txt"])
+            .current_dir(&ws)
+            .env("XDG_RUNTIME_DIR", &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn interactive run");
+        let mut stderr_pipe = run_child.stderr.take().unwrap();
+        let mut err_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stderr_pipe.read(&mut byte).unwrap();
+            assert!(n > 0, "run exited before law confirmation prompt");
+            err_buf.push(byte[0]);
+            if String::from_utf8_lossy(&err_buf).contains("[y/N]: ") {
+                break;
+            }
+        }
+        assert!(
+            !has_active_flock(lock_ino),
+            "LOCK_SH must be released before interactive run confirmation"
+        );
+        assert!(!probe_sentinel.exists());
+
+        // Concurrent writer advances HEAD while interactive run waits at `[y/N]: `.
+        let conc = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--trust-law",
+                "--",
+                "sh",
+                "-c",
+                "printf 'v2\\n' > a.txt",
+            ],
+            Some("y\n"),
+        );
+        assert_eq!(conc.status.code(), Some(0));
+        let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(head_v1, head_v2);
+
+        let _ = fs::remove_file(&probe_sentinel);
+        run_child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        let mut rest = Vec::new();
+        stderr_pipe.read_to_end(&mut rest).unwrap();
+        err_buf.extend(rest);
+        let out = wait_for_child_with_timeout(run_child, guard_timeout);
+        let full_err = String::from_utf8_lossy(&err_buf);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "expected baseline-change abort: {full_err}"
+        );
+        assert!(
+            full_err.contains("baseline changed during confirmation"),
+            "unexpected stderr: {full_err}"
+        );
+        assert!(
+            !probe_sentinel.exists(),
+            "probe must not run after baseline changed during confirmation"
+        );
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v2\n");
+
+        // WorldStep confirmation stays separate:
+        // a) `--trust-law` with closed stdin runs probe but declines Commit WorldStep (0 -> 0 / ask).
+        let _ = fs::remove_file(&probe_sentinel);
+        let ws_declined = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--trust-law",
+                "--",
+                "sh",
+                "-c",
+                "printf 'v3\\n' > a.txt",
+            ],
+            None,
+        );
+        assert_eq!(ws_declined.status.code(), Some(1));
+        assert!(
+            probe_sentinel.exists(),
+            "probe should run under --trust-law"
+        );
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v2\n");
+
+        // b) Interactive without `--trust-law`: single `y\n` confirms Law only and declines Commit WorldStep;
+        //    `y\ny\n` confirms BOTH and commits `v3`.
+        let one_y = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--", "sh", "-c", "printf 'v3\\n' > a.txt"],
+            Some("y\n"),
+        );
+        assert_eq!(one_y.status.code(), Some(1));
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v2\n");
+
+        let two_y = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--", "sh", "-c", "printf 'v3\\n' > a.txt"],
+            Some("y\ny\n"),
+        );
+        assert_eq!(
+            two_y.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&two_y.stderr)
+        );
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v3\n");
+    }
+
+    // 3. `--trust-law` passes stdin unchanged to Actor (energy drops 10 -> 0 under `--collapse auto`)
+    //    AND does NOT weaken Landlock confinement for Actor or Probe.
+    {
+        let (_tmp, _ipc, ws, cache, home, _probe_sentinel, _actor_sentinel) =
+            make_run_ws("auto", true);
+        let piped = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &[
+                "run",
+                "--trust-law",
+                "--collapse",
+                "auto",
+                "--",
+                "sh",
+                "-c",
+                "cat > payload.txt && touch ok.flag",
+            ],
+            Some("hello-from-stdin\nline-two\n"),
+        );
+        assert_eq!(
+            piped.status.code(),
+            Some(0),
+            "piped stdin actor failed: {}",
+            String::from_utf8_lossy(&piped.stderr)
+        );
+        assert_eq!(
+            fs::read_to_string(ws.join("payload.txt")).unwrap(),
+            "hello-from-stdin\nline-two\n"
+        );
+
+        // Confinement check under `--trust-law`: Actor cannot write outside w_live, Probe cannot write outside rw_allow.
+        let host_tmp = TempDir::new().unwrap();
+        let forbidden_actor = host_tmp.path().join("forbidden_actor.txt");
+        let forbidden_probe = host_tmp.path().join("forbidden_probe.txt");
+        let cfg_esc = format!(
+            "[law]\n[[invariant]]\nname = \"esc\"\ncmd = [\"sh\", \"-c\", \"printf pwn > '{}'\"]\nweight = 10\n",
+            forbidden_probe.display()
+        );
+        let (_t2, ws2, c2, h2) = setup_ws(&cfg_esc);
+        fs::write(ws2.join("a.txt"), "v1\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws2, &c2, &h2, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let esc_out = run_lenrek(
+            &ws2,
+            &c2,
+            &h2,
+            &[
+                "run",
+                "--trust-law",
+                "--collapse",
+                "never",
+                "--",
+                "sh",
+                "-c",
+                &format!(
+                    "printf pwn > '{}' 2>/dev/null || true; printf 'v2\\n' > a.txt",
+                    forbidden_actor.display()
+                ),
+            ],
+            None,
+        );
+        assert_eq!(esc_out.status.code(), Some(1));
+        assert!(
+            !forbidden_actor.exists(),
+            "--trust-law weakened Actor Landlock!"
+        );
+        assert!(
+            !forbidden_probe.exists(),
+            "--trust-law weakened Probe Landlock!"
+        );
+    }
+
+    // 4. Pre-existing WAL recovery vs probe refusal: existing recovery behavior runs BEFORE
+    //    the authorization gate, recovering disk cleanly even when probe execution is declined.
+    {
+        let (_tmp, _ipc, ws, cache, home, probe_sentinel, _actor_sentinel) =
+            make_run_ws("ask", false);
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &[
+                    "run",
+                    "--trust-law",
+                    "--",
+                    "sh",
+                    "-c",
+                    "printf 'v2\\n' > a.txt"
+                ],
+                Some("y\n")
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let node_v2 = load_node(
+            &SafeDir::open_root(&ws)
+                .unwrap()
+                .open_subdir(".lenrek/nodes")
+                .unwrap(),
+            &head_v2,
+        )
+        .unwrap();
+        // Simulate interrupted commit at HEAD = head_v1 with active WAL(target = head_v2) and dirty disk.
+        fs::write(ws.join(".lenrek/HEAD"), format!("{head_v1}\n")).unwrap();
+        fs::write(ws.join("a.txt"), "dirty_mid_apply\n").unwrap();
+        let store = SafeDir::open_root(&ws)
+            .unwrap()
+            .open_subdir(".lenrek")
+            .unwrap();
+        let wal = WalEntry {
+            target_head: Some(head_v2),
+            delta: node_v2.delta,
+        };
+        write_atomic_fsync(
+            &store.fd,
+            "WAL",
+            &serde_json::to_vec_pretty(&wal).unwrap(),
+            0o600,
+        )
+        .unwrap();
+        let _ = fs::remove_file(&probe_sentinel);
+
+        // `lenrek run` on closed stdin without `--trust-law`: recovers pre-existing WAL to v1,
+        // then declines probe execution without running actor or probes.
+        let out = run_lenrek(&ws, &cache, &home, &["run", "--", "true"], None);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&out.stderr).contains("law execution declined"));
+        assert!(!ws.join(".lenrek/WAL").exists());
+        assert_eq!(fs::read_to_string(ws.join("a.txt")).unwrap(), "v1\n");
+        assert!(
+            !probe_sentinel.exists(),
+            "probe must not run after WAL recovery when declined"
+        );
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
     }
 }
