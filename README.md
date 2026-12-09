@@ -2,10 +2,12 @@
 
 > **`kernel` reversed** — a sovereign, proof-carrying reality kernel for workspaces built backwards from 4 orthogonal mathematical laws.
 
+This release is a pilot for trusted Linux workspaces with user namespaces and Landlock ABI V3. Review the repository's law, probe commands, and host allowlists before granting execution.
+
 ## The Four Laws ([LAW.md](LAW.md))
 
 1. **Law I — Single Tree & Orthogonal Projections ($W \perp L$):** Tracked files form one finite map `U` filtered by a parser-free, prefix-closed 3-set ignore algebra (`ignore_names`, `ignore_prefixes`, `ignore_suffixes` across all segments — zero `.gitignore` dependency). `lenrek.toml` and `protect` prefixes project cleanly into Law $P(U)$ while everything else projects into World $W(U)$, with $W \cap P = \emptyset$.
-2. **Law II — Orthogonal Transitions & Pareto Equilibrium:** Diagonal transitions mutating $W$ and $L$ together are forbidden (with bounded ANSI-safe diff/change previews before every human confirmation on `init`, `run`, `amend`, `revert`):
+2. **Law II — Orthogonal Transitions & Pareto Equilibrium:** World steps hold the law fixed. Law steps change protected content or reclassify existing files under the ignore rules:
    - `WorldStep` (`lenrek run`): $L$ fixed ($C_1 = C_2 \land P_1 = P_2$), Pareto monotonicity ($\text{Passed}_1 \subseteq \text{Passed}_2$), and $E_2 < E_1$ (or confirmed $0 \to 0$).
    - `LawStep` (`lenrek amend`): changes only `lenrek.toml`, protected paths, or ignore boundaries (no single-step reclassify-and-edit loopholes), enforced by an unforgeable compile-time typestate gate (`AuthorizedLaw`) requiring pre-execution confirmation even on `--collapse never`.
 3. **Law III — Kernel VFS Non-Disturbance:** Both actors and per-invariant probes execute inside `CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC` (live `W` detached via `chdir("/")`, shadowed via `mount_bind(w_prime, w_live)`, PID 1 + `setsid` + `PR_SET_PDEATHSIG(SIGKILL)`, unlinked `.probe.log` FD, strict env allowlist, and Landlock ABI V3 `FullyEnforced` via single-lookup `PathFd` + `fstat`, with `read_allow`/`rw_allow`/`env_allow` scoped strictly to `Probe`, never default `Actor`). `verify --replay` and all `--collapse never` flows perform zero writes inside `.lenrek/`; explicit `--host-access` relaxes net/PID/IPC/Landlock for human editors while keeping live `W` & `.lenrek/` eclipsed in VFS.
@@ -22,6 +24,12 @@ cargo build --release
 ./target/release/lenrek verify --replay
 python3 verify.py                     # zero-dependency independent proof verification
 ```
+
+## Probe authorization
+
+`status`, `run`, and `verify --replay` execute commands declared by the workspace law. Review the interactive preview to approve that invocation. For trusted automation, pass `--trust-law` to each invocation, for example `lenrek status --trust-law`, `lenrek run --trust-law -- <cmd>`, or `lenrek verify --replay --trust-law`. This flag authorizes probes and leaves sandbox restrictions and WorldStep confirmation in force. Ordinary `lenrek verify` and `verify.py` check the proof chain and live tree without executing probes.
+
+Probe allowlists can grant access to host resources, including writes to configured `rw_allow` paths. Pathname Unix-domain sockets and host resource accounting are outside the confinement contract. Use `--host-access` for trusted actor commands only. See [Law III](LAW.md#law-iii--unconditional-non-disturbance-kernel-vfs-confinement) for the Linux boundary.
 
 ## Architecture
 

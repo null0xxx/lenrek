@@ -91,7 +91,7 @@ H_node(N) = H(
 
 ## Law II — Orthogonal Transitions & Pareto Equilibrium (No Diagonals)
 
-Every edge in the proof graph moves along either the $W$-axis or the $L$-axis — never diagonally.
+A WorldStep preserves the law projection. A LawStep changes protected content or changes path membership under the reclassification rules below.
 For every config $C$, invariants specify `name`, `cmd = [...]` (direct argv), and `weight >= 1` (`checked_sum`).
 Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.weight for inv in C.invariant if inv.name ∉ passed)`.
 
@@ -108,7 +108,9 @@ Metrics satisfy `passed ⊆ {inv.name}` (sorted, unique) and `energy = sum(inv.w
 
 ## Law III — Unconditional Non-Disturbance (Kernel VFS Confinement)
 
-- Observation (`status`) and execution (`run`, `amend`, `verify --replay`) NEVER mutate live $W$.
+- Candidate evaluation and replay run against shadows. Publication of admitted changes to live $W$ follows Law IV. Explicit probe allowlists may grant access to host resources, including writes to declared `rw_allow` paths.
+- `status`, `run`, and `verify --replay` require per-invocation approval of probe execution through interactive confirmation or `--trust-law`. This grant leaves confinement and the transition confirmation rules in force. Offline chain verification executes no probes.
+- Pathname Unix-domain sockets are outside the ABI V3 confinement contract.
 - Each probe runs in a fresh disposable shadow `w_prime_i` + private `0700` `run_tmp_i` (`TMPDIR`) inside Linux namespaces:
   - Detach live `W` dentry (`chdir("/")`), `CLONE_NEWUSER | CLONE_NEWNS | [CLONE_NEWNET | CLONE_NEWPID | CLONE_NEWIPC]`, map `<uid> <uid> 1`, `mount --make-rprivate /`, `mount --bind w_prime w_live`, `chdir(w_live)`, fork target as PID 1 + `setsid` with `PR_SET_PDEATHSIG(SIGKILL)`, `PR_SET_NO_NEW_PRIVS`, then Landlock ABI V3 (`HardRequirement`, `FullyEnforced`, single-lookup `PathFd` + `fstat`) with `w_live` + `run_tmp_i` (+ declared `rw_allow` for `Probe` only) RW and OS runtime (+ `read_allow` for `Probe` only) RO (never blanket `/`). Environment uses a strict allowlist (`PATH`, `HOME`, `USER`, `LOGNAME`, `LANG`, `TERM`, `TZ`, `LC_*`, plus `[law].env_allow` for `Probe` only). Host `/proc` remains mounted gated by Landlock `/proc/self` for unprivileged userns compatibility, and host `RLIMIT`s/tmpfs resource accounting and host-kernel/root threats lie outside this sandbox boundary so toolchains (`cargo`/`rustc`/`lld`) remain unimpaired.
 - Default `Actor` (`lenrek run` / `lenrek amend`) uses the same hostile-actor confinement (RW on `w_live` + `run_tmp_i`, OS runtime RO, baseline `SAFE_VARS`/`LC_*` env — never `Probe` `[law].read_allow`/`rw_allow`/`env_allow`). Explicit `--host-access` relaxes `CLONE_NEWNET` and Landlock for trusted human editors while STILL eclipsing live `W` and `.lenrek/` behind `mount_bind`.
