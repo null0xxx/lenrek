@@ -551,6 +551,33 @@ pub enum BlobSource<'a> {
     Cas(&'a SafeDir),
 }
 
+fn copy_fd_verify_sha(
+    src: &impl AsFd,
+    dst: &impl AsFd,
+    expected_sha: &str,
+    rel: &str,
+) -> Result<()> {
+    let mut hasher = BlobHasher::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        match rustix::io::read(src, &mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                hasher.update(&buf[..n]);
+                write_all_fd(dst, &buf[..n])?;
+            }
+            Err(Errno::INTR | Errno::AGAIN) => continue,
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    if hasher.finish() != expected_sha {
+        return Err(LenrekError::Tampered(format!(
+            "snapshot hash mismatch while materializing `{rel}`"
+        )));
+    }
+    Ok(())
+}
+
 pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Result<()> {
     for (rel, entry) in tree {
         let (pfd, leaf) = dst.open_parent_create(rel)?;
@@ -577,10 +604,19 @@ pub fn materialize_tree(src: &BlobSource<'_>, tree: &Tree, dst: &SafeDir) -> Res
                     Mode::from_bits_truncate(mode),
                 )
                 .map_err(io_err)?;
-                copy_fd(&sfd, &dfd)?;
-                fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)?;
+                let prep = (|| {
+                    copy_fd_verify_sha(&sfd, &dfd, sha256, rel)?;
+                    fchmod(&dfd, Mode::from_bits_truncate(mode)).map_err(io_err)
+                })();
                 drop(dfd);
-                renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()).map_err(io_err)?;
+                if let Err(e) = prep {
+                    let _ = unlinkat(&pfd, &tmp, AtFlags::empty());
+                    return Err(e);
+                }
+                if let Err(e) = renameat_with(&pfd, &tmp, &pfd, &leaf, RenameFlags::empty()) {
+                    let _ = unlinkat(&pfd, &tmp, AtFlags::empty());
+                    return Err(io_err(e));
+                }
             }
             Entry::Symlink { target } => {
                 let tmp = format!(

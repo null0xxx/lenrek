@@ -25,12 +25,12 @@ const HELP: &str = concat!(
     ": W ⊥ L, openat2, bind-mount)\n\n",
     "USAGE:\n",
     "  lenrek init [-m <msg>] [--collapse ask|never]\n",
-    "  lenrek status [--json]\n",
+    "  lenrek status [--json] [--trust-law]\n",
     "  lenrek run [-m <msg>] [--collapse ask|auto|never] [--host-access] [--verify-baseline] -- <cmd...>\n",
     "  lenrek amend [-m <msg>] [--reprobe] [--host-access] [--collapse ask|never] [-- <cmd...>]\n",
     "  lenrek log [--limit <N>] [--json]\n",
     "  lenrek show [id] [--json]\n",
-    "  lenrek verify [--replay [id]]\n",
+    "  lenrek verify [--replay [id] [--trust-law]]\n",
     "  lenrek revert [--collapse ask|never]\n",
 );
 
@@ -484,21 +484,92 @@ fn cmd_init(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+fn format_sanitized_list(items: &[String]) -> String {
+    if items.is_empty() {
+        return "(none)".to_string();
+    }
+    items
+        .iter()
+        .map(|s| format!("{:?}", sanitize_terminal_line(s)))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn print_law_execution_preview(
+    context: &str,
+    node_id: Option<&str>,
+    world_hash: &str,
+    law_hash: &str,
+    spec: &lenrek::kernel::LawSpec,
+) {
+    eprintln!("=== Law execution preview ({context}) ===");
+    if let Some(id) = node_id {
+        eprintln!("  node: {id}");
+    }
+    eprintln!("  W={} L={}", &world_hash[..12], &law_hash[..12]);
+    eprintln!(
+        "  read_allow: {}",
+        format_sanitized_list(&spec.law.read_allow)
+    );
+    eprintln!(
+        "  rw_allow:   {}",
+        format_sanitized_list(&spec.law.rw_allow)
+    );
+    eprintln!(
+        "  env_allow:  {}",
+        format_sanitized_list(&spec.law.env_allow)
+    );
+    for inv in &spec.invariant {
+        let cmd = inv
+            .cmd
+            .iter()
+            .map(|a| format!("{:?}", sanitize_terminal_line(a)))
+            .collect::<Vec<_>>()
+            .join(" ");
+        eprintln!(
+            "  invariant `{}` (w={}): [{}]",
+            sanitize_terminal_line(&inv.name),
+            inv.weight,
+            cmd
+        );
+    }
+    eprintln!("==========================================");
+}
+
 fn cmd_status(args: &[String]) -> Result<()> {
-    let mut json_out = false;
+    let (mut json_out, mut trust_law) = (false, false);
     for a in &args[1..] {
         match a.as_str() {
             "--json" => json_out = true,
+            "--trust-law" => trust_law = true,
             o => return Err(LenrekError::Usage(format!("unknown flag `{o}`"))),
         }
     }
     let ws = PathBuf::from(".");
     let (ws_dir, u, spec) = scan_workspace(&ws)?;
-    let auth = authorize_world_law(&spec, &spec)?;
-    let rep = run_probes(&ws, &BlobSource::Dir(&ws_dir), &u, &auth, false)?;
-    print_failed_probes(&rep.outcomes);
     let (wt, pt) = project(&u, &spec.law);
     let (wh, lh) = (hash_world(&wt)?, hash_law(&pt)?);
+    let confirmed = if trust_law {
+        true
+    } else {
+        print_law_execution_preview("status", None, &wh, &lh, &spec);
+        confirm_tty(&format!(
+            "Execute status probes under Law L={} (W={})?",
+            &lh[..12],
+            &wh[..12]
+        ))
+    };
+    let auth = authorize_law_amend(&spec, confirmed)?;
+    if !trust_law {
+        let (_, u_after, spec_after) = scan_workspace(&ws)?;
+        if u_after != u || spec_after != spec {
+            return Err(LenrekError::Rejected(
+                "workspace changed during confirmation; re-run `lenrek status` to confirm".into(),
+            ));
+        }
+    }
+    let rep = run_probes(&ws, &BlobSource::Dir(&ws_dir), &u, &auth, false)?;
+    print_failed_probes(&rep.outcomes);
     if json_out {
         let out = json!({
             "world": wh, "law": lh, "energy": rep.metrics.energy, "equilibrium": rep.metrics.energy == 0,
@@ -578,21 +649,21 @@ fn cmd_run(args: &[String]) -> Result<()> {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
     let (_ws_dir, objs, _nodes, verified) = load_verified_baseline(&ws)?;
-    let base = verified.baseline;
+    let base = verified.baseline();
     let (_, _, live_law) = scan_workspace(&ws)?;
-    let auth = authorize_world_law(&base.law, &live_law)?;
-    let col = col_ov.unwrap_or(base.law.law.collapse);
+    let auth = authorize_world_law(base, &live_law)?;
+    let col = col_ov.unwrap_or(base.law().law.collapse);
     let use_store_tmp = col != CollapseMode::Never;
 
     if verify_base {
         let rep1 = run_probes(
             &ws,
             &BlobSource::Cas(&objs),
-            &base.tree,
+            base.tree(),
             &auth,
             use_store_tmp,
         )?;
-        if rep1.metrics != base.head.after {
+        if rep1.metrics != base.head().after {
             print_failed_probes(&rep1.outcomes);
             return Err(LenrekError::Rejected(
                 "host drift detected vs HEAD baseline; run `lenrek amend --reprobe`".into(),
@@ -602,26 +673,26 @@ fn cmd_run(args: &[String]) -> Result<()> {
 
     let actor_sh = new_work_shadow(&ws, use_store_tmp)?;
     let actor_dir = SafeDir::open_root(&actor_sh.path)?;
-    materialize_tree(&BlobSource::Cas(&objs), &base.tree, &actor_dir)?;
-    run_actor(&ws, &actor_sh.path, &base.law.law, host_access, &child)?;
+    materialize_tree(&BlobSource::Cas(&objs), base.tree(), &actor_dir)?;
+    run_actor(&ws, &actor_sh.path, &base.law().law, host_access, &child)?;
 
     let (cfg_a_bytes, u2) = (
         actor_dir.read_file_bytes(CONFIG_FILE)?,
-        actor_dir.scan_tree(&base.law.law)?,
+        actor_dir.scan_tree(&base.law().law)?,
     );
     let law_a = parse_law_toml(
         std::str::from_utf8(&cfg_a_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
     )?;
-    let d_pre = diff(&base.tree, &u2);
-    let (_, p1) = project(&base.tree, &base.law.law);
-    check_world_orthogonality(&d_pre, &base.law.law, &p1, &u2, &law_a.law)?;
+    let d_pre = diff(base.tree(), &u2);
+    let (_, p1) = project(base.tree(), &base.law().law);
+    check_world_orthogonality(&d_pre, &base.law().law, &p1, &u2, &law_a.law)?;
 
     let rep2 = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
     print_failed_probes(&rep2.outcomes);
-    let e_before = base.head.after.energy;
+    let e_before = base.head().after.energy;
     let e_after = rep2.metrics.energy;
     let outcome = admit_world_step(
-        &base,
+        base,
         &u2,
         &auth,
         rep2.metrics,
@@ -629,8 +700,8 @@ fn cmd_run(args: &[String]) -> Result<()> {
         || {
             if let Ok(trunc) = print_delta_preview(
                 &d_pre,
-                &base.law.law,
-                &base.law.law,
+                &base.law().law,
+                &base.law().law,
                 &BlobSource::Cas(&objs),
                 &BlobSource::Dir(&actor_dir),
             ) && trunc > 0
@@ -660,7 +731,7 @@ fn cmd_run(args: &[String]) -> Result<()> {
         &ws,
         &actor_dir,
         &admitted,
-        Some((&base.world_hash, &base.law_hash, &base.head.node_hash)),
+        Some((base.world_hash(), base.law_hash(), &base.head().node_hash)),
     )?;
     println!(
         "CRYSTALLIZED {} W={} L={} E={}",
@@ -713,24 +784,25 @@ fn cmd_amend(args: &[String]) -> Result<()> {
         recover_wal_if_present(&ws, &SafeDir::open_root(&ws)?)?;
     }
     let (ws_dir, objs, _nodes, verified) = load_verified_baseline(&ws)?;
-    let base = verified.baseline;
+    let base = verified.baseline();
 
     if reprobe {
         let confirmed = confirm_tty("Re-probe existing workspace baseline to re-anchor energy?");
-        let auth = authorize_law_amend(&base.law, confirmed)?;
+        let auth = authorize_law_amend(base.law(), confirmed)?;
         let rep = run_probes(
             &ws,
             &BlobSource::Cas(&objs),
-            &base.tree,
+            base.tree(),
             &auth,
             use_store_tmp,
         )?;
         print_failed_probes(&rep.outcomes);
-        let admitted = admit_law_step(&base, &base.tree, &auth, rep.metrics, msg)?;
+        let admitted = admit_law_step(base, base.tree(), &auth, rep.metrics, msg)?;
         if col == CollapseMode::Never {
             println!(
                 "DRY-RUN REPROBE ADMISSIBLE: E {} -> {}",
-                base.head.after.energy, admitted.node.after.energy
+                base.head().after.energy,
+                admitted.node.after.energy
             );
             return Ok(());
         }
@@ -738,7 +810,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
             &ws,
             &ws_dir,
             &admitted,
-            Some((&base.world_hash, &base.law_hash, &base.head.node_hash)),
+            Some((base.world_hash(), base.law_hash(), &base.head().node_hash)),
         )?;
         println!(
             "AMENDED {} E={}",
@@ -750,19 +822,19 @@ fn cmd_amend(args: &[String]) -> Result<()> {
 
     let actor_sh = new_work_shadow(&ws, use_store_tmp)?;
     let actor_dir = SafeDir::open_root(&actor_sh.path)?;
-    materialize_tree(&BlobSource::Cas(&objs), &base.tree, &actor_dir)?;
-    run_actor(&ws, &actor_sh.path, &base.law.law, host_access, &child)?;
+    materialize_tree(&BlobSource::Cas(&objs), base.tree(), &actor_dir)?;
+    run_actor(&ws, &actor_sh.path, &base.law().law, host_access, &child)?;
 
     let cfg2_bytes = actor_dir.read_file_bytes(CONFIG_FILE)?;
     let spec2 = parse_law_toml(
         std::str::from_utf8(&cfg2_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
     )?;
     let mut u2 = actor_dir.scan_tree(&spec2.law)?;
-    if spec2.law != base.law.law {
+    if spec2.law != base.law().law {
         let live_under_new = ws_dir.scan_tree(&spec2.law)?;
         let mut newly_unignored = lenrek::kernel::Tree::new();
         for (k, entry) in live_under_new {
-            if lenrek::kernel::is_ignored(&base.law.law, &k) {
+            if lenrek::kernel::is_ignored(&base.law().law, &k) {
                 if u2.contains_key(&k) {
                     return Err(LenrekError::Rejected(format!(
                         "newly un-ignored live path `{k}` collides with actor output"
@@ -776,12 +848,12 @@ fn cmd_amend(args: &[String]) -> Result<()> {
             u2.extend(newly_unignored);
         }
     }
-    let delta = diff(&base.tree, &u2);
+    let delta = diff(base.tree(), &u2);
 
-    check_law_orthogonality(&delta, &base.law.law, &spec2.law)?;
+    check_law_orthogonality(&delta, &base.law().law, &spec2.law)?;
     let truncated = print_delta_preview(
         &delta,
-        &base.law.law,
+        &base.law().law,
         &spec2.law,
         &BlobSource::Cas(&objs),
         &BlobSource::Dir(&actor_dir),
@@ -795,11 +867,11 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let auth = authorize_law_amend(&spec2, confirmed)?;
     let rep = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
     print_failed_probes(&rep.outcomes);
-    let admitted = admit_law_step(&base, &u2, &auth, rep.metrics, msg)?;
+    let admitted = admit_law_step(base, &u2, &auth, rep.metrics, msg)?;
     if col == CollapseMode::Never {
         println!(
             "DRY-RUN AMEND ADMISSIBLE: E {} -> {}, {} files",
-            base.head.after.energy,
+            base.head().after.energy,
             admitted.node.after.energy,
             admitted.node.delta.len()
         );
@@ -809,7 +881,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
         &ws,
         &actor_dir,
         &admitted,
-        Some((&base.world_hash, &base.law_hash, &base.head.node_hash)),
+        Some((base.world_hash(), base.law_hash(), &base.head().node_hash)),
     )?;
     println!(
         "AMENDED {} W={} L={} E={}",
@@ -916,10 +988,11 @@ fn cmd_show(args: &[String]) -> Result<()> {
 }
 
 fn cmd_verify(args: &[String]) -> Result<()> {
-    let (mut replay_id, mut replay) = (None, false);
+    let (mut replay_id, mut replay, mut trust_law) = (None, false, false);
     for a in &args[1..] {
         match a.as_str() {
             "--replay" => replay = true,
+            "--trust-law" => trust_law = true,
             s if !s.starts_with('-') && replay_id.is_none() => replay_id = Some(s.to_string()),
             o => return Err(LenrekError::Usage(format!("unexpected `{o}`"))),
         }
@@ -929,10 +1002,15 @@ fn cmd_verify(args: &[String]) -> Result<()> {
             "`lenrek verify <id>` requires `--replay` (use `lenrek verify --replay <id>`)".into(),
         ));
     }
+    if trust_law && !replay {
+        return Err(LenrekError::Usage(
+            "`--trust-law` is only valid with `--replay`".into(),
+        ));
+    }
     let ws = PathBuf::from(".");
-    // LOCK_SH is held inside load_verified_snapshot and released before any replay probes run.
+    // LOCK_SH is held inside load_verified_snapshot and released BEFORE confirmation or probes.
     let (_ws_dir, objs, _nodes_dir, chain, verified) = load_verified_snapshot(&ws)?;
-    let base = verified.baseline;
+    let base = verified.baseline();
     if replay {
         let target_node = match replay_id.as_deref() {
             None => chain.last(),
@@ -966,11 +1044,33 @@ fn cmd_verify(args: &[String]) -> Result<()> {
                 let Entry::File { sha256, .. } = u.get(CONFIG_FILE).unwrap() else {
                     unreachable!()
                 };
+                let cfg_bytes = objs.read_file_bytes(sha256)?;
+                if hash_blob(&cfg_bytes) != *sha256 {
+                    return Err(LenrekError::Tampered(
+                        "corrupt replay lenrek.toml blob".into(),
+                    ));
+                }
                 let spec = parse_law_toml(
-                    std::str::from_utf8(&objs.read_file_bytes(sha256)?)
+                    std::str::from_utf8(&cfg_bytes)
                         .map_err(|_| LenrekError::Tampered("bad cfg".into()))?,
                 )?;
-                let auth = authorize_world_law(&spec, &spec)?;
+                let confirmed = if trust_law {
+                    true
+                } else {
+                    print_law_execution_preview(
+                        "verify --replay",
+                        Some(&n.node_hash),
+                        &n.w2,
+                        &n.l2,
+                        &spec,
+                    );
+                    confirm_tty(&format!(
+                        "Execute replay probes for node {} under Law L={}?",
+                        &n.node_hash[..12],
+                        &n.l2[..12]
+                    ))
+                };
+                let auth = authorize_law_amend(&spec, confirmed)?;
                 let rep = run_probes(&ws, &BlobSource::Cas(&objs), &u, &auth, false)?;
                 if rep.metrics != n.after {
                     print_failed_probes(&rep.outcomes);
@@ -985,10 +1085,10 @@ fn cmd_verify(args: &[String]) -> Result<()> {
     }
     println!(
         "VERIFIED {} nodes HEAD={} W={} L={}",
-        verified.chain_len,
-        &base.head.node_hash[..12],
-        &base.world_hash[..12],
-        &base.law_hash[..12]
+        verified.chain_len(),
+        &base.head().node_hash[..12],
+        &base.world_hash()[..12],
+        &base.law_hash()[..12]
     );
     Ok(())
 }

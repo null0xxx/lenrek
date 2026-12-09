@@ -629,11 +629,37 @@ impl AuthorizedLaw {
 
 #[derive(Debug, Clone)]
 pub struct VerifiedBaseline {
-    pub head: ProofNode,
-    pub tree: Tree,
-    pub law: LawSpec,
-    pub world_hash: String,
-    pub law_hash: String,
+    head: ProofNode,
+    tree: Tree,
+    law: LawSpec,
+    world_hash: String,
+    law_hash: String,
+}
+
+impl VerifiedBaseline {
+    pub fn head(&self) -> &ProofNode {
+        &self.head
+    }
+
+    pub fn tree(&self) -> &Tree {
+        &self.tree
+    }
+
+    pub fn law(&self) -> &LawSpec {
+        &self.law
+    }
+
+    pub fn world_hash(&self) -> &str {
+        &self.world_hash
+    }
+
+    pub fn law_hash(&self) -> &str {
+        &self.law_hash
+    }
+
+    pub fn into_head(self) -> ProofNode {
+        self.head
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -642,14 +668,14 @@ pub struct AdmittedStep {
     pub next_tree: Tree,
 }
 
-pub fn authorize_world_law(committed: &LawSpec, disk: &LawSpec) -> Result<AuthorizedLaw> {
-    if committed != disk {
+pub fn authorize_world_law(base: &VerifiedBaseline, disk: &LawSpec) -> Result<AuthorizedLaw> {
+    if &base.law != disk {
         return Err(LenrekError::Rejected(
             "lenrek.toml changed; use `lenrek amend` for Law steps".into(),
         ));
     }
     Ok(AuthorizedLaw {
-        spec: validate_law(committed.clone())?,
+        spec: validate_law(base.law.clone())?,
     })
 }
 
@@ -674,8 +700,22 @@ pub enum WorldOutcome {
 
 #[derive(Debug, Clone)]
 pub struct VerifiedChain {
-    pub baseline: VerifiedBaseline,
-    pub chain_len: usize,
+    baseline: VerifiedBaseline,
+    chain_len: usize,
+}
+
+impl VerifiedChain {
+    pub fn baseline(&self) -> &VerifiedBaseline {
+        &self.baseline
+    }
+
+    pub fn into_baseline(self) -> VerifiedBaseline {
+        self.baseline
+    }
+
+    pub fn chain_len(&self) -> usize {
+        self.chain_len
+    }
 }
 
 pub fn check_world_orthogonality(
@@ -1270,6 +1310,10 @@ mod tests {
             tree: u0.clone(),
             law: spec.clone(),
         };
+        assert!(authorize_world_law(&base, &spec).is_ok());
+        let mut alt_spec = spec.clone();
+        alt_spec.law.timeout_secs += 1;
+        assert!(authorize_world_law(&base, &alt_spec).is_err());
 
         // Regression from {a} -> {b} rejected despite lower energy (10 -> 5)!
         let mut u1 = u0.clone();

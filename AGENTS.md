@@ -21,7 +21,7 @@ A change is complete only after directly observing all four pass:
 1. `cargo fmt --check`
 2. `cargo clippy --all-targets -- -D warnings`
 3. `cargo test` twice consecutively (`0` failures)
-4. `cargo build && ./target/debug/lenrek status` reaching `EQUILIBRIUM (E=0)` without creating `.lenrek/`
+4. `cargo build && ./target/debug/lenrek status --trust-law` reaching `EQUILIBRIUM (E=0)` without creating `.lenrek/`
 
 ## Maintaining this file
 

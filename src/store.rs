@@ -638,11 +638,11 @@ fn load_and_validate_revert(
     let (parent_id, inv, target_law) = validate_revert_plan(
         ws,
         objs,
-        &verified.baseline.tree,
-        &verified.baseline.law,
-        &verified.baseline.head,
+        verified.baseline().tree(),
+        verified.baseline().law(),
+        verified.baseline().head(),
     )?;
-    Ok((verified.baseline, parent_id, inv, target_law))
+    Ok((verified.into_baseline(), parent_id, inv, target_law))
 }
 
 pub fn revert_head(
@@ -655,11 +655,11 @@ pub fn revert_head(
         validate_revert_plan(
             &ws,
             &objs,
-            &verified.baseline.tree,
-            &verified.baseline.law,
-            &verified.baseline.head,
+            verified.baseline().tree(),
+            verified.baseline().law(),
+            verified.baseline().head(),
         )?;
-        return Ok(verified.baseline.head);
+        return Ok(verified.into_baseline().into_head());
     }
 
     let ws = SafeDir::open_root(ws_path)?;
@@ -669,7 +669,9 @@ pub fn revert_head(
         recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
         let (base, parent_id, _, _) =
             load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
-        (base.head, parent_id, base.world_hash, base.law_hash)
+        let expected_w = base.world_hash().to_string();
+        let expected_l = base.law_hash().to_string();
+        (base.into_head(), parent_id, expected_w, expected_l)
     };
     if !confirm(&expected_head) {
         return Err(LenrekError::Rejected("revert declined".into()));
@@ -684,10 +686,10 @@ pub fn revert_head(
     }
     let (base, parent_id, inv, target_law) =
         load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
-    if base.head.node_hash != expected_head.node_hash
+    if base.head().node_hash != expected_head.node_hash
         || parent_id != expected_parent
-        || base.world_hash != expected_w
-        || base.law_hash != expected_l
+        || base.world_hash() != expected_w
+        || base.law_hash() != expected_l
     {
         return Err(LenrekError::Rejected(
             "revert preconditions changed during confirmation; re-run `lenrek revert` to confirm"
@@ -695,8 +697,8 @@ pub fn revert_head(
         ));
     }
     let parent_node = load_node(&nodes_dir, &parent_id)?;
-    let parent_tree = crate::kernel::apply(&base.tree, &inv)?;
-    let head = base.head;
+    let parent_tree = crate::kernel::apply(base.tree(), &inv)?;
+    let head = base.into_head();
 
     apply_wal_commit_locked(
         ws_path,
@@ -721,7 +723,8 @@ mod tests {
     use super::*;
     use crate::fs::fsync_fault;
     use crate::kernel::{
-        CollapseMode, Metrics, WorldOutcome, admit_genesis, admit_world_step, authorize_world_law,
+        CollapseMode, Metrics, WorldOutcome, admit_genesis, admit_world_step, authorize_law_amend,
+        authorize_world_law,
     };
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
@@ -770,7 +773,7 @@ mod tests {
         fs::write(ws.join("ign.txt"), "keep\n").unwrap();
 
         let (ws_dir, u0, law0) = scan_workspace(&ws).unwrap();
-        let auth = authorize_world_law(&law0, &law0).unwrap();
+        let auth = authorize_law_amend(&law0, true).unwrap();
         let genesis = admit_genesis(&u0, &auth, test_metrics(), None).unwrap();
         commit_admitted(&ws, &ws_dir, &genesis, None).unwrap();
         let head = genesis.node.node_hash;
@@ -785,9 +788,9 @@ mod tests {
 
         let (_, _, _, verified) = load_verified_baseline(ws).unwrap();
         let (_, u2, law2) = scan_workspace(cand_dir).unwrap();
-        let auth = authorize_world_law(&verified.baseline.law, &law2).unwrap();
+        let auth = authorize_world_law(verified.baseline(), &law2).unwrap();
         let admitted = match admit_world_step(
-            &verified.baseline,
+            verified.baseline(),
             &u2,
             &auth,
             test_metrics(),
@@ -818,8 +821,8 @@ mod tests {
             &cand_safe,
             &admitted_v2,
             Some((
-                &verified.baseline.world_hash,
-                &verified.baseline.law_hash,
+                verified.baseline().world_hash(),
+                verified.baseline().law_hash(),
                 &head_v1,
             )),
         )
@@ -897,8 +900,8 @@ mod tests {
             load_verified_baseline(&ws_persisted)
                 .unwrap()
                 .3
-                .baseline
-                .head
+                .baseline()
+                .head()
                 .node_hash,
             head_v2
         );
@@ -930,8 +933,8 @@ mod tests {
             load_verified_baseline(&ws_dropped)
                 .unwrap()
                 .3
-                .baseline
-                .head
+                .baseline()
+                .head()
                 .node_hash,
             head_v1
         );
@@ -966,8 +969,8 @@ mod tests {
             load_verified_baseline(&ws_persisted)
                 .unwrap()
                 .3
-                .baseline
-                .head
+                .baseline()
+                .head()
                 .node_hash,
             head_v1
         );
@@ -984,9 +987,9 @@ mod tests {
             fs::write(cand.join("c.txt"), "brand_new_v2\n").unwrap();
             let (_, _, _, verified) = load_verified_baseline(&ws).unwrap();
             let (_, u2, law2) = scan_workspace(&cand).unwrap();
-            let auth = authorize_world_law(&verified.baseline.law, &law2).unwrap();
+            let auth = authorize_world_law(verified.baseline(), &law2).unwrap();
             let admitted_v2 = match admit_world_step(
-                &verified.baseline,
+                verified.baseline(),
                 &u2,
                 &auth,
                 test_metrics(),
@@ -1010,8 +1013,8 @@ mod tests {
                 &cand_safe,
                 &admitted_v2,
                 Some((
-                    &verified.baseline.world_hash,
-                    &verified.baseline.law_hash,
+                    verified.baseline().world_hash(),
+                    verified.baseline().law_hash(),
                     &head_v1,
                 )),
             )
@@ -1030,8 +1033,8 @@ mod tests {
                 &cand_safe,
                 &admitted_v2,
                 Some((
-                    &verified.baseline.world_hash,
-                    &verified.baseline.law_hash,
+                    verified.baseline().world_hash(),
+                    verified.baseline().law_hash(),
                     &head_v1,
                 )),
             )
@@ -1050,8 +1053,8 @@ mod tests {
                 &cand_safe,
                 &admitted_v2,
                 Some((
-                    &verified.baseline.world_hash,
-                    &verified.baseline.law_hash,
+                    verified.baseline().world_hash(),
+                    verified.baseline().law_hash(),
                     &head_v1,
                 )),
             )
@@ -1070,8 +1073,8 @@ mod tests {
                 load_verified_baseline(&ws)
                     .unwrap()
                     .3
-                    .baseline
-                    .head
+                    .baseline()
+                    .head()
                     .node_hash,
                 head_v2
             );
@@ -1088,7 +1091,7 @@ mod tests {
             fs::write(ws.join("lenrek.toml"), TEST_TOML).unwrap();
             fs::write(ws.join("a.txt"), "v1\n").unwrap();
             let (ws_dir, u0, law0) = scan_workspace(&ws).unwrap();
-            let auth = authorize_world_law(&law0, &law0).unwrap();
+            let auth = authorize_law_amend(&law0, true).unwrap();
             let genesis = admit_genesis(&u0, &auth, test_metrics(), None).unwrap();
 
             let guard = fsync_fault::arm(tag, 2);
@@ -1129,8 +1132,8 @@ mod tests {
                 load_verified_baseline(&ws)
                     .unwrap()
                     .3
-                    .baseline
-                    .head
+                    .baseline()
+                    .head()
                     .node_hash,
                 genesis.node.node_hash
             );
@@ -1215,9 +1218,9 @@ mod tests {
 
         let (_, _, _, verified_v1) = load_verified_baseline(&ws).unwrap();
         let (_, u2, law2) = scan_workspace(&cand_file).unwrap();
-        let auth2 = authorize_world_law(&verified_v1.baseline.law, &law2).unwrap();
+        let auth2 = authorize_world_law(verified_v1.baseline(), &law2).unwrap();
         let admitted_v2 = match admit_world_step(
-            &verified_v1.baseline,
+            verified_v1.baseline(),
             &u2,
             &auth2,
             test_metrics(),
@@ -1243,8 +1246,8 @@ mod tests {
             &cand_file_safe,
             &admitted_v2,
             Some((
-                &verified_v1.baseline.world_hash,
-                &verified_v1.baseline.law_hash,
+                verified_v1.baseline().world_hash(),
+                verified_v1.baseline().law_hash(),
                 &head_v1,
             )),
         )
@@ -1273,8 +1276,8 @@ mod tests {
             load_verified_baseline(&ws)
                 .unwrap()
                 .3
-                .baseline
-                .head
+                .baseline()
+                .head()
                 .node_hash,
             head_v2
         );
@@ -1287,9 +1290,9 @@ mod tests {
 
         let (_, _, _, verified_v2) = load_verified_baseline(&ws).unwrap();
         let (_, u3, law3) = scan_workspace(&cand_sym).unwrap();
-        let auth3 = authorize_world_law(&verified_v2.baseline.law, &law3).unwrap();
+        let auth3 = authorize_world_law(verified_v2.baseline(), &law3).unwrap();
         let admitted_v3 = match admit_world_step(
-            &verified_v2.baseline,
+            verified_v2.baseline(),
             &u3,
             &auth3,
             test_metrics(),
@@ -1319,8 +1322,8 @@ mod tests {
             &cand_sym_safe,
             &admitted_v3,
             Some((
-                &verified_v2.baseline.world_hash,
-                &verified_v2.baseline.law_hash,
+                verified_v2.baseline().world_hash(),
+                verified_v2.baseline().law_hash(),
                 &head_v2,
             )),
         )
@@ -1345,8 +1348,8 @@ mod tests {
             load_verified_baseline(&ws)
                 .unwrap()
                 .3
-                .baseline
-                .head
+                .baseline()
+                .head()
                 .node_hash,
             head_v3
         );

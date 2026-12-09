@@ -344,7 +344,7 @@ weight = 10
     fs::write(&allowed_file, "ok").unwrap();
 
     // 1) status never creates .lenrek/ AND proves per-invariant isolation (dirty writer cannot contaminate observer!)
-    let st0 = run_lenrek(&ws, &cache, &home, &["status"], None);
+    let st0 = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
     assert_eq!(
         st0.status.code(),
         Some(0),
@@ -368,7 +368,7 @@ weight = 10
     );
     fs::write(ws.join("lenrek.toml"), &cfg_read_fail).unwrap();
     assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["status"], None)
+        run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None)
             .status
             .code(),
         Some(1)
@@ -382,7 +382,7 @@ weight = 10
     );
     fs::write(ws.join("lenrek.toml"), &cfg_read_ok).unwrap();
     assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["status"], None)
+        run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None)
             .status
             .code(),
         Some(0)
@@ -391,7 +391,7 @@ weight = 10
     let cfg_net = "[law]\n[[invariant]]\nname = \"net\"\ncmd = [\"python3\", \"-c\", \"import socket; s=socket.socket(); s.settimeout(0.2); s.connect(('1.1.1.1',80))\"]\nweight = 10\n";
     fs::write(ws.join("lenrek.toml"), cfg_net).unwrap();
     assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["status"], None)
+        run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None)
             .status
             .code(),
         Some(1)
@@ -402,7 +402,7 @@ weight = 10
     fs::write(ws.join("lenrek.toml"), cfg_env).unwrap();
     let mut env_cmd = Command::new(bin());
     env_cmd
-        .arg("status")
+        .args(["status", "--trust-law"])
         .current_dir(&ws)
         .env("XDG_RUNTIME_DIR", &cache)
         .env("HOME", &home)
@@ -487,9 +487,15 @@ weight = 10
     );
     assert!(ws.join("foo/bar").is_file());
     assert_eq!(
-        run_lenrek(&ws, &cache, &home, &["verify", "--replay"], None)
-            .status
-            .code(),
+        run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["verify", "--replay", "--trust-law"],
+            None
+        )
+        .status
+        .code(),
         Some(0)
     );
     let vpy1 = run_verify_py(&ws);
@@ -743,7 +749,7 @@ weight = 10
 "#;
     fs::write(ws.join("lenrek.toml"), hang_cfg).unwrap();
     let t0 = std::time::Instant::now();
-    let st_hang = run_lenrek(&ws, &cache, &home, &["status"], None);
+    let st_hang = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
     let elapsed = t0.elapsed();
     assert_eq!(st_hang.status.code(), Some(1));
     assert!(
@@ -770,7 +776,7 @@ fn redteam_p1_differential_env_allowlist_and_landlock_rw_file() {
 
     // #6 & #7: strict env allowlist + regular file in rw_allow under Landlock ABI V3!
     let mut cmd = Command::new(bin());
-    cmd.arg("status")
+    cmd.args(["status", "--trust-law"])
         .current_dir(&ws)
         .env("XDG_RUNTIME_DIR", &cache)
         .env("HOME", &home)
@@ -934,7 +940,7 @@ fn redteam_v022_all_10_findings_closed() {
         "[law]\ntimeout_secs = 2\n[[invariant]]\nname = \"probe_unlinked\"\ncmd = [\"sh\", \"-c\", \"test ! -e \\\"$TMPDIR/.probe.log\\\" && mkfifo \\\"$TMPDIR/.probe.log\\\" && kill -9 $PPID && kill -9 0 && ! kill -9 -1 && ! kill -9 {parent_pid}\"]\nweight = 10\n"
     ));
     let t0 = std::time::Instant::now();
-    let st = run_lenrek(&ws, &cache, &home, &["status"], None);
+    let st = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
     assert_eq!(
         st.status.code(),
         Some(0),
@@ -953,7 +959,7 @@ fn redteam_v022_all_10_findings_closed() {
         format!("[law]\ntimeout_secs = 2\n[[invariant]]\nname = \"sib\"\ncmd = [\"sh\", \"-c\", \"! kill -9 {sib_pid}\"]\nweight = 10\n"),
     )
     .unwrap();
-    let sib_out = run_lenrek(&sib_ws, &cache, &home, &["status"], None);
+    let sib_out = run_lenrek(&sib_ws, &cache, &home, &["status", "--trust-law"], None);
     let still_alive = sleeper.try_wait().unwrap().is_none();
     let _ = sleeper.kill();
     let _ = sleeper.wait();
@@ -1327,7 +1333,7 @@ fn redteam_v023_ipc_pdeathsig_0555_keep_ignored_and_json_strict() {
         "[law]\ntimeout_secs = 20\n[[invariant]]\nname = \"slp\"\ncmd = [\"sh\", \"-c\", \"exec sleep 19\"]\nweight = 10\n",
     );
     let mut child = Command::new(bin())
-        .arg("status")
+        .args(["status", "--trust-law"])
         .current_dir(&ws3)
         .env("XDG_RUNTIME_DIR", &c3)
         .env("XDG_CACHE_HOME", &c3)
@@ -1654,7 +1660,13 @@ fn redteam_ticket4_zero_write_readonly_store_and_wal_refusal() {
     {
         let _ro = ReadOnlyStoreGuard::lock(&store);
 
-        let r_replay = run_lenrek(&ws, &cache, &home, &["verify", "--replay"], None);
+        let r_replay = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["verify", "--replay", "--trust-law"],
+            None,
+        );
         assert_eq!(
             r_replay.status.code(),
             Some(0),
@@ -1792,7 +1804,7 @@ fn redteam_probe_tail_sanitized_and_json_clean() {
         "[law]\ncollapse = \"ask\"\n\n[[invariant]]\nname = \"failing_probe\"\ncmd = [\"sh\", \"-c\", \"printf 'DIAG_MARKER_\\\\033[2J_END\\\\n'; exit 1\"]\nweight = 10\n",
     );
 
-    let st = run_lenrek(&ws, &cache, &home, &["status"], None);
+    let st = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
     assert_eq!(st.status.code(), Some(1));
     let st_err = String::from_utf8_lossy(&st.stderr);
     assert!(st_err.contains("failing_probe"), "{st_err}");
@@ -1801,7 +1813,13 @@ fn redteam_probe_tail_sanitized_and_json_clean() {
     assert!(st_err.contains("\\x1b"), "{st_err}");
     assert!(!st_err.contains('\x1b'), "raw ESC leaked in tail: {st_err}");
 
-    let st_json = run_lenrek(&ws, &cache, &home, &["status", "--json"], None);
+    let st_json = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["status", "--json", "--trust-law"],
+        None,
+    );
     assert_eq!(st_json.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_slice(&st_json.stdout).unwrap();
     assert_eq!(v["energy"], 10);
@@ -1995,7 +2013,7 @@ fn redteam_ticket8_silent_failure_and_timeout_probe_headers() {
     let (_tmp, ws, cache, home) =
         setup_ws("[law]\n[[invariant]]\nname = \"silent_fail\"\ncmd = [\"false\"]\nweight = 10\n");
 
-    let st = run_lenrek(&ws, &cache, &home, &["status"], None);
+    let st = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
     assert_eq!(st.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&st.stderr).contains("--- probe `silent_fail` failed (exit 1) ---"),
@@ -2003,7 +2021,13 @@ fn redteam_ticket8_silent_failure_and_timeout_probe_headers() {
         String::from_utf8_lossy(&st.stderr)
     );
 
-    let st_json = run_lenrek(&ws, &cache, &home, &["status", "--json"], None);
+    let st_json = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["status", "--json", "--trust-law"],
+        None,
+    );
     assert_eq!(st_json.status.code(), Some(1));
     let v: serde_json::Value = serde_json::from_slice(&st_json.stdout).unwrap();
     assert_eq!(v["energy"], 10);
@@ -2044,7 +2068,7 @@ fn redteam_ticket8_silent_failure_and_timeout_probe_headers() {
     let (_tmp2, ws2, cache2, home2) = setup_ws(
         "[law]\ntimeout_secs = 1\n\n[[invariant]]\nname = \"slow_probe\"\ncmd = [\"sleep\", \"5\"]\nweight = 10\n",
     );
-    let st_to = run_lenrek(&ws2, &cache2, &home2, &["status"], None);
+    let st_to = run_lenrek(&ws2, &cache2, &home2, &["status", "--trust-law"], None);
     assert_eq!(st_to.status.code(), Some(1));
     assert!(
         String::from_utf8_lossy(&st_to.stderr)
@@ -3300,9 +3324,9 @@ fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
 
         let (_, _, _, verified) = load_verified_baseline(&cws_f4).unwrap();
         let (_, u_cand, law_cand) = scan_workspace(&cand).unwrap();
-        let auth = authorize_world_law(&verified.baseline.law, &law_cand).unwrap();
+        let auth = authorize_world_law(verified.baseline(), &law_cand).unwrap();
         let outcome = admit_world_step(
-            &verified.baseline,
+            verified.baseline(),
             &u_cand,
             &auth,
             Metrics {
@@ -3326,8 +3350,8 @@ fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
             &cand_dir,
             &admitted,
             Some((
-                &verified.baseline.world_hash,
-                &verified.baseline.law_hash,
+                verified.baseline().world_hash(),
+                verified.baseline().law_hash(),
                 &head_v1,
             )),
         )
@@ -3591,10 +3615,10 @@ fn t3_verify_reader_lock_sh_writer_coordination_replay_unlock_and_readonly() {
             .to_string();
         let lock_ino = fs::metadata(ws.join(".lenrek/LOCK")).unwrap().ino();
 
-        // Arm the probe gate and spawn `lenrek verify --replay`.
+        // Arm the probe gate and spawn `lenrek verify --replay --trust-law`.
         fs::write(&hold_f, "1").unwrap();
         let replay_child = Command::new(bin())
-            .args(["verify", "--replay"])
+            .args(["verify", "--replay", "--trust-law"])
             .current_dir(&ws)
             .env("XDG_RUNTIME_DIR", &cache)
             .env("XDG_CACHE_HOME", &cache)
@@ -3821,10 +3845,328 @@ fn t3_a23_verify_id_requires_replay_before_opening_store() {
                 .contains(&format!("VERIFIED 2 nodes HEAD={}", &head_v2[..12]))
         );
 
-        let v_replay = run_lenrek(&ws, &cache, &home, &["verify", "--replay"], None);
+        let v_replay = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["verify", "--replay", "--trust-law"],
+            None,
+        );
         assert_eq!(v_replay.status.code(), Some(0));
 
-        let v_replay_id = run_lenrek(&ws, &cache, &home, &["verify", "--replay", prefix_v1], None);
+        let v_replay_id = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["verify", "--replay", prefix_v1, "--trust-law"],
+            None,
+        );
         assert_eq!(v_replay_id.status.code(), Some(0));
+    }
+}
+
+#[test]
+fn t4_status_and_verify_replay_require_explicit_law_authorization() {
+    let guard_timeout = std::time::Duration::from_secs(10);
+
+    // Helper workspace whose invariant writes a sentinel inside rw_allow when executed.
+    let make_sentinel_ws = || {
+        let ipc = TempDir::new().unwrap();
+        let sentinel = ipc.path().join("probe_ran");
+        let cfg = format!(
+            "[law]\nrw_allow = [\"{}\"]\nenv_allow = [\"T4_TAG\"]\n[[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", \"printf ran > '{}'\"]\nweight = 1\n",
+            ipc.path().display(),
+            sentinel.display()
+        );
+        let (tmp, ws, cache, home) = setup_ws(&cfg);
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        (tmp, ipc, ws, cache, home, sentinel)
+    };
+
+    // 1. Uninitialized repo: closed stdin without --trust-law MUST refuse before running any probe
+    //    and without creating `.lenrek/`; interactive `n\n` prints law/cmd/allowlist preview and refuses;
+    //    interactive `y\n` and `--trust-law` succeed (including pure JSON on `--json`), zero `.lenrek/`.
+    {
+        let (_tmp, _ipc, ws, cache, home, sentinel) = make_sentinel_ws();
+
+        let closed = run_lenrek(&ws, &cache, &home, &["status"], None);
+        assert_eq!(closed.status.code(), Some(1));
+        assert!(
+            !sentinel.exists(),
+            "probe ran on closed stdin without --trust-law"
+        );
+        assert!(!ws.join(".lenrek").exists());
+        let closed_err = String::from_utf8_lossy(&closed.stderr);
+        assert!(
+            closed_err.contains("Law execution preview (status)"),
+            "{closed_err}"
+        );
+        assert!(closed_err.contains("rw_allow:"), "{closed_err}");
+        assert!(closed_err.contains("env_allow:"), "{closed_err}");
+        assert!(closed_err.contains("T4_TAG"), "{closed_err}");
+        assert!(closed_err.contains("sentinel"), "{closed_err}");
+        assert!(
+            closed_err.contains("law execution declined"),
+            "{closed_err}"
+        );
+
+        let declined = run_lenrek(&ws, &cache, &home, &["status"], Some("n\n"));
+        assert_eq!(declined.status.code(), Some(1));
+        assert!(!sentinel.exists(), "probe ran after interactive decline");
+        assert!(!ws.join(".lenrek").exists());
+
+        // Interactive `y\n` on `status --json` keeps stdout 100% pure JSON and does not create `.lenrek/`.
+        let ok_json_tty = run_lenrek(&ws, &cache, &home, &["status", "--json"], Some("y\n"));
+        assert_eq!(
+            ok_json_tty.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&ok_json_tty.stderr)
+        );
+        assert!(
+            sentinel.exists(),
+            "probe did not run after interactive confirmation"
+        );
+        assert!(!ws.join(".lenrek").exists());
+        let parsed: serde_json::Value =
+            serde_json::from_slice(&ok_json_tty.stdout).expect("stdout must stay pure JSON");
+        assert_eq!(parsed["energy"], 0);
+        assert_eq!(parsed["equilibrium"], true);
+
+        // Explicit `--trust-law` succeeds on closed stdin with pure JSON and zero `.lenrek/`.
+        fs::remove_file(&sentinel).unwrap();
+        let ok_flag = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["status", "--json", "--trust-law"],
+            None,
+        );
+        assert_eq!(ok_flag.status.code(), Some(0));
+        assert!(sentinel.exists());
+        assert!(!ws.join(".lenrek").exists());
+        let parsed2: serde_json::Value = serde_json::from_slice(&ok_flag.stdout).unwrap();
+        assert_eq!(parsed2["energy"], 0);
+
+        // Snapshot binding on interactive `status`: modifying workspace while awaiting confirmation MUST reject.
+        fs::remove_file(&sentinel).unwrap();
+        let mut st_child = Command::new(bin())
+            .args(["status"])
+            .current_dir(&ws)
+            .env("XDG_RUNTIME_DIR", &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn interactive status");
+        let mut stderr_pipe = st_child.stderr.take().unwrap();
+        let mut err_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stderr_pipe.read(&mut byte).unwrap();
+            assert!(n > 0, "status exited before confirmation prompt");
+            err_buf.push(byte[0]);
+            if String::from_utf8_lossy(&err_buf).contains("[y/N]: ") {
+                break;
+            }
+        }
+        fs::write(ws.join("a.txt"), "mutated_during_confirm\n").unwrap();
+        st_child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        let mut rest = Vec::new();
+        stderr_pipe.read_to_end(&mut rest).unwrap();
+        err_buf.extend(rest);
+        let st_status = st_child.wait().unwrap();
+        let full_err = String::from_utf8_lossy(&err_buf);
+        assert_eq!(st_status.code(), Some(1), "expected rejection: {full_err}");
+        assert!(
+            full_err.contains("workspace changed during confirmation"),
+            "unexpected stderr: {full_err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "probe must not run when snapshot changed during confirmation"
+        );
+    }
+
+    // 2. Tampered initialized repo & cloned initialized repo (valid `.lenrek/`):
+    //    `status` and `verify --replay` MUST fail-closed on closed stdin without `--trust-law`,
+    //    plain `verify` stays prompt-free with zero probes, and `verify --trust-law` without `--replay` -> exit 2.
+    {
+        let (_tmp, _ipc, ws, cache, home, sentinel) = make_sentinel_ws();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Clone (copy) the entire initialized repo including `.lenrek/` into a fresh directory.
+        let clone_tmp = TempDir::new().unwrap();
+        let cloned_ws = clone_tmp.path().join("cloned");
+        copy_dir_all(&ws, &cloned_ws);
+
+        // Plain `verify` on cloned repo runs prompt-free on closed stdin and executes ZERO probes.
+        let _ = fs::remove_file(&sentinel);
+        let v_plain = run_lenrek(&cloned_ws, &cache, &home, &["verify"], None);
+        assert_eq!(v_plain.status.code(), Some(0));
+        assert!(!sentinel.exists(), "plain verify must never run probes");
+
+        // `verify --trust-law` without `--replay` fails with usage error (exit 2) before opening store.
+        let v_bad = run_lenrek(&cloned_ws, &cache, &home, &["verify", "--trust-law"], None);
+        assert_eq!(v_bad.status.code(), Some(2));
+        assert!(!sentinel.exists());
+
+        // Cloned repo `status` and `verify --replay` on closed stdin refuse before running probes.
+        let st_cloned = run_lenrek(&cloned_ws, &cache, &home, &["status"], None);
+        assert_eq!(st_cloned.status.code(), Some(1));
+        assert!(
+            !sentinel.exists(),
+            "cloned repo status ran probe without consent"
+        );
+
+        let rep_cloned = run_lenrek(&cloned_ws, &cache, &home, &["verify", "--replay"], None);
+        assert_eq!(rep_cloned.status.code(), Some(1));
+        assert!(
+            !sentinel.exists(),
+            "cloned repo verify --replay ran probe without consent"
+        );
+        let rep_err = String::from_utf8_lossy(&rep_cloned.stderr);
+        assert!(
+            rep_err.contains("Law execution preview (verify --replay)"),
+            "{rep_err}"
+        );
+        assert!(rep_err.contains(&format!("node: {head_v1}")), "{rep_err}");
+        assert!(rep_err.contains("rw_allow:"), "{rep_err}");
+        assert!(rep_err.contains("sentinel"), "{rep_err}");
+
+        // Tampered initialized repo `status` on closed stdin refuses before running probes.
+        fs::write(cloned_ws.join("a.txt"), "tampered\n").unwrap();
+        let st_tampered = run_lenrek(&cloned_ws, &cache, &home, &["status"], None);
+        assert_eq!(st_tampered.status.code(), Some(1));
+        assert!(
+            !sentinel.exists(),
+            "tampered repo status ran probe without consent"
+        );
+    }
+
+    // 3. `verify --replay` interactive confirmation: LOCK_SH is ALREADY released during confirmation
+    //    (a concurrent `lenrek run` writer commits head_v2 while waiting for `[y/N]`), and confirming `y\n`
+    //    replays the exact verified `head_v1` snapshot from CAS!
+    {
+        let (_tmp, _ipc, ws, cache, home, sentinel) = make_sentinel_ws();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let head_v1 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        let lock_ino = fs::metadata(ws.join(".lenrek/LOCK")).unwrap().ino();
+        let _ = fs::remove_file(&sentinel);
+
+        let mut rep_child = Command::new(bin())
+            .args(["verify", "--replay"])
+            .current_dir(&ws)
+            .env("XDG_RUNTIME_DIR", &cache)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn interactive verify --replay");
+
+        let mut stderr_pipe = rep_child.stderr.take().unwrap();
+        let mut err_buf = Vec::new();
+        let mut byte = [0u8; 1];
+        loop {
+            let n = stderr_pipe.read(&mut byte).unwrap();
+            assert!(n > 0, "verify --replay exited before confirmation prompt");
+            err_buf.push(byte[0]);
+            if String::from_utf8_lossy(&err_buf).contains("[y/N]: ") {
+                break;
+            }
+        }
+        let prompt_text = String::from_utf8_lossy(&err_buf);
+        assert!(
+            prompt_text.contains(&format!("node: {head_v1}")),
+            "{prompt_text}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "probe ran before interactive confirmation"
+        );
+        assert!(
+            !has_active_flock(lock_ino),
+            "LOCK_SH must be released BEFORE interactive confirmation in verify --replay"
+        );
+
+        // Concurrent writer commits v2 while verify --replay is paused at `[y/N]: `.
+        let run_out = run_lenrek(
+            &ws,
+            &cache,
+            &home,
+            &["run", "--", "sh", "-c", "printf 'v2\\n' > a.txt"],
+            Some("y\n"),
+        );
+        assert_eq!(
+            run_out.status.code(),
+            Some(0),
+            "concurrent writer blocked during replay confirm: {}",
+            String::from_utf8_lossy(&run_out.stderr)
+        );
+        let head_v2 = fs::read_to_string(ws.join(".lenrek/HEAD"))
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_ne!(head_v1, head_v2);
+
+        // Now confirm replay -> runs probe on the confirmed head_v1 snapshot from CAS and prints 1 nodes HEAD=head_v1.
+        let _ = fs::remove_file(&sentinel);
+        rep_child.stdin.take().unwrap().write_all(b"y\n").unwrap();
+        let mut rest_err = Vec::new();
+        stderr_pipe.read_to_end(&mut rest_err).unwrap();
+        let out = wait_for_child_with_timeout(rep_child, guard_timeout);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "verify --replay failed after confirm: {}",
+            String::from_utf8_lossy(&rest_err)
+        );
+        assert!(
+            sentinel.exists(),
+            "replay probe did not execute after confirmation"
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout)
+                .contains(&format!("VERIFIED 1 nodes HEAD={}", &head_v1[..12]))
+        );
+    }
+
+    // 4. `--trust-law` is ONLY execution consent and does NOT weaken Landlock confinement.
+    {
+        let host_tmp = TempDir::new().unwrap();
+        let forbidden = host_tmp.path().join("outside_forbidden.txt");
+        let cfg = format!(
+            "[law]\n[[invariant]]\nname = \"escape\"\ncmd = [\"sh\", \"-c\", \"printf pwn > '{}'\"]\nweight = 10\n",
+            forbidden.display()
+        );
+        let (_tmp, ws, cache, home) = setup_ws(&cfg);
+        let out = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
+        assert_eq!(out.status.code(), Some(1));
+        assert!(
+            !forbidden.exists(),
+            "--trust-law must NOT weaken Landlock confinement!"
+        );
+        assert!(!ws.join(".lenrek").exists());
     }
 }
