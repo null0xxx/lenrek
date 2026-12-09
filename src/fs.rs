@@ -2,7 +2,7 @@ use crate::kernel::{
     BlobHasher, CONFIG_FILE, DeltaEntry, Entry, LawConfig, LenrekError, Result, STORE_DIR, Tree,
     is_ignored, matches_prefix, normalize_rel_path,
 };
-use rustix::fd::{AsFd, OwnedFd};
+use rustix::fd::{AsFd, AsRawFd, OwnedFd};
 use rustix::fs::{
     AtFlags, FileType, FlockOperation, Mode, OFlags, RawDir, RenameFlags, ResolveFlags, Stat,
     copy_file_range, fchmod, flock, fstat, fsync, ioctl_ficlone, mkdirat, open, openat, openat2,
@@ -10,6 +10,7 @@ use rustix::fs::{
 };
 use rustix::io::Errno;
 use std::collections::{BTreeSet, HashSet};
+use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1037,6 +1038,219 @@ pub fn apply_delta_disk(
     Ok(())
 }
 
+/// Make an inaccessible (`0000`/`0500`) directory at `(parent_fd, leaf)` readable/writable (`0700`)
+/// without following symlinks, by pinning the directory inode with `O_PATH | O_DIRECTORY | O_NOFOLLOW`
+/// and operating on `/proc/self/fd/<fd>`.
+fn chmod_dir_nofollow(parent_fd: &impl AsFd, leaf: &str, expected_dev: Option<u64>) -> Result<()> {
+    let opath = openat(
+        parent_fd,
+        leaf,
+        OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(io_err)?;
+    let st = fstat(&opath).map_err(io_err)?;
+    if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory {
+        return Err(LenrekError::Invalid(format!("not a directory `{leaf}`")));
+    }
+    if let Some(dev) = expected_dev
+        && st.st_dev != dev
+    {
+        return Err(LenrekError::Invalid(format!(
+            "cross-device directory `{leaf}`"
+        )));
+    }
+    if (st.st_mode & 0o700) != 0o700 {
+        let proc_fd = format!("/proc/self/fd/{}", opath.as_raw_fd());
+        std::fs::set_permissions(proc_fd, std::fs::Permissions::from_mode(st.st_mode | 0o700))?;
+    }
+    Ok(())
+}
+
+/// Remove a temporary directory tree rooted at `root`, including `0000`/read-only subdirectories
+/// and files, strictly confined to `root` without ever following symlinks or crossing mount
+/// boundaries, using O(1) simultaneously open file descriptors.
+pub fn remove_tree_force(root: &Path) -> Result<()> {
+    let Some(parent_path) = root.parent() else {
+        return Err(LenrekError::Invalid("refusing to remove root path".into()));
+    };
+    let Some(root_name) = root.file_name().and_then(|s| s.to_str()) else {
+        return Err(LenrekError::Invalid("invalid temp dir name".into()));
+    };
+    let parent_dir = if parent_path.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        parent_path
+    };
+    let base_fd = match open(
+        parent_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(io_err(e)),
+    };
+    let root_st = match statat(&base_fd, root_name, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(st) => st,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(io_err(e)),
+    };
+    if FileType::from_raw_mode(root_st.st_mode as _) != FileType::Directory {
+        // Never follow a symlink at `root`; unlink the entry itself.
+        match unlinkat(&base_fd, root_name, AtFlags::empty()) {
+            Ok(()) | Err(Errno::NOENT) => return Ok(()),
+            Err(e) => return Err(io_err(e)),
+        }
+    }
+    if (root_st.st_mode & 0o700) != 0o700 {
+        chmod_dir_nofollow(&base_fd, root_name, None)?;
+    }
+    let root_fd = match openat(
+        &base_fd,
+        root_name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(fd) => fd,
+        Err(Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(io_err(e)),
+    };
+    let root_dev = fstat(&root_fd).map_err(io_err)?.st_dev;
+    ensure_dir_writable(&root_fd);
+
+    let mut stack = vec![String::new()];
+    let mut dirs_to_rmdir = Vec::new();
+    let mut first_err: Option<LenrekError> = None;
+    let mut record_err = |e: LenrekError| {
+        if first_err.is_none() {
+            first_err = Some(e);
+        }
+    };
+
+    while let Some(rel) = stack.pop() {
+        let dir_owned = if rel.is_empty() {
+            None
+        } else {
+            match openat2(
+                &root_fd,
+                &rel,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            ) {
+                Ok(fd) => match fstat(&fd) {
+                    Ok(st) if st.st_dev == root_dev => {
+                        ensure_dir_writable(&fd);
+                        Some(fd)
+                    }
+                    Ok(_) => {
+                        record_err(LenrekError::Invalid(format!(
+                            "cross-device directory `{rel}`"
+                        )));
+                        continue;
+                    }
+                    Err(e) => {
+                        record_err(io_err(e));
+                        continue;
+                    }
+                },
+                Err(Errno::NOENT) => continue,
+                Err(e) => {
+                    record_err(io_err(e));
+                    continue;
+                }
+            }
+        };
+        let dir_fd = dir_owned.as_ref().unwrap_or(&root_fd);
+        let names = match read_dir_names(dir_fd) {
+            Ok(n) => n,
+            Err(e) => {
+                record_err(e);
+                continue;
+            }
+        };
+        for name in names {
+            let st = match statat(dir_fd, &name, AtFlags::SYMLINK_NOFOLLOW) {
+                Ok(st) => st,
+                Err(Errno::NOENT) => continue,
+                Err(e) => {
+                    record_err(io_err(e));
+                    continue;
+                }
+            };
+            if FileType::from_raw_mode(st.st_mode as _) == FileType::Directory {
+                if st.st_dev != root_dev {
+                    record_err(LenrekError::Invalid(format!(
+                        "cross-device directory `{name}`"
+                    )));
+                    continue;
+                }
+                if (st.st_mode & 0o700) != 0o700
+                    && let Err(e) = chmod_dir_nofollow(dir_fd, &name, Some(root_dev))
+                {
+                    record_err(e);
+                    continue;
+                }
+                let child_rel = if rel.is_empty() {
+                    name
+                } else {
+                    format!("{rel}/{name}")
+                };
+                dirs_to_rmdir.push(child_rel.clone());
+                stack.push(child_rel);
+            } else {
+                // Regular files, symlinks (never followed), FIFOs, sockets: unlink directly.
+                match unlinkat(dir_fd, &name, AtFlags::empty()) {
+                    Ok(()) | Err(Errno::NOENT) => {}
+                    Err(e) => record_err(io_err(e)),
+                }
+            }
+        }
+    }
+
+    for sub_rel in dirs_to_rmdir.into_iter().rev() {
+        match sub_rel.rsplit_once('/') {
+            None => match unlinkat(&root_fd, &sub_rel, AtFlags::REMOVEDIR) {
+                Ok(()) | Err(Errno::NOENT) => {}
+                Err(e) => record_err(io_err(e)),
+            },
+            Some((par, leaf)) => match openat2(
+                &root_fd,
+                par,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+            ) {
+                Ok(pfd) => match fstat(&pfd) {
+                    Ok(st) if st.st_dev == root_dev => {
+                        match unlinkat(&pfd, leaf, AtFlags::REMOVEDIR) {
+                            Ok(()) | Err(Errno::NOENT) => {}
+                            Err(e) => record_err(io_err(e)),
+                        }
+                    }
+                    Ok(_) => record_err(LenrekError::Invalid(format!(
+                        "cross-device directory `{par}`"
+                    ))),
+                    Err(e) => record_err(io_err(e)),
+                },
+                Err(Errno::NOENT) => {}
+                Err(e) => record_err(io_err(e)),
+            },
+        }
+    }
+
+    drop(root_fd);
+    match unlinkat(&base_fd, root_name, AtFlags::REMOVEDIR) {
+        Ok(()) | Err(Errno::NOENT) => {}
+        Err(e) => record_err(io_err(e)),
+    }
+    if let Some(e) = first_err {
+        return Err(e);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 pub(crate) fn peek_tmp_seq() -> u64 {
     TMP_SEQ.load(Ordering::Relaxed)
@@ -1098,5 +1312,75 @@ pub(crate) mod fsync_fault {
             }
             Ok(())
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use tempfile::TempDir;
+
+    #[test]
+    fn remove_tree_force_cleans_0000_tree_without_following_symlinks() {
+        let tmp = TempDir::new().unwrap();
+        let outside = tmp.path().join("outside");
+        let outside_locked = tmp.path().join("outside_locked");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(&outside_locked).unwrap();
+        let canary = outside.join("canary.txt");
+        let locked_keep = outside_locked.join("keep.txt");
+        fs::write(&canary, "outside-untouched\n").unwrap();
+        fs::set_permissions(&canary, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::write(&locked_keep, "locked-untouched\n").unwrap();
+        fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let canary_meta0 = fs::symlink_metadata(&canary).unwrap();
+        let locked_meta0 = fs::symlink_metadata(&outside_locked).unwrap();
+
+        // Build nested 0000 tree with symlinks pointing outside + dangling symlink + 0000 root.
+        let tree = tmp.path().join("temp_tree");
+        let deep = tree.join("a/b/c");
+        fs::create_dir_all(&deep).unwrap();
+        let locked_file = deep.join("file.txt");
+        fs::write(&locked_file, "disposable\n").unwrap();
+        fs::set_permissions(&locked_file, fs::Permissions::from_mode(0o000)).unwrap();
+        symlink(&outside_locked, deep.join("sym_dir")).unwrap();
+        symlink(&canary, tree.join("a/sym_file")).unwrap();
+        symlink("/nonexistent/dangling/target", tree.join("dangling")).unwrap();
+        fs::set_permissions(&deep, fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(tree.join("a/b"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(tree.join("a"), fs::Permissions::from_mode(0o000)).unwrap();
+        fs::set_permissions(&tree, fs::Permissions::from_mode(0o000)).unwrap();
+
+        remove_tree_force(&tree).unwrap();
+        assert!(!tree.exists(), "0000 tree should be completely removed");
+
+        // Verify outside canary & locked directory were never touched or chmod'd.
+        let canary_meta1 = fs::symlink_metadata(&canary).unwrap();
+        let locked_meta1 = fs::symlink_metadata(&outside_locked).unwrap();
+        assert_eq!(canary_meta1.ino(), canary_meta0.ino());
+        assert_eq!(canary_meta1.mode() & 0o777, 0o600);
+        assert_eq!(fs::read_to_string(&canary).unwrap(), "outside-untouched\n");
+        assert_eq!(locked_meta1.ino(), locked_meta0.ino());
+        assert_eq!(locked_meta1.mode() & 0o777, 0o500);
+        assert_eq!(
+            fs::read_to_string(&locked_keep).unwrap(),
+            "locked-untouched\n"
+        );
+
+        // Symlink at `root` itself must be unlinked without following into target.
+        let root_sym = tmp.path().join("root_sym");
+        symlink(&outside_locked, &root_sym).unwrap();
+        remove_tree_force(&root_sym).unwrap();
+        assert!(fs::symlink_metadata(&root_sym).is_err());
+        assert_eq!(
+            fs::read_to_string(&locked_keep).unwrap(),
+            "locked-untouched\n"
+        );
+
+        // Restore permissions so TempDir cleanup succeeds cleanly.
+        fs::set_permissions(&outside_locked, fs::Permissions::from_mode(0o700)).unwrap();
     }
 }

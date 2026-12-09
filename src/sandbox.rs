@@ -1,4 +1,4 @@
-use crate::fs::{BlobSource, SafeDir, materialize_tree};
+use crate::fs::{BlobSource, SafeDir, materialize_tree, remove_tree_force};
 use crate::kernel::{
     AuthorizedLaw, LawConfig, LenrekError, Metrics, Result, STORE_DIR, Tree, compute_energy,
 };
@@ -54,7 +54,7 @@ pub struct TempDirGuard {
 
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.path);
+        let _ = remove_tree_force(&self.path);
     }
 }
 

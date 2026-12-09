@@ -5206,3 +5206,197 @@ fn t2_p3_deep_260_reclassification_succeeds_under_ulimit_256() {
     );
     assert_eq!(run_verify_py(&ws).status.code(), Some(0));
 }
+
+#[test]
+fn t5_tempdir_guard_cleans_0000_trees_on_success_error_dryrun_without_following_symlinks() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    let tmp_root = TempDir::new().unwrap();
+    let outside = tmp_root.path().join("outside_canary");
+    fs::create_dir_all(&outside).unwrap();
+    let canary = outside.join("keep.txt");
+    fs::write(&canary, "CANARY_INTACT\n").unwrap();
+    fs::set_permissions(&canary, fs::Permissions::from_mode(0o600)).unwrap();
+    let canary_m0 = fs::symlink_metadata(&canary).unwrap();
+
+    let xdg = tmp_root.path().join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+    fs::set_permissions(&xdg, fs::Permissions::from_mode(0o700)).unwrap();
+    let xdg_lenrek = xdg.join("lenrek");
+
+    let cfg = "[law]\nignore_names = [\"target\"]\n[[invariant]]\nname = \"ok\"\ncmd = [\"test\", \"-f\", \"a.txt\"]\nweight = 1\n";
+    let (_ws_tmp, ws, cache, home) = setup_ws(cfg);
+
+    let run_with_xdg = |argv: &[&str], stdin_data: Option<&str>| {
+        let mut cmd = Command::new(bin());
+        cmd.current_dir(&ws)
+            .env("XDG_RUNTIME_DIR", &xdg)
+            .env("XDG_CACHE_HOME", &cache)
+            .env("HOME", &home)
+            .args(argv)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().unwrap();
+        if let Some(s) = stdin_data {
+            use std::io::Write;
+            let mut si = child.stdin.take().unwrap();
+            let _ = si.write_all(s.as_bytes());
+        } else {
+            drop(child.stdin.take());
+        }
+        child.wait_with_output().unwrap()
+    };
+
+    let assert_clean_and_canary_intact = |label: &str, check_store_tmp: bool| {
+        if check_store_tmp && ws.join(".lenrek/tmp").exists() {
+            let entries: Vec<_> = fs::read_dir(ws.join(".lenrek/tmp"))
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "{label}: .lenrek/tmp leaked entries: {entries:?}"
+            );
+        }
+        if xdg_lenrek.exists() {
+            let entries: Vec<_> = fs::read_dir(&xdg_lenrek)
+                .unwrap()
+                .map(|e| e.unwrap().file_name())
+                .collect();
+            assert!(
+                entries.is_empty(),
+                "{label}: XDG temp dir leaked entries: {entries:?}"
+            );
+        }
+        let m1 = fs::symlink_metadata(&canary).unwrap();
+        assert_eq!(m1.ino(), canary_m0.ino(), "{label}: canary inode changed");
+        assert_eq!(
+            m1.mode() & 0o777,
+            0o600,
+            "{label}: canary permissions changed"
+        );
+        assert_eq!(
+            fs::read_to_string(&canary).unwrap(),
+            "CANARY_INTACT\n",
+            "{label}: canary contents changed"
+        );
+    };
+
+    assert_eq!(run_with_xdg(&["init"], Some("y\n")).status.code(), Some(0));
+    assert_clean_and_canary_intact("after_init", true);
+
+    // 1. Normal exit path (`run --trust-law --collapse auto`): actor creates 0000 subdirs +
+    //    symlinks to outside canary inside BOTH shadow workspace (`target/...`) and `$TMPDIR`,
+    //    and succeeds (`E: 1 -> 0`). Both TempDirGuards must clean up completely.
+    let ok_script = format!(
+        "mkdir -p target/l1/l2 \"$TMPDIR/t1/t2\" && \
+         printf 'x\\n' > target/l1/l2/f && \
+         ln -s '{out}' target/l1/l2/sym_dir && \
+         ln -s '{can}' \"$TMPDIR/t1/t2/sym_file\" && \
+         chmod 0000 target/l1/l2/f target/l1/l2 target/l1 \"$TMPDIR/t1/t2\" \"$TMPDIR/t1\" \"$TMPDIR\" && \
+         printf 'ok\\n' > a.txt",
+        out = outside.display(),
+        can = canary.display()
+    );
+    let ok_res = run_with_xdg(
+        &[
+            "run",
+            "--trust-law",
+            "--collapse",
+            "auto",
+            "--",
+            "sh",
+            "-c",
+            &ok_script,
+        ],
+        None,
+    );
+    assert_eq!(
+        ok_res.status.code(),
+        Some(0),
+        "normal exit failed: {}",
+        String::from_utf8_lossy(&ok_res.stderr)
+    );
+    assert_clean_and_canary_intact("normal_exit", true);
+
+    // 2. Error exit path: actor creates 0000 subdirs (and 0000 root) + outside symlinks, then fails (`exit 1`).
+    let err_script = format!(
+        "mkdir -p locked/sub \"$TMPDIR/e1/e2\" && \
+         printf 'x\\n' > locked/sub/f && \
+         ln -s '{out}' locked/sub/sym_dir && \
+         ln -s '{can}' \"$TMPDIR/e1/e2/sym_file\" && \
+         chmod 0000 locked/sub/f locked/sub locked \"$TMPDIR/e1/e2\" \"$TMPDIR/e1\" \"$TMPDIR\" . && \
+         exit 1",
+        out = outside.display(),
+        can = canary.display()
+    );
+    let err_res = run_with_xdg(
+        &[
+            "run",
+            "--trust-law",
+            "--collapse",
+            "auto",
+            "--",
+            "sh",
+            "-c",
+            &err_script,
+        ],
+        None,
+    );
+    assert_eq!(err_res.status.code(), Some(1));
+    assert_clean_and_canary_intact("error_exit", true);
+
+    // 3. Dry-run zero-write guarantee (`chmod 0500 .lenrek`): both success and error paths clean
+    //    external `work-*` and `tmp-*` 0000 trees without touching read-only `.lenrek/`.
+    let store_dir = ws.join(".lenrek");
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o500)).unwrap();
+    let dry_ok_script = format!(
+        "mkdir -p target/d1/d2 \"$TMPDIR/dt1/dt2\" && \
+         ln -s '{out}' target/d1/d2/sym_dir && \
+         chmod 0000 target/d1/d2 target/d1 \"$TMPDIR/dt1/dt2\" \"$TMPDIR/dt1\" \"$TMPDIR\" && \
+         printf 'dry\\n' > a.txt",
+        out = outside.display()
+    );
+    let dry_ok = run_with_xdg(
+        &[
+            "run",
+            "--trust-law",
+            "--collapse",
+            "never",
+            "--",
+            "sh",
+            "-c",
+            &dry_ok_script,
+        ],
+        None,
+    );
+    assert_eq!(
+        dry_ok.status.code(),
+        Some(0),
+        "dry-run on 0500 .lenrek failed: {}",
+        String::from_utf8_lossy(&dry_ok.stderr)
+    );
+    assert_clean_and_canary_intact("dry_run_ok", false);
+
+    let dry_err = run_with_xdg(
+        &[
+            "run",
+            "--trust-law",
+            "--collapse",
+            "never",
+            "--",
+            "sh",
+            "-c",
+            &err_script,
+        ],
+        None,
+    );
+    assert_eq!(dry_err.status.code(), Some(1));
+    assert_clean_and_canary_intact("dry_run_err", false);
+
+    // Restore `.lenrek` permissions and confirm repo verifies cleanly.
+    fs::set_permissions(&store_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(run_with_xdg(&["verify"], None).status.code(), Some(0));
+    assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+}
