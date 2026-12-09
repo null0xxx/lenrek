@@ -2953,21 +2953,22 @@ mod tests {
             Err(LenrekError::Tampered(ref m)) if m.contains("not regular file")
         ));
 
-        // 100 TiB sparse file must fail immediately with zero allocation (never OOM/SIGABRT).
-        let sparse_len: u64 = 100u64 * 1024 * 1024 * 1024 * 1024;
-        let sparse_file = fs::File::create(ws.join("sparse_100t")).unwrap();
+        // 1 TiB sparse file (within ext4's 16 TiB max file size, >> RAM) must fail immediately
+        // with zero allocation (never OOM/SIGABRT).
+        let sparse_len: u64 = 1u64 << 40;
+        let sparse_file = fs::File::create(ws.join("sparse_1t")).unwrap();
         sparse_file.set_len(sparse_len).unwrap();
         drop(sparse_file);
 
         assert!(matches!(
-            dir.read_file_bytes_limited("sparse_100t", MAX_CONFIG_BYTES),
+            dir.read_file_bytes_limited("sparse_1t", MAX_CONFIG_BYTES),
             Err(LenrekError::Invalid(ref m)) if m.contains("exceeds 1048576-byte limit")
         ));
         assert!(matches!(
-            dir.read_file_bytes_opt_limited("sparse_100t", MAX_METADATA_JSON_BYTES),
+            dir.read_file_bytes_opt_limited("sparse_1t", MAX_METADATA_JSON_BYTES),
             Err(LenrekError::Tampered(ref m)) if m.contains("exceeds 16777216-byte limit")
         ));
-        let (capped_bytes, capped_sz) = dir.read_file_capped("sparse_100t", 64 * 1024).unwrap();
+        let (capped_bytes, capped_sz) = dir.read_file_capped("sparse_1t", 64 * 1024).unwrap();
         assert!(capped_bytes.is_none());
         assert_eq!(capped_sz, sparse_len);
     }

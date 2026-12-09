@@ -8592,7 +8592,7 @@ fn seal_node_hash(n: &mut ProofNode) {
 fn p3_m1_metadata_size_caps_sparse_and_oversized_rust_and_verify_py() {
     use lenrek::fs::{MAX_CONFIG_BYTES, MAX_HEAD_BYTES, MAX_METADATA_JSON_BYTES};
 
-    let sparse_100t: u64 = 100u64 * 1024 * 1024 * 1024 * 1024;
+    let sparse_1t: u64 = 1u64 << 40;
     let base_toml = r#"
 [law]
 collapse = "auto"
@@ -8603,15 +8603,15 @@ cmd = ["true"]
 weight = 10
 "#;
 
-    // 1. Live `lenrek.toml` sparse 100 TiB: `status`, `init`, `verify` exit 2 (never SIGABRT);
+    // 1. Live `lenrek.toml` sparse 1 TiB: `status`, `init`, `verify` exit 2 (never SIGABRT);
     //    `verify.py` exits 1 (`TAMPERED:`).
     {
-        // Fresh workspace with 100 TiB sparse `lenrek.toml`: `lenrek init` exits 2 cleanly
+        // Fresh workspace with 1 TiB sparse `lenrek.toml`: `lenrek init` exits 2 cleanly
         // without creating `.lenrek/`.
         {
             let (_tmp_init, fresh_ws, fresh_cache, fresh_home) = setup_ws(base_toml);
             let f_init = fs::File::create(fresh_ws.join("lenrek.toml")).unwrap();
-            f_init.set_len(sparse_100t).unwrap();
+            f_init.set_len(sparse_1t).unwrap();
             drop(f_init);
 
             let r_init = run_lenrek(&fresh_ws, &fresh_cache, &fresh_home, &["init"], Some("y\n"));
@@ -8623,7 +8623,7 @@ weight = 10
             );
             assert!(
                 !fresh_ws.join(".lenrek").exists(),
-                "init on sparse 100T lenrek.toml must not create .lenrek/"
+                "init on sparse 1T lenrek.toml must not create .lenrek/"
             );
         }
 
@@ -8637,7 +8637,7 @@ weight = 10
         let orig_cfg = fs::read(ws.join("lenrek.toml")).unwrap();
 
         let f = fs::File::create(ws.join("lenrek.toml")).unwrap();
-        f.set_len(sparse_100t).unwrap();
+        f.set_len(sparse_1t).unwrap();
         drop(f);
 
         let st = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
@@ -8668,7 +8668,7 @@ weight = 10
         // Restore live lenrek.toml for shadow & store-metadata tests.
         fs::write(ws.join("lenrek.toml"), &orig_cfg).unwrap();
 
-        // 2. Shadow `lenrek.toml` truncated to 100 TiB inside `lenrek run` and `lenrek amend`
+        // 2. Shadow `lenrek.toml` truncated to 1 TiB inside `lenrek run` and `lenrek amend`
         //    exits 2 cleanly with zero tmp leftovers and untouched live `lenrek.toml`.
         let r_run = run_lenrek(
             &ws,
@@ -8680,7 +8680,7 @@ weight = 10
                 "--",
                 "truncate",
                 "-s",
-                "100T",
+                "1T",
                 "lenrek.toml",
             ],
             None,
@@ -8698,7 +8698,7 @@ weight = 10
             &ws,
             &cache,
             &home,
-            &["amend", "--", "truncate", "-s", "100T", "lenrek.toml"],
+            &["amend", "--", "truncate", "-s", "1T", "lenrek.toml"],
             None,
         );
         assert_eq!(r_amend.status.code(), Some(2));
@@ -8711,11 +8711,11 @@ weight = 10
         assert_eq!(fs::read_dir(ws.join(".lenrek/tmp")).unwrap().count(), 0);
         assert_eq!(fs::read(ws.join("lenrek.toml")).unwrap(), orig_cfg);
 
-        // 3. Oversized `.lenrek/HEAD` (> 256 B and 100T sparse) -> exit 1 `TAMPERED:` on both.
+        // 3. Oversized `.lenrek/HEAD` (> 256 B and 1T sparse) -> exit 1 `TAMPERED:` on both.
         let head_p = ws.join(".lenrek/HEAD");
         let orig_head = fs::read_to_string(&head_p).unwrap();
         let head_id = orig_head.trim().to_string();
-        for (label, len) in [("257B", (MAX_HEAD_BYTES + 1) as u64), ("100T", sparse_100t)] {
+        for (label, len) in [("257B", (MAX_HEAD_BYTES + 1) as u64), ("1T", sparse_1t)] {
             let hf = fs::File::create(&head_p).unwrap();
             hf.set_len(len).unwrap();
             drop(hf);
@@ -8741,13 +8741,13 @@ weight = 10
         }
         fs::write(&head_p, &orig_head).unwrap();
 
-        // 4. Oversized `.lenrek/nodes/<head>.json` (> 16 MiB and 100T sparse) -> exit 1 `TAMPERED:` on both.
+        // 4. Oversized `.lenrek/nodes/<head>.json` (> 16 MiB and 1T sparse) -> exit 1 `TAMPERED:` on both.
         let node_p = ws.join(format!(".lenrek/nodes/{head_id}.json"));
         let orig_node = fs::read(&node_p).unwrap();
         fs::set_permissions(&node_p, fs::Permissions::from_mode(0o644)).unwrap();
         for (label, len) in [
             ("16MiB+1", (MAX_METADATA_JSON_BYTES + 1) as u64),
-            ("100T", sparse_100t),
+            ("1T", sparse_1t),
         ] {
             let nf = fs::File::create(&node_p).unwrap();
             nf.set_len(len).unwrap();
@@ -8775,10 +8775,10 @@ weight = 10
         fs::write(&node_p, &orig_node).unwrap();
         fs::set_permissions(&node_p, fs::Permissions::from_mode(0o444)).unwrap();
 
-        // 5. Oversized `.lenrek/WAL` (100T sparse) -> exit 1 `TAMPERED:` during recovery without OOM.
+        // 5. Oversized `.lenrek/WAL` (1T sparse) -> exit 1 `TAMPERED:` during recovery without OOM.
         let wal_p = ws.join(".lenrek/WAL");
         let wf = fs::File::create(&wal_p).unwrap();
-        wf.set_len(sparse_100t).unwrap();
+        wf.set_len(sparse_1t).unwrap();
         drop(wf);
 
         let r_wal = run_lenrek(
