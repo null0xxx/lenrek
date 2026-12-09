@@ -2669,7 +2669,11 @@ fn t3_genesis_cas_rejects_concurrent_mutations_without_writing_head() {
     stderr_pipe.read_to_end(&mut err_buf).unwrap();
     let err_str = String::from_utf8_lossy(&err_buf);
     assert_eq!(st.code(), Some(1), "expected exit 1, stderr={err_str}");
-    assert!(err_str.contains("TAMPERED:"), "stderr={err_str}");
+    assert!(
+        err_str.contains("REJECTED:") && err_str.contains("workspace changed during confirmation"),
+        "expected M10 pre-probe rejection on workspace change during init confirm, stderr={err_str}"
+    );
+    assert!(!ws.join(".lenrek").exists());
     assert!(!ws.join(".lenrek/HEAD").exists());
     assert!(!ws.join(".lenrek/WAL").exists());
 
@@ -3425,7 +3429,7 @@ fn t3_wal_recovery_phases_idempotency_and_keep_ignored() {
                 passed: vec!["ok".into()],
             },
             CollapseMode::Ask,
-            || true,
+            || Ok(true),
             Some("f4".into()),
         )
         .unwrap();
@@ -6683,4 +6687,1122 @@ fn h1_cross_cli_consistency_and_schema_v1_offline_verify_compat() {
             assert!(!sentinel.exists(), "[{label}] probe ran with unset HOME!");
         }
     }
+}
+
+#[test]
+fn p1_h4_amend_law_preview_and_delta_wysiwys_hardening() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws = root.join("ws");
+    let cache = root.join("cache");
+    let home = root.join("home");
+    let ro_dir = root.join("ro_allow");
+    let rw_dir = root.join("rw_allow");
+    for d in [&ws, &cache, &home, &ro_dir, &rw_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::write(ws.join("tests/spec.txt"), "line1\n").unwrap();
+    fs::write(ws.join("tests/crlf.txt"), "hello\n").unwrap();
+    fs::write(ws.join("tests/nonl.txt"), "hello\n").unwrap();
+    fs::write(ws.join("tests/del_exec.sh"), "#!/bin/sh\necho del\n").unwrap();
+    fs::set_permissions(
+        ws.join("tests/del_exec.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+
+    let base_toml = format!(
+        "[law]\nprotect = [\"tests\"]\nread_allow = [{:?}]\nrw_allow = [{:?}]\n\n\
+         [[invariant]]\nname = \"check\"\ncmd = [\"sh\", \"-c\", \"true # h4_reprobe_marker\"]\nweight = 10\n",
+        ro_dir.display().to_string(),
+        rw_dir.display().to_string(),
+    );
+    fs::write(ws.join("lenrek.toml"), &base_toml).unwrap();
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // 1. `amend --reprobe` displays full Law execution preview directly before confirmation prompt.
+    let reprobe = run_lenrek(&ws, &cache, &home, &["amend", "--reprobe"], Some("n\n"));
+    assert_eq!(reprobe.status.code(), Some(1));
+    let reprobe_err = String::from_utf8_lossy(&reprobe.stderr);
+    let p_hdr = reprobe_err
+        .find("=== Law execution preview (amend --reprobe) ===")
+        .unwrap_or_else(|| panic!("missing reprobe law preview: {reprobe_err}"));
+    let p_ro = reprobe_err
+        .find(&ro_dir.display().to_string())
+        .unwrap_or_else(|| panic!("missing read_allow in reprobe preview: {reprobe_err}"));
+    let p_rw = reprobe_err
+        .find(&rw_dir.display().to_string())
+        .unwrap_or_else(|| panic!("missing rw_allow in reprobe preview: {reprobe_err}"));
+    let p_cmd = reprobe_err
+        .find("h4_reprobe_marker")
+        .unwrap_or_else(|| panic!("missing invariant cmd in reprobe preview: {reprobe_err}"));
+    let p_prompt = reprobe_err
+        .find("Re-probe existing workspace baseline to re-anchor energy?")
+        .unwrap_or_else(|| panic!("missing reprobe prompt: {reprobe_err}"));
+    assert!(
+        p_hdr < p_ro && p_ro < p_rw && p_rw < p_cmd && p_cmd < p_prompt,
+        "unexpected reprobe preview ordering: {reprobe_err}"
+    );
+
+    // 2. `amend -- <cmd>` with UNCHANGED `lenrek.toml` (editing only a protected file) STILL shows Law execution preview.
+    let edit_prot = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", "echo edited >> tests/spec.txt"],
+        Some("n\n"),
+    );
+    assert_eq!(edit_prot.status.code(), Some(1));
+    let prot_err = String::from_utf8_lossy(&edit_prot.stderr);
+    let p_delta = prot_err
+        .find("delta ~ tests/spec.txt")
+        .unwrap_or_else(|| panic!("missing delta: {prot_err}"));
+    let p_prev = prot_err
+        .find("=== Law execution preview (amend) ===")
+        .unwrap_or_else(|| panic!("missing amend law preview: {prot_err}"));
+    let p_cmd2 = prot_err
+        .find("h4_reprobe_marker")
+        .unwrap_or_else(|| panic!("missing cmd in amend preview: {prot_err}"));
+    let p_prompt2 = prot_err
+        .find("Execute invariants under amended Law?")
+        .unwrap_or_else(|| panic!("missing amend prompt: {prot_err}"));
+    assert!(
+        p_delta < p_prev && p_prev < p_cmd2 && p_cmd2 < p_prompt2,
+        "unexpected amend preview ordering: {prot_err}"
+    );
+    assert!(prot_err.contains(&ro_dir.display().to_string()));
+    assert!(prot_err.contains(&rw_dir.display().to_string()));
+
+    // 3. `amend -- <cmd>` with >64 KiB `lenrek.toml` adding an invariant shows binary/large,
+    //    Law execution preview (exposing the new invariant!), AND truncation warning right before prompt.
+    let padding = "# ".to_string() + &"p".repeat(66 * 1024) + "\n";
+    let big_toml = format!(
+        "{base_toml}{padding}\n[[invariant]]\nname = \"sneaky_inv\"\ncmd = [\"sh\", \"-c\", \"true # SNEAKY_BIG_TOML_CMD\"]\nweight = 5\n"
+    );
+    assert!(big_toml.len() > 64 * 1024);
+    let big_script = format!("cat <<'LENREK_BIG_EOF' > lenrek.toml\n{big_toml}LENREK_BIG_EOF");
+    let big_res = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", &big_script],
+        Some("n\n"),
+    );
+    assert_eq!(big_res.status.code(), Some(1));
+    let big_err = String::from_utf8_lossy(&big_res.stderr);
+    let p_bin = big_err
+        .find("binary/large:")
+        .unwrap_or_else(|| panic!("missing binary/large for >64KiB lenrek.toml: {big_err}"));
+    let p_prev3 = big_err
+        .find("=== Law execution preview (amend) ===")
+        .unwrap_or_else(|| panic!("missing amend preview on big toml: {big_err}"));
+    let p_sneaky = big_err
+        .find("SNEAKY_BIG_TOML_CMD")
+        .unwrap_or_else(|| panic!("new invariant hidden from preview: {big_err}"));
+    let p_warn3 = big_err
+        .find("WARNING: preview truncated (1 file(s) clipped/omitted)")
+        .unwrap_or_else(|| panic!("binary/large must increment truncated_files: {big_err}"));
+    let p_prompt3 = big_err
+        .find("Execute invariants under amended Law?")
+        .unwrap();
+    assert!(
+        p_bin < p_prev3 && p_prev3 < p_sneaky && p_sneaky < p_warn3 && p_warn3 < p_prompt3,
+        "unexpected big-toml preview ordering: {big_err}"
+    );
+
+    // 4A. 250 protected symlinks strictly bounded by MAX_PREVIEW_LINES_TOTAL (400) + summary.
+    let sym_script = "i=1; while [ $i -le 250 ]; do ln -s target_val \"tests/sym_$(printf '%03d' $i)\"; i=$((i+1)); done";
+    let sym_res = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", sym_script],
+        Some("n\n"),
+    );
+    assert_eq!(sym_res.status.code(), Some(1));
+    let sym_err = String::from_utf8_lossy(&sym_res.stderr);
+    let p_sym_prev = sym_err
+        .find("=== Law execution preview (amend) ===")
+        .unwrap_or_else(|| panic!("missing preview after symlink flood: {sym_err}"));
+    let sym_delta_lines = sym_err[..p_sym_prev].lines().count();
+    assert!(
+        sym_delta_lines <= 401,
+        "symlink delta preview exceeded strict 401-line cap: got {sym_delta_lines} lines"
+    );
+    let p_sym_omit = sym_err
+        .find("50 more file(s) omitted: preview budget exhausted")
+        .unwrap_or_else(|| panic!("missing symlink budget exhausted line: {sym_err}"));
+    let p_sym_warn = sym_err
+        .find("WARNING: preview truncated (50 file(s) clipped/omitted)")
+        .unwrap_or_else(|| panic!("missing symlink truncation warning: {sym_err}"));
+    let p_sym_prompt = sym_err
+        .find("Execute invariants under amended Law?")
+        .unwrap();
+    assert!(p_sym_omit < p_sym_prev && p_sym_prev < p_sym_warn && p_sym_warn < p_sym_prompt);
+
+    // 4B. 450 empty protected files strictly bounded by MAX_PREVIEW_LINES_TOTAL (400) + summary.
+    let empty_script =
+        "i=1; while [ $i -le 450 ]; do : > \"tests/empty_$(printf '%03d' $i)\"; i=$((i+1)); done";
+    let empty_res = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", empty_script],
+        Some("n\n"),
+    );
+    assert_eq!(empty_res.status.code(), Some(1));
+    let empty_err = String::from_utf8_lossy(&empty_res.stderr);
+    let p_emp_prev = empty_err
+        .find("=== Law execution preview (amend) ===")
+        .unwrap_or_else(|| panic!("missing preview after empty-file flood: {empty_err}"));
+    let emp_delta_lines = empty_err[..p_emp_prev].lines().count();
+    assert!(
+        emp_delta_lines <= 401,
+        "empty-file delta preview exceeded strict 401-line cap: got {emp_delta_lines} lines"
+    );
+    let p_emp_omit = empty_err
+        .find("50 more file(s) omitted: preview budget exhausted")
+        .unwrap_or_else(|| panic!("missing empty-file budget exhausted line: {empty_err}"));
+    let p_emp_warn = empty_err
+        .find("WARNING: preview truncated (50 file(s) clipped/omitted)")
+        .unwrap_or_else(|| panic!("missing empty-file truncation warning: {empty_err}"));
+    let p_emp_prompt = empty_err
+        .find("Execute invariants under amended Law?")
+        .unwrap();
+    assert!(p_emp_omit < p_emp_prev && p_emp_prev < p_emp_warn && p_emp_warn < p_emp_prompt);
+
+    // 5. Single-line 10 KiB file diff: line clipped with `... (line truncated)` and `WARNING: preview truncated`.
+    let long_payload = "A".repeat(10 * 1024);
+    let long_script =
+        format!("cat <<'LENREK_LONG_EOF' > tests/longline.txt\n{long_payload}\nLENREK_LONG_EOF");
+    let long_res = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", &long_script],
+        Some("n\n"),
+    );
+    assert_eq!(long_res.status.code(), Some(1));
+    let long_err = String::from_utf8_lossy(&long_res.stderr);
+    assert!(
+        long_err.contains("... (line truncated)"),
+        "10 KiB line was not truncated: {long_err}"
+    );
+    assert!(
+        long_err.contains("WARNING: preview truncated (1 file(s) clipped/omitted)"),
+        "clipped long line must trigger truncation warning: {long_err}"
+    );
+    let p_long_prev = long_err
+        .find("=== Law execution preview (amend) ===")
+        .unwrap();
+    for l in long_err[..p_long_prev].lines() {
+        assert!(
+            l.chars().count() <= 400,
+            "delta line exceeded bounded char width ({}): {l}",
+            l.chars().count()
+        );
+    }
+
+    // 6. Bijective CRLF (`\x0d`), trailing-newline removal (`[no trailing newline]`),
+    //    and newly created / deleted `0755` mode visibility.
+    let detail_script = "\
+printf 'hello\\r\\n' > tests/crlf.txt
+printf 'hello' > tests/nonl.txt
+cat <<'LENREK_EXEC_EOF' > tests/new_exec.sh
+#!/bin/sh
+echo new
+LENREK_EXEC_EOF
+chmod 0755 tests/new_exec.sh
+rm tests/del_exec.sh";
+    let detail_res = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", detail_script],
+        Some("n\n"),
+    );
+    assert_eq!(detail_res.status.code(), Some(1));
+    let detail_err = String::from_utf8_lossy(&detail_res.stderr);
+    assert!(
+        !detail_err.contains('\r'),
+        "raw CR leaked into terminal diff: {detail_err:?}"
+    );
+    assert!(
+        detail_err.contains("delta ~ tests/crlf.txt")
+            && detail_err.contains("-L1: hello\n")
+            && detail_err.contains("+L1: hello\\x0d\n"),
+        "CRLF-only change not visibly rendered as \\x0d: {detail_err}"
+    );
+    assert!(
+        detail_err.contains("delta ~ tests/nonl.txt")
+            && detail_err.contains("+L1: hello [no trailing newline]\n"),
+        "trailing-newline removal not visibly rendered: {detail_err}"
+    );
+    assert!(
+        detail_err.contains("delta + tests/new_exec.sh\n  mode 0755\n"),
+        "new 0755 file mode not shown: {detail_err}"
+    );
+    assert!(
+        detail_err.contains("delta - tests/del_exec.sh\n  mode 0755 (removed)\n"),
+        "deleted 0755 file mode not shown: {detail_err}"
+    );
+    assert!(
+        !detail_err.contains("WARNING: preview truncated"),
+        "small detail diff should not report truncation: {detail_err}"
+    );
+}
+
+#[test]
+fn p1_m3_init_symlink_collapse_never_and_reinit_protection() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    // 1. Dangling `lenrek.toml` symlink refused in BOTH normal and `--collapse never`; external target never created.
+    {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let cache = tmp.path().join("cache");
+        let home = tmp.path().join("home");
+        let outside = tmp.path().join("outside");
+        for d in [&ws, &cache, &home, &outside] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        let target = outside.join("should_not_exist.toml");
+        symlink(&target, ws.join("lenrek.toml")).unwrap();
+
+        for args in [&["init"][..], &["init", "--collapse", "never"][..]] {
+            let out = run_lenrek(&ws, &cache, &home, args, None);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert_eq!(out.status.code(), Some(2), "args={args:?}, stderr={stderr}");
+            assert!(
+                stderr.contains("symlink"),
+                "expected symlink refusal for {args:?}, got: {stderr}"
+            );
+            assert!(
+                !target.exists(),
+                "dangling symlink target was created for {args:?}!"
+            );
+            assert!(!ws.join(".lenrek").exists());
+        }
+
+        // Also refuse a directory at `lenrek.toml` (LeafKind::Other).
+        fs::remove_file(ws.join("lenrek.toml")).unwrap();
+        fs::create_dir(ws.join("lenrek.toml")).unwrap();
+        let dir_out = run_lenrek(&ws, &cache, &home, &["init"], None);
+        assert_eq!(dir_out.status.code(), Some(2));
+        assert!(
+            String::from_utf8_lossy(&dir_out.stderr).contains("must be a regular file"),
+            "{}",
+            String::from_utf8_lossy(&dir_out.stderr)
+        );
+    }
+
+    // 2. `init --collapse never` with absent `lenrek.toml` refuses to create starter config.
+    {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let cache = tmp.path().join("cache");
+        let home = tmp.path().join("home");
+        for d in [&ws, &cache, &home] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let out = run_lenrek(&ws, &cache, &home, &["init", "--collapse", "never"], None);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "stderr={stderr}");
+        assert!(
+            stderr.contains("missing lenrek.toml") && stderr.contains("--collapse never"),
+            "unexpected stderr: {stderr}"
+        );
+        assert!(
+            !ws.join("lenrek.toml").exists(),
+            "--collapse never must not create starter lenrek.toml"
+        );
+        assert!(!ws.join(".lenrek").exists());
+
+        // 3. Normal `init` in empty dir creates starter `lenrek.toml` (regular file, exit 0),
+        //    then second `init` seals Genesis cleanly.
+        let starter = run_lenrek(&ws, &cache, &home, &["init"], None);
+        assert_eq!(
+            starter.status.code(),
+            Some(0),
+            "starter init failed: {}",
+            String::from_utf8_lossy(&starter.stderr)
+        );
+        assert!(String::from_utf8_lossy(&starter.stdout).contains("Created starter lenrek.toml"));
+        let meta = fs::symlink_metadata(ws.join("lenrek.toml")).unwrap();
+        assert!(meta.file_type().is_file(), "starter must be regular file");
+        assert!(!ws.join(".lenrek").exists());
+
+        let sealed = run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"));
+        assert_eq!(
+            sealed.status.code(),
+            Some(0),
+            "genesis init failed: {}",
+            String::from_utf8_lossy(&sealed.stderr)
+        );
+        assert!(ws.join(".lenrek/HEAD").exists());
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["verify"], None)
+                .status
+                .code(),
+            Some(0)
+        );
+        assert_eq!(run_verify_py(&ws).status.code(), Some(0));
+
+        // 4. Already-initialized repo whose `lenrek.toml` was deleted returns exit 2 (`already initialized`)
+        //    and does NOT recreate starter `lenrek.toml`.
+        fs::remove_file(ws.join("lenrek.toml")).unwrap();
+        for args in [&["init"][..], &["init", "--collapse", "never"][..]] {
+            let reinit = run_lenrek(&ws, &cache, &home, args, None);
+            let stderr = String::from_utf8_lossy(&reinit.stderr);
+            assert_eq!(
+                reinit.status.code(),
+                Some(2),
+                "args={args:?}, stderr={stderr}"
+            );
+            assert!(
+                stderr.contains("already initialized"),
+                "expected already initialized for {args:?}, got: {stderr}"
+            );
+            assert!(
+                !ws.join("lenrek.toml").exists(),
+                "already-initialized repo must not recreate starter lenrek.toml for {args:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn p1_m4_terminal_sanitization_bidi_separators_and_json_clean() {
+    use std::os::unix::fs::symlink;
+
+    let assert_no_raw_hazards = |bytes: &[u8], label: &str| {
+        let s = String::from_utf8_lossy(bytes);
+        for (name, ch) in [
+            ("ESC", '\x1b'),
+            ("C1_CSI", '\u{009b}'),
+            ("ALM", '\u{061c}'),
+            ("LRM", '\u{200e}'),
+            ("RLM", '\u{200f}'),
+            ("RLO", '\u{202e}'),
+            ("LRI", '\u{2066}'),
+            ("PDI", '\u{2069}'),
+            ("LSEP", '\u{2028}'),
+            ("PSEP", '\u{2029}'),
+        ] {
+            assert!(
+                !s.contains(ch),
+                "[{label}] raw {name} ({ch:?}) leaked in terminal output: {s:?}"
+            );
+        }
+    };
+
+    let raw_inv_name = "inv_\x1b[31m_\u{202e}_\u{2066}_\u{2028}";
+    let raw_msg = "msg_\x1b[31m_\u{202e}_\u{2066}_\u{2028}";
+    let raw_sym_target = "tgt_\x1b[31m_\u{202e}_\u{2066}_\u{2028}";
+    let raw_file_name = "file_\x1b_\u{202e}_\u{2066}_\u{2028}.txt";
+    let raw_prot_name = "tests/prot_\x1b_\u{202e}_\u{2066}_\u{2028}.txt";
+
+    // Valid TOML using Unicode escapes so parsed strings hold raw ESC/BiDi/U+2028.
+    let toml_cfg = concat!(
+        "[law]\n",
+        "protect = [\"tests\"]\n\n",
+        "[[invariant]]\n",
+        "name = \"inv_\\u001b[31m_\\u202e_\\u2066_\\u2028\"\n",
+        "cmd = [\"true\"]\n",
+        "weight = 10\n",
+    );
+    let (_tmp, ws, cache, home) = setup_ws(toml_cfg);
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::write(ws.join(raw_file_name), "v1\n").unwrap();
+    fs::write(ws.join(raw_prot_name), "p1\n").unwrap();
+    symlink(raw_sym_target, ws.join("poison.sym")).unwrap();
+
+    // 1. `init`: terminal output sanitized.
+    let init = run_lenrek(&ws, &cache, &home, &["init", "-m", raw_msg], Some("y\n"));
+    assert_eq!(init.status.code(), Some(0));
+    assert_no_raw_hazards(&init.stdout, "init stdout");
+    assert_no_raw_hazards(&init.stderr, "init stderr");
+
+    // 2. `status` (interactive + `--trust-law`): terminal sanitized; `--json` clean valid JSON.
+    let st_ask = run_lenrek(&ws, &cache, &home, &["status"], Some("n\n"));
+    assert_eq!(st_ask.status.code(), Some(1));
+    assert_no_raw_hazards(&st_ask.stdout, "status ask stdout");
+    assert_no_raw_hazards(&st_ask.stderr, "status ask stderr");
+
+    let st_term = run_lenrek(&ws, &cache, &home, &["status", "--trust-law"], None);
+    assert_eq!(st_term.status.code(), Some(0));
+    assert_no_raw_hazards(&st_term.stdout, "status stdout");
+    assert_no_raw_hazards(&st_term.stderr, "status stderr");
+    let st_out_s = String::from_utf8_lossy(&st_term.stdout);
+    assert!(
+        st_out_s.contains("\\x1b")
+            && st_out_s.contains("\\u{202e}")
+            && st_out_s.contains("\\u{2066}")
+            && st_out_s.contains("\\u{2028}"),
+        "status did not emit escaped sequences: {st_out_s}"
+    );
+
+    let st_json = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["status", "--json", "--trust-law"],
+        None,
+    );
+    assert_eq!(st_json.status.code(), Some(0));
+    let st_val: serde_json::Value = serde_json::from_slice(&st_json.stdout).unwrap();
+    assert_eq!(st_val["invariants"][0]["name"].as_str(), Some(raw_inv_name));
+
+    // 3. `log`: terminal sanitized; `--json` clean valid JSON.
+    let log_term = run_lenrek(&ws, &cache, &home, &["log"], None);
+    assert_eq!(log_term.status.code(), Some(0));
+    assert_no_raw_hazards(&log_term.stdout, "log stdout");
+    assert_no_raw_hazards(&log_term.stderr, "log stderr");
+    let log_out_s = String::from_utf8_lossy(&log_term.stdout);
+    assert!(
+        log_out_s.contains("\\x1b")
+            && log_out_s.contains("\\u{202e}")
+            && log_out_s.contains("\\u{2066}")
+            && log_out_s.contains("\\u{2028}"),
+        "log did not emit escaped sequences: {log_out_s}"
+    );
+
+    let log_json = run_lenrek(&ws, &cache, &home, &["log", "--json"], None);
+    assert_eq!(log_json.status.code(), Some(0));
+    let log_val: serde_json::Value = serde_json::from_slice(&log_json.stdout).unwrap();
+    assert_eq!(log_val[0]["message"].as_str(), Some(raw_msg));
+
+    // 4. `show`: message, symlink target, and path sanitized; `--json` clean valid JSON.
+    let show_term = run_lenrek(&ws, &cache, &home, &["show"], None);
+    assert_eq!(show_term.status.code(), Some(0));
+    assert_no_raw_hazards(&show_term.stdout, "show stdout");
+    assert_no_raw_hazards(&show_term.stderr, "show stderr");
+    let show_out_s = String::from_utf8_lossy(&show_term.stdout);
+    assert!(
+        show_out_s.contains("message: msg_\\x1b[31m_\\u{202e}_\\u{2066}_\\u{2028}"),
+        "show message not sanitized: {show_out_s}"
+    );
+    assert!(
+        show_out_s.contains("poison.sym -> tgt_\\x1b[31m_\\u{202e}_\\u{2066}_\\u{2028}"),
+        "show symlink target not sanitized: {show_out_s}"
+    );
+    assert!(
+        show_out_s.contains("file_\\x1b_\\u{202e}_\\u{2066}_\\u{2028}.txt"),
+        "show path not sanitized: {show_out_s}"
+    );
+
+    let show_json = run_lenrek(&ws, &cache, &home, &["show", "--json"], None);
+    assert_eq!(show_json.status.code(), Some(0));
+    let show_val: serde_json::Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(show_val["message"].as_str(), Some(raw_msg));
+    let sym_entry = show_val["delta"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["path"].as_str() == Some("poison.sym"))
+        .unwrap();
+    assert_eq!(sym_entry["new"]["target"].as_str(), Some(raw_sym_target));
+
+    // 5. `run`, `amend`, `revert`: terminal previews sanitized.
+    let run_script = format!("printf 'v2\\n' > '{raw_file_name}'");
+    let run_out = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &[
+            "run",
+            "--trust-law",
+            "-m",
+            raw_msg,
+            "--",
+            "sh",
+            "-c",
+            &run_script,
+        ],
+        Some("y\n"),
+    );
+    assert_eq!(run_out.status.code(), Some(0));
+    assert_no_raw_hazards(&run_out.stdout, "run stdout");
+    assert_no_raw_hazards(&run_out.stderr, "run stderr");
+
+    let amend_script = format!(
+        "printf 'p2_\\033[31m_\\342\\200\\256_\\342\\201\\246_\\342\\200\\250\\n' > '{raw_prot_name}'"
+    );
+    let amend_out = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", &amend_script],
+        Some("n\n"),
+    );
+    assert_eq!(amend_out.status.code(), Some(1));
+    assert_no_raw_hazards(&amend_out.stdout, "amend stdout");
+    assert_no_raw_hazards(&amend_out.stderr, "amend stderr");
+
+    let rev_out = run_lenrek(&ws, &cache, &home, &["revert"], Some("n\n"));
+    assert_eq!(rev_out.status.code(), Some(1));
+    assert_no_raw_hazards(&rev_out.stdout, "revert stdout");
+    assert_no_raw_hazards(&rev_out.stderr, "revert stderr");
+
+    // 6. `main()` error fallback on stderr sanitizes error messages (usage + orthogonality error).
+    let bad_cmd = format!("bogus_{raw_msg}");
+    let err_usage = run_lenrek(&ws, &cache, &home, &[&bad_cmd], None);
+    assert_eq!(err_usage.status.code(), Some(2));
+    assert_no_raw_hazards(&err_usage.stderr, "usage error stderr");
+    let usage_s = String::from_utf8_lossy(&err_usage.stderr);
+    assert!(
+        usage_s.contains("\\x1b")
+            && usage_s.contains("\\u{202e}")
+            && usage_s.contains("\\u{2066}")
+            && usage_s.contains("\\u{2028}"),
+        "usage error stderr did not escape hazards: {usage_s}"
+    );
+
+    let touch_prot = format!("printf 'evil\\n' > '{raw_prot_name}'");
+    let err_prot = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["run", "--trust-law", "--", "sh", "-c", &touch_prot],
+        None,
+    );
+    assert_eq!(err_prot.status.code(), Some(1));
+    assert_no_raw_hazards(&err_prot.stderr, "orthogonality error stderr");
+    let prot_err_s = String::from_utf8_lossy(&err_prot.stderr);
+    assert!(
+        prot_err_s.contains("prot_\\x1b_\\u{202e}_\\u{2066}_\\u{2028}.txt"),
+        "protected path in error was not sanitized: {prot_err_s}"
+    );
+}
+
+#[test]
+fn p1_m10_m11_post_confirm_reverify_blocks_stale_probes() {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::{Command, Stdio};
+
+    let spawn_until_prompt = |ws: &Path,
+                              cache: &Path,
+                              home: &Path,
+                              args: &[&str],
+                              prompt: &str|
+     -> (std::process::Child, std::process::ChildStderr, String) {
+        let mut child = Command::new(bin())
+            .current_dir(ws)
+            .env("XDG_RUNTIME_DIR", cache)
+            .env("XDG_CACHE_HOME", cache)
+            .env("HOME", home)
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stderr = child.stderr.take().unwrap();
+        let mut seen = String::new();
+        let mut chunk = [0u8; 256];
+        loop {
+            let n = stderr.read(&mut chunk).unwrap();
+            assert!(
+                n > 0,
+                "cmd {args:?} exited before prompt `{prompt}`: {seen}"
+            );
+            seen.push_str(&String::from_utf8_lossy(&chunk[..n]));
+            if seen.contains(prompt) {
+                break;
+            }
+        }
+        (child, stderr, seen)
+    };
+
+    let confirm_and_wait = |mut child: std::process::Child,
+                            mut stderr: std::process::ChildStderr,
+                            seen: String|
+     -> (Option<i32>, String) {
+        {
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(b"y\n").unwrap();
+            stdin.flush().unwrap();
+        }
+        let mut rest = String::new();
+        stderr.read_to_string(&mut rest).unwrap();
+        let status = child.wait().unwrap();
+        (status.code(), format!("{seen}{rest}"))
+    };
+
+    let mk_env = |ignore_suffixes: &str| {
+        let tmp = TempDir::new().unwrap();
+        let root = fs::canonicalize(tmp.path()).unwrap();
+        let ws = root.join("ws");
+        let cache = root.join("cache");
+        let home = root.join("home");
+        let sdir = root.join("sentinel");
+        for d in [&ws, &cache, &home, &sdir] {
+            fs::create_dir_all(d).unwrap();
+        }
+        fs::set_permissions(&cache, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::create_dir_all(ws.join("tests")).unwrap();
+        fs::write(ws.join("a.txt"), "v1\n").unwrap();
+        fs::write(ws.join("tests/spec.txt"), "spec1\n").unwrap();
+        let sentinel = sdir.join("probe_ran");
+        let probe_cmd = format!("printf ran > '{}'", sentinel.display());
+        let cfg = format!(
+            "[law]\nprotect = [\"tests\"]\nignore_suffixes = [{ignore_suffixes}]\nrw_allow = [{:?}]\n\n\
+             [[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", {probe_cmd:?}]\nweight = 10\n",
+            sdir.display().to_string(),
+        );
+        fs::write(ws.join("lenrek.toml"), &cfg).unwrap();
+        (tmp, ws, cache, home, sdir, sentinel, probe_cmd)
+    };
+
+    // 1A. `init` (both normal and `--collapse never`): workspace mutation during confirmation
+    //     rejects with exit 1 (`workspace changed during confirmation`) BEFORE probes run.
+    for args in [&["init"][..], &["init", "--collapse", "never"][..]] {
+        let (_tmp, ws, cache, home, _sdir, sentinel, _) = mk_env("");
+        let (child, stderr, seen) = spawn_until_prompt(
+            &ws,
+            &cache,
+            &home,
+            args,
+            "Execute genesis invariants under this Law?",
+        );
+        assert!(!sentinel.exists());
+        fs::write(ws.join("a.txt"), "mutated_during_confirm\n").unwrap();
+        let (code, err) = confirm_and_wait(child, stderr, seen);
+        assert_eq!(code, Some(1), "args={args:?}, err={err}");
+        assert!(
+            err.contains("workspace changed during confirmation"),
+            "args={args:?}, err={err}"
+        );
+        assert!(!sentinel.exists(), "probe ran despite M10 on {args:?}");
+        assert!(!ws.join(".lenrek/HEAD").exists());
+    }
+
+    // 1B. `init`: concurrent `HEAD` appearing during confirmation fails before probes run.
+    {
+        let (_tmp, ws, cache, home, _sdir, sentinel, _) = mk_env("");
+        let (child, stderr, seen) = spawn_until_prompt(
+            &ws,
+            &cache,
+            &home,
+            &["init"],
+            "Execute genesis invariants under this Law?",
+        );
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        assert!(sentinel.exists());
+        fs::remove_file(&sentinel).unwrap();
+        let (code, err) = confirm_and_wait(child, stderr, seen);
+        assert_eq!(code, Some(2), "err={err}");
+        assert!(err.contains("already initialized"), "err={err}");
+        assert!(
+            !sentinel.exists(),
+            "stale init ran probe after HEAD appeared"
+        );
+    }
+
+    // 2. `amend --reprobe` (both normal and `--collapse never`):
+    //    2A: concurrent HEAD advance rejects with exit 1 (`baseline changed during confirmation`), sentinel NOT created.
+    for args in [
+        &["amend", "--reprobe"][..],
+        &["amend", "--reprobe", "--collapse", "never"][..],
+    ] {
+        let (_tmp, ws, cache, home, _sdir, sentinel, _) = mk_env("");
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_file(&sentinel).unwrap();
+        let (child, stderr, seen) = spawn_until_prompt(
+            &ws,
+            &cache,
+            &home,
+            args,
+            "Re-probe existing workspace baseline to re-anchor energy?",
+        );
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &[
+                    "run",
+                    "--trust-law",
+                    "--",
+                    "sh",
+                    "-c",
+                    "printf 'v2\\n' > a.txt"
+                ],
+                Some("y\n"),
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        fs::remove_file(&sentinel).unwrap();
+        let (code, err) = confirm_and_wait(child, stderr, seen);
+        assert_eq!(code, Some(1), "args={args:?}, err={err}");
+        assert!(
+            err.contains("baseline changed during confirmation"),
+            "args={args:?}, err={err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "reprobe ran probe after HEAD changed on {args:?}"
+        );
+    }
+
+    //    2B: direct live workspace mutation during `amend --reprobe` confirmation rejects BEFORE probes run.
+    {
+        let (_tmp, ws, cache, home, _sdir, sentinel, _) = mk_env("");
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_file(&sentinel).unwrap();
+        let (child, stderr, seen) = spawn_until_prompt(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--reprobe"],
+            "Re-probe existing workspace baseline to re-anchor energy?",
+        );
+        fs::write(ws.join("a.txt"), "dirty_uncommitted\n").unwrap();
+        let (code, err) = confirm_and_wait(child, stderr, seen);
+        assert_eq!(code, Some(1), "err={err}");
+        assert!(
+            err.contains("live workspace diverged from HEAD"),
+            "err={err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "reprobe ran probe on diverged workspace"
+        );
+    }
+
+    // 3A. `amend -- <cmd>` (normal and `--collapse never`): concurrent HEAD advance during confirmation
+    //     rejects with exit 1 (`baseline changed during confirmation`), sentinel NOT created.
+    for extra in [&[][..], &["--collapse", "never"][..]] {
+        let (_tmp, ws, cache, home, _sdir, sentinel, _) = mk_env("");
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_file(&sentinel).unwrap();
+        let mut args = vec!["amend"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "sh", "-c", "echo spec2 >> tests/spec.txt"]);
+        let (child, stderr, seen) = spawn_until_prompt(
+            &ws,
+            &cache,
+            &home,
+            &args,
+            "Execute invariants under amended Law?",
+        );
+        assert_eq!(
+            run_lenrek(
+                &ws,
+                &cache,
+                &home,
+                &[
+                    "run",
+                    "--trust-law",
+                    "--",
+                    "sh",
+                    "-c",
+                    "printf 'v2\\n' > a.txt"
+                ],
+                Some("y\n"),
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        fs::remove_file(&sentinel).unwrap();
+        let (code, err) = confirm_and_wait(child, stderr, seen);
+        assert_eq!(code, Some(1), "args={args:?}, err={err}");
+        assert!(
+            err.contains("baseline changed during confirmation"),
+            "args={args:?}, err={err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "amend ran probe after HEAD changed on {args:?}"
+        );
+    }
+
+    // 3B. `amend -- <cmd>` (normal and `--collapse never`): live newly-unignored source mutated during
+    //     confirmation rejects BEFORE probes run (`newly un-ignored live source`, sentinel NOT created!).
+    for extra in [&[][..], &["--collapse", "never"][..]] {
+        let (_tmp, ws, cache, home, sdir, sentinel, probe_cmd) = mk_env("\".tmp\"");
+        fs::write(ws.join("source.tmp"), "orig-live\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_file(&sentinel).unwrap();
+        let unignore_toml = format!(
+            "[law]\nprotect = [\"tests\"]\nignore_suffixes = []\nrw_allow = [{:?}]\n\n\
+             [[invariant]]\nname = \"sentinel\"\ncmd = [\"sh\", \"-c\", {probe_cmd:?}]\nweight = 10\n",
+            sdir.display().to_string(),
+        );
+        let script =
+            format!("cat <<'LENREK_UNIGN_EOF' > lenrek.toml\n{unignore_toml}LENREK_UNIGN_EOF");
+        let mut args = vec!["amend"];
+        args.extend_from_slice(extra);
+        args.extend_from_slice(&["--", "sh", "-c", &script]);
+        let (child, stderr, seen) = spawn_until_prompt(
+            &ws,
+            &cache,
+            &home,
+            &args,
+            "Execute invariants under amended Law?",
+        );
+        fs::write(ws.join("source.tmp"), "mutated-live\n").unwrap();
+        let (code, err) = confirm_and_wait(child, stderr, seen);
+        assert_eq!(code, Some(1), "args={args:?}, err={err}");
+        assert!(
+            err.contains("newly un-ignored live source"),
+            "args={args:?}, err={err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "amend ran probe after newly-unignored source mutated on {args:?}"
+        );
+    }
+
+    // 3C. `amend -- <cmd>`: candidate `actor_dir` tamper during confirmation (both `lenrek.toml` and
+    //     a protected file) rejects BEFORE probes run (`candidate workspace changed during confirmation`).
+    for tamper_target in ["lenrek.toml", "tests/spec.txt"] {
+        let (_tmp, ws, cache, home, _sdir, sentinel, _) = mk_env("");
+        assert_eq!(
+            run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        fs::remove_file(&sentinel).unwrap();
+        let (child, stderr, seen) = spawn_until_prompt(
+            &ws,
+            &cache,
+            &home,
+            &["amend", "--", "sh", "-c", "echo spec2 >> tests/spec.txt"],
+            "Execute invariants under amended Law?",
+        );
+        let pid_prefix = format!("work-{}-", child.id());
+        let mut work_dirs: Vec<PathBuf> = fs::read_dir(ws.join(".lenrek/tmp"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.path())
+            .filter(|p| {
+                p.is_dir()
+                    && p.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&pid_prefix))
+            })
+            .collect();
+        assert_eq!(
+            work_dirs.len(),
+            1,
+            "expected exactly one work dir for pid {}, found {work_dirs:?}",
+            child.id()
+        );
+        let work_dir = work_dirs.pop().unwrap();
+        let target_path = work_dir.join(tamper_target);
+        let mut content = fs::read_to_string(&target_path).unwrap();
+        content.push_str("# tampered_in_candidate\n");
+        fs::write(&target_path, content).unwrap();
+
+        let (code, err) = confirm_and_wait(child, stderr, seen);
+        assert_eq!(code, Some(1), "tamper={tamper_target}, err={err}");
+        assert!(
+            err.contains("candidate workspace changed during confirmation"),
+            "tamper={tamper_target}, err={err}"
+        );
+        assert!(
+            !sentinel.exists(),
+            "amend ran probe after candidate {tamper_target} tampered"
+        );
+    }
+}
+
+#[test]
+fn p1_m16_revert_priority_ordering_and_preview_error_gate() {
+    // 1. `cmd_revert` prioritizes `lenrek.toml` first, then protected files under cur_law OR
+    //    parent_law, then remaining files — never hiding `lenrek.toml` behind the 40-file cap.
+    let cfg_v1 = "[law]\nprotect = [\"tests\", \"zzz_prot\"]\nignore_prefixes = [\"aaa\"]\n\n\
+                  [[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+    let cfg_v2 = "[law]\nprotect = [\"tests\"]\nignore_prefixes = []\n\n\
+                  [[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+    let (_tmp, ws, cache, home) = setup_ws(cfg_v1);
+    fs::create_dir_all(ws.join("aaa")).unwrap();
+    fs::create_dir_all(ws.join("tests")).unwrap();
+    fs::create_dir_all(ws.join("zzz_prot")).unwrap();
+    for i in 1..=50 {
+        fs::write(ws.join(format!("aaa/aaa_{i:02}.txt")), format!("f{i}\n")).unwrap();
+    }
+    fs::write(ws.join("tests/spec.txt"), "s1\n").unwrap();
+    fs::write(ws.join("zzz_prot/guard.txt"), "g1\n").unwrap();
+
+    assert_eq!(
+        run_lenrek(&ws, &cache, &home, &["init"], Some("y\n"))
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // LawStep v2: un-ignores all 50 `aaa/aaa_01..50.txt` files AND edits `tests/spec.txt`
+    // AND updates `lenrek.toml` (also removing `zzz_prot` from protect).
+    let amend_script = format!(
+        "cat <<'LENREK_V2_EOF' > lenrek.toml\n{cfg_v2}LENREK_V2_EOF\necho s2 >> tests/spec.txt"
+    );
+    let amend = run_lenrek(
+        &ws,
+        &cache,
+        &home,
+        &["amend", "--", "sh", "-c", &amend_script],
+        Some("y\n"),
+    );
+    assert_eq!(
+        amend.status.code(),
+        Some(0),
+        "amend failed: {}",
+        String::from_utf8_lossy(&amend.stderr)
+    );
+
+    // Delta has 52 entries (`aaa/aaa_01..50.txt`, `lenrek.toml`, `tests/spec.txt`).
+    // Alphabetically `lenrek.toml` (idx 50) and `tests/spec.txt` (idx 51) would be hidden past 40.
+    let rev = run_lenrek(&ws, &cache, &home, &["revert"], Some("n\n"));
+    assert_eq!(rev.status.code(), Some(1));
+    let rev_err = String::from_utf8_lossy(&rev.stderr);
+    let p_cfg = rev_err
+        .find("revert ~ lenrek.toml")
+        .unwrap_or_else(|| panic!("lenrek.toml hidden in revert preview: {rev_err}"));
+    let p_prot = rev_err
+        .find("revert ~ tests/spec.txt")
+        .unwrap_or_else(|| panic!("protected tests/spec.txt hidden in revert preview: {rev_err}"));
+    let p_aaa01 = rev_err
+        .find("revert - aaa/aaa_01.txt")
+        .unwrap_or_else(|| panic!("missing aaa/aaa_01.txt in revert preview: {rev_err}"));
+    let p_more = rev_err
+        .find("... (12 more files)")
+        .unwrap_or_else(|| panic!("missing 12 more files summary: {rev_err}"));
+    let p_prompt = rev_err.find("Revert HEAD").unwrap();
+    assert!(
+        p_cfg < p_prot && p_prot < p_aaa01 && p_aaa01 < p_more && p_more < p_prompt,
+        "revert preview priority order broken: {rev_err}"
+    );
+
+    // Also confirm a file protected ONLY under `parent_law` (not `cur_law`) is prioritized above
+    // unprotected entries on revert! Commit a LawStep that re-ignores `aaa` (50 removals) and
+    // re-protects `zzz_prot` (protected in cur_law) OR removes `zzz_prot` from `protect` when
+    // `zzz_prot` was un-ignored in the same step:
+    // Let's test `parent_law`-only protection cleanly: start from fresh repo where v1 protects
+    // `zzz_only_parent` and ignores `aaa`; v2 edits `lenrek.toml` to keep `zzz_only_parent`
+    // protected? Wait: under Law II, a file can only be edited if protected under BOTH C1 & C2,
+    // OR newly un-ignored under C1 -> C2 (so `zzz_only_parent` can be ignored under C1 AND
+    // protected under C1? Yes, if `protect = ["zzz_only_parent"]` and `ignore_prefixes = ["zzz_only_parent", "aaa"]`
+    // in C1, and C2 drops BOTH `protect = []` and `ignore_prefixes = []`, then `zzz_only_parent/secret.txt`
+    // is newly un-ignored AND protected ONLY under `parent_law` = C1, NOT under `cur_law` = C2!).
+    {
+        let cfg_p1 = "[law]\nprotect = [\"zzz_only_parent\"]\nignore_prefixes = [\"aaa\", \"zzz_only_parent\"]\n\n\
+                      [[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+        let cfg_p2 = "[law]\nprotect = []\nignore_prefixes = []\n\n\
+                      [[invariant]]\nname = \"ok\"\ncmd = [\"true\"]\nweight = 10\n";
+        let (_tmp2, ws2, cache2, home2) = setup_ws(cfg_p1);
+        fs::create_dir_all(ws2.join("aaa")).unwrap();
+        fs::create_dir_all(ws2.join("zzz_only_parent")).unwrap();
+        for i in 1..=50 {
+            fs::write(ws2.join(format!("aaa/aaa_{i:02}.txt")), format!("f{i}\n")).unwrap();
+        }
+        fs::write(ws2.join("zzz_only_parent/secret.txt"), "s\n").unwrap();
+        assert_eq!(
+            run_lenrek(&ws2, &cache2, &home2, &["init"], Some("y\n"))
+                .status
+                .code(),
+            Some(0)
+        );
+        let script2 = format!("cat <<'LENREK_P2_EOF' > lenrek.toml\n{cfg_p2}LENREK_P2_EOF");
+        assert_eq!(
+            run_lenrek(
+                &ws2,
+                &cache2,
+                &home2,
+                &["amend", "--", "sh", "-c", &script2],
+                Some("y\n"),
+            )
+            .status
+            .code(),
+            Some(0)
+        );
+        let rev2 = run_lenrek(&ws2, &cache2, &home2, &["revert"], Some("n\n"));
+        assert_eq!(rev2.status.code(), Some(1));
+        let rev2_err = String::from_utf8_lossy(&rev2.stderr);
+        let p2_cfg = rev2_err
+            .find("revert ~ lenrek.toml")
+            .unwrap_or_else(|| panic!("lenrek.toml missing: {rev2_err}"));
+        let p2_parent_prot = rev2_err
+            .find("revert - zzz_only_parent/secret.txt")
+            .unwrap_or_else(|| panic!("parent_law-protected file hidden: {rev2_err}"));
+        let p2_aaa01 = rev2_err
+            .find("revert - aaa/aaa_01.txt")
+            .unwrap_or_else(|| panic!("aaa_01 missing: {rev2_err}"));
+        assert!(
+            p2_cfg < p2_parent_prot && p2_parent_prot < p2_aaa01,
+            "parent_law-protected file must appear before unprotected files: {rev2_err}"
+        );
+    }
+
+    // 2. Integration-level `admit_world_step` error propagation from `confirm_zz`.
+    let (_, _, _, verified) = load_verified_baseline(&ws).unwrap();
+    let base = verified.baseline();
+    let mut u2 = base.tree().clone();
+    u2.insert(
+        "aaa/aaa_01.txt".into(),
+        Entry::File {
+            sha256: hash_blob(b"changed\n"),
+            exec: false,
+        },
+    );
+    let auth = authorize_world_law(base, base.law(), true).unwrap();
+    let res = admit_world_step(
+        base,
+        &u2,
+        &auth,
+        Metrics {
+            energy: 0,
+            passed: vec!["ok".into()],
+        },
+        CollapseMode::Ask,
+        || Err(LenrekError::Io("simulated preview read error".into())),
+        None,
+    );
+    assert!(matches!(
+        res,
+        Err(LenrekError::Io(ref m)) if m == "simulated preview read error"
+    ));
 }

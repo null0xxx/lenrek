@@ -893,7 +893,7 @@ pub fn admit_world_step(
     auth: &AuthorizedLaw,
     after: Metrics,
     collapse: CollapseMode,
-    confirm_zz: impl FnOnce() -> bool,
+    confirm_zz: impl FnOnce() -> Result<bool>,
     message: Option<String>,
 ) -> Result<WorldOutcome> {
     verify_metrics_shape(auth.spec(), &after)?;
@@ -909,7 +909,7 @@ pub fn admit_world_step(
         }
     }
     let confirmation = if after.energy < before.energy {
-        if collapse == CollapseMode::Ask && !confirm_zz() {
+        if collapse == CollapseMode::Ask && !confirm_zz()? {
             return Err(LenrekError::Rejected("transition declined".into()));
         }
         Confirmation::None
@@ -926,7 +926,7 @@ pub fn admit_world_step(
                 changed: delta.len(),
             });
         }
-        if !confirm_zz() {
+        if !confirm_zz()? {
             return Err(LenrekError::Rejected("0 -> 0 transition declined".into()));
         }
         Confirmation::ZeroToZero
@@ -1403,10 +1403,25 @@ mod tests {
             &auth,
             compute_energy(&spec, &BTreeSet::from(["b".into()])).unwrap(),
             CollapseMode::Auto,
-            || true,
+            || Ok(true),
             None,
         );
         assert!(matches!(reg, Err(LenrekError::Rejected(_))));
+
+        // Preview/confirmation errors propagate cleanly on energy-decreasing Ask steps without admitting.
+        let ask_err = admit_world_step(
+            &base,
+            &u1,
+            &auth,
+            compute_energy(&spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap(),
+            CollapseMode::Ask,
+            || Err(LenrekError::Io("preview blob missing".into())),
+            None,
+        );
+        assert!(matches!(
+            ask_err,
+            Err(LenrekError::Io(ref m)) if m == "preview blob missing"
+        ));
 
         // Valid improvement {a} -> {a, b} (E: 10 -> 0) auto-admitted!
         let WorldOutcome::Admitted(ok) = admit_world_step(
@@ -1415,7 +1430,7 @@ mod tests {
             &auth,
             compute_energy(&spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap(),
             CollapseMode::Auto,
-            || false,
+            || Ok(false),
             None,
         )
         .unwrap() else {
@@ -1424,6 +1439,36 @@ mod tests {
         assert_eq!(ok.node.after.energy, 0);
         assert_eq!(ok.node.confirmation, Confirmation::None);
 
+        // Preview/confirmation errors also propagate cleanly on 0 -> 0 steps without admitting.
+        let base_zero = VerifiedBaseline {
+            world_hash: ok.node.w2.clone(),
+            law_hash: ok.node.l2.clone(),
+            head: ok.node,
+            tree: u1.clone(),
+            law: spec.clone(),
+        };
+        let mut u2 = u1.clone();
+        u2.insert(
+            "src/a.rs".into(),
+            Entry::File {
+                sha256: hash_blob(b"3"),
+                exec: false,
+            },
+        );
+        let zz_err = admit_world_step(
+            &base_zero,
+            &u2,
+            &auth,
+            compute_energy(&spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap(),
+            CollapseMode::Ask,
+            || Err(LenrekError::Io("preview read failed".into())),
+            None,
+        );
+        assert!(matches!(
+            zz_err,
+            Err(LenrekError::Io(ref m)) if m == "preview read failed"
+        ));
+
         // CollapseMode::Never returns DryRun and NEVER mints AdmittedStep!
         let dry = admit_world_step(
             &base,
@@ -1431,7 +1476,7 @@ mod tests {
             &auth,
             compute_energy(&spec, &BTreeSet::from(["a".into(), "b".into()])).unwrap(),
             CollapseMode::Never,
-            || false,
+            || Ok(false),
             None,
         )
         .unwrap();

@@ -1,11 +1,12 @@
 #![forbid(unsafe_code)]
 
-use lenrek::fs::{BlobSource, SafeDir, materialize_tree};
+use lenrek::fs::{BlobSource, LeafKind, SafeDir, materialize_tree};
 use lenrek::kernel::{
     CONFIG_FILE, CollapseMode, DeltaEntry, Entry, LawConfig, LenrekError, ProofNode, Result,
-    STORE_DIR, WorldOutcome, admit_genesis, admit_law_step, admit_world_step, authorize_law_amend,
-    authorize_world_law, check_law_orthogonality, check_world_orthogonality, diff, hash_blob,
-    hash_law, hash_world, is_protected, project, reject_actor_newly_unignored,
+    STORE_DIR, Tree, WorldOutcome, admit_genesis, admit_law_step, admit_world_step,
+    authorize_law_amend, authorize_world_law, check_law_orthogonality, check_world_orthogonality,
+    diff, hash_blob, hash_law, hash_world, is_ignored, is_protected, project,
+    reject_actor_newly_unignored, verify_newly_unignored_sources,
 };
 use lenrek::sandbox::{self, ProbeOutcome, new_work_shadow, run_actor, run_probes};
 use lenrek::store::{
@@ -54,11 +55,25 @@ weight = 10
 const MAX_PREVIEW_FILE_BYTES: usize = 64 * 1024;
 const MAX_PREVIEW_LINES_PER_FILE: usize = 80;
 const MAX_PREVIEW_LINES_TOTAL: usize = 400;
+const MAX_PREVIEW_LINE_CHARS: usize = 320;
+
+fn is_unsafe_terminal_char(c: char, keep_newlines: bool) -> bool {
+    (c.is_control() && c != '\t' && !(keep_newlines && c == '\n'))
+        || matches!(
+            c,
+            '\u{061c}'
+                | '\u{200e}'..='\u{200f}'
+                | '\u{202a}'..='\u{202e}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{2028}'
+                | '\u{2029}'
+        )
+}
 
 fn sanitize_terminal(s: &str, keep_newlines: bool) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
-        if c.is_control() && c != '\t' && !(keep_newlines && c == '\n') {
+        if is_unsafe_terminal_char(c, keep_newlines) {
             let code = u32::from(c);
             if code <= 0xff {
                 out.push_str(&format!("\\x{code:02x}"));
@@ -80,6 +95,49 @@ fn sanitize_terminal_line(s: &str) -> String {
     sanitize_terminal(s, false)
 }
 
+fn format_preview_text(s: &str) -> (String, bool) {
+    let san = sanitize_terminal_line(s);
+    let mut chars = san.chars();
+    let prefix: String = chars.by_ref().take(MAX_PREVIEW_LINE_CHARS).collect();
+    if chars.next().is_some() {
+        (format!("{prefix} ... (line truncated)"), true)
+    } else {
+        (san, false)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct DiffLine<'a> {
+    text: &'a str,
+    no_trailing_nl: bool,
+}
+
+fn split_diff_lines(s: &str) -> Vec<DiffLine<'_>> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    s.split_inclusive('\n')
+        .map(|chunk| match chunk.strip_suffix('\n') {
+            Some(text) => DiffLine {
+                text,
+                no_trailing_nl: false,
+            },
+            None => DiffLine {
+                text: chunk,
+                no_trailing_nl: true,
+            },
+        })
+        .collect()
+}
+
+fn format_diff_line(line: &DiffLine<'_>) -> (String, bool) {
+    let (mut text, clipped) = format_preview_text(line.text);
+    if line.no_trailing_nl {
+        text.push_str(" [no trailing newline]");
+    }
+    (text, clipped)
+}
+
 const MYERS_MAX_D: usize = 128;
 
 fn read_entry_capped(
@@ -98,13 +156,13 @@ fn read_entry_capped(
 }
 
 enum DiffOp<'a> {
-    Del(usize, &'a str),
-    Add(usize, &'a str),
+    Del(usize, DiffLine<'a>),
+    Add(usize, DiffLine<'a>),
 }
 
 fn myers_diff<'a>(
-    a: &[&'a str],
-    b: &[&'a str],
+    a: &[DiffLine<'a>],
+    b: &[DiffLine<'a>],
     base_a: usize,
     base_b: usize,
 ) -> Option<Vec<DiffOp<'a>>> {
@@ -180,7 +238,7 @@ fn myers_diff<'a>(
 
 fn emit_head_tail(
     tag: &str,
-    slice: &[&str],
+    slice: &[DiffLine<'_>],
     base_ln: usize,
     cap: usize,
     budget: &mut usize,
@@ -188,41 +246,49 @@ fn emit_head_tail(
     if slice.is_empty() {
         return false;
     }
+    if *budget == 0 {
+        return true;
+    }
     let mut clipped = false;
     let half = (cap / 2).max(1);
     if slice.len() <= cap && slice.len() <= *budget {
         for (idx, line) in slice.iter().enumerate() {
-            eprintln!(
-                "  {tag}L{}: {}",
-                base_ln + idx + 1,
-                sanitize_terminal_line(line)
-            );
+            let (formatted, line_clipped) = format_diff_line(line);
+            if line_clipped {
+                clipped = true;
+            }
+            eprintln!("  {tag}L{}: {formatted}", base_ln + idx + 1);
             *budget -= 1;
         }
     } else {
         clipped = true;
-        let head_n = slice.len().min(half).min(*budget);
+        // Reserve 1 line of budget for the middle-omitted indicator when budget >= 2.
+        let content_budget = if *budget >= 2 {
+            (*budget - 1).min(cap)
+        } else {
+            *budget
+        };
+        let head_n = slice.len().min(half).min(content_budget.div_ceil(2));
         for (idx, line) in slice.iter().take(head_n).enumerate() {
-            eprintln!(
-                "  {tag}L{}: {}",
-                base_ln + idx + 1,
-                sanitize_terminal_line(line)
-            );
+            let (formatted, _) = format_diff_line(line);
+            eprintln!("  {tag}L{}: {formatted}", base_ln + idx + 1);
             *budget -= 1;
         }
         let rem_slice = slice.len().saturating_sub(head_n);
-        let tail_n = rem_slice.min(half).min(*budget);
+        let rem_content = content_budget.saturating_sub(head_n);
+        let tail_n = rem_slice.min(half).min(rem_content);
         let mid_omitted = slice.len().saturating_sub(head_n + tail_n);
-        if mid_omitted > 0 {
+        if mid_omitted > 0 && *budget > 0 {
             eprintln!("  ... ({mid_omitted} {tag} middle lines omitted)");
+            *budget -= 1;
         }
         let tail_start = slice.len() - tail_n;
         for (off, line) in slice[tail_start..].iter().enumerate() {
-            eprintln!(
-                "  {tag}L{}: {}",
-                base_ln + tail_start + off + 1,
-                sanitize_terminal_line(line)
-            );
+            if *budget == 0 {
+                break;
+            }
+            let (formatted, _) = format_diff_line(line);
+            eprintln!("  {tag}L{}: {formatted}", base_ln + tail_start + off + 1);
             *budget -= 1;
         }
     }
@@ -230,8 +296,8 @@ fn emit_head_tail(
 }
 
 fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) -> bool {
-    let old_lines: Vec<&str> = old_s.lines().collect();
-    let new_lines: Vec<&str> = new_s.lines().collect();
+    let old_lines = split_diff_lines(old_s);
+    let new_lines = split_diff_lines(new_s);
     let mut pref = 0usize;
     while pref < old_lines.len() && pref < new_lines.len() && old_lines[pref] == new_lines[pref] {
         pref += 1;
@@ -245,6 +311,12 @@ fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) -> bool {
     }
     let removed = &old_lines[pref..old_lines.len() - suff];
     let added = &new_lines[pref..new_lines.len() - suff];
+    if removed.is_empty() && added.is_empty() {
+        return false;
+    }
+    if *budget == 0 {
+        return true;
+    }
     let max_del = MAX_PREVIEW_LINES_PER_FILE / 2;
     let max_add = MAX_PREVIEW_LINES_PER_FILE / 2;
     let mut clipped = false;
@@ -263,7 +335,11 @@ fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) -> bool {
                         clipped = true;
                         continue;
                     }
-                    eprintln!("  -L{ln}: {}", sanitize_terminal_line(line));
+                    let (formatted, line_clipped) = format_diff_line(&line);
+                    if line_clipped {
+                        clipped = true;
+                    }
+                    eprintln!("  -L{ln}: {formatted}");
                     del_used += 1;
                     *budget -= 1;
                 }
@@ -272,7 +348,11 @@ fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) -> bool {
                         clipped = true;
                         continue;
                     }
-                    eprintln!("  +L{ln}: {}", sanitize_terminal_line(line));
+                    let (formatted, line_clipped) = format_diff_line(&line);
+                    if line_clipped {
+                        clipped = true;
+                    }
+                    eprintln!("  +L{ln}: {formatted}");
                     add_used += 1;
                     *budget -= 1;
                 }
@@ -283,10 +363,27 @@ fn print_line_diff(old_s: &str, new_s: &str, budget: &mut usize) -> bool {
         let _ = emit_head_tail("-", removed, pref, max_del, budget);
         let _ = emit_head_tail("+", added, pref, max_add, budget);
     }
-    if clipped {
+    if clipped && *budget > 0 {
         eprintln!("  ... (file diff truncated)");
+        *budget -= 1;
     }
     clipped
+}
+
+fn order_delta_priority<'a>(
+    delta: &'a [DeltaEntry],
+    law_a: &LawConfig,
+    law_b: &LawConfig,
+) -> Vec<&'a DeltaEntry> {
+    let mut ordered: Vec<&DeltaEntry> = Vec::with_capacity(delta.len());
+    ordered.extend(delta.iter().filter(|d| d.path == CONFIG_FILE));
+    ordered.extend(delta.iter().filter(|d| {
+        d.path != CONFIG_FILE && (is_protected(law_a, &d.path) || is_protected(law_b, &d.path))
+    }));
+    ordered.extend(delta.iter().filter(|d| {
+        d.path != CONFIG_FILE && !is_protected(law_a, &d.path) && !is_protected(law_b, &d.path)
+    }));
+    ordered
 }
 
 fn print_delta_preview(
@@ -296,85 +393,160 @@ fn print_delta_preview(
     old_src: &BlobSource<'_>,
     new_src: &BlobSource<'_>,
 ) -> Result<usize> {
-    let mut ordered: Vec<&DeltaEntry> = Vec::with_capacity(delta.len());
-    ordered.extend(delta.iter().filter(|d| d.path == CONFIG_FILE));
-    ordered.extend(delta.iter().filter(|d| {
-        d.path != CONFIG_FILE && (is_protected(old_law, &d.path) || is_protected(new_law, &d.path))
-    }));
-    ordered.extend(delta.iter().filter(|d| {
-        d.path != CONFIG_FILE && !is_protected(old_law, &d.path) && !is_protected(new_law, &d.path)
-    }));
+    let ordered = order_delta_priority(delta, old_law, new_law);
 
     let mut budget = MAX_PREVIEW_LINES_TOTAL;
     let mut truncated_files = 0usize;
-    for d in ordered {
+    for (idx, d) in ordered.iter().enumerate() {
+        if budget == 0 {
+            let remaining = ordered.len() - idx;
+            truncated_files += remaining;
+            eprintln!("  ... ({remaining} more file(s) omitted: preview budget exhausted)");
+            break;
+        }
+        let mut file_clipped = false;
         let tag = match (&d.old, &d.new) {
             (None, Some(_)) => "+",
             (Some(_), None) => "-",
             _ => "~",
         };
-        eprintln!("  delta {tag} {}", sanitize_terminal_line(&d.path));
-        match (&d.old, &d.new) {
+        let (path_disp, path_clipped) = format_preview_text(&d.path);
+        if path_clipped {
+            file_clipped = true;
+        }
+        eprintln!("  delta {tag} {path_disp}");
+        budget -= 1;
+
+        let mode_line = match (&d.old, &d.new) {
             (Some(Entry::File { exec: e1, .. }), Some(Entry::File { exec: e2, .. }))
                 if e1 != e2 =>
             {
                 let m1 = if *e1 { "0755" } else { "0644" };
                 let m2 = if *e2 { "0755" } else { "0644" };
-                eprintln!("  mode {m1} -> {m2}");
+                Some(format!("  mode {m1} -> {m2}"))
             }
-            _ => {}
+            (None | Some(Entry::Symlink { .. }), Some(Entry::File { exec: true, .. })) => {
+                Some("  mode 0755".to_string())
+            }
+            (Some(Entry::File { exec: true, .. }), None | Some(Entry::Symlink { .. })) => {
+                Some("  mode 0755 (removed)".to_string())
+            }
+            _ => None,
+        };
+        if let Some(line) = mode_line {
+            if budget == 0 {
+                file_clipped = true;
+            } else {
+                eprintln!("{line}");
+                budget -= 1;
+            }
         }
         if let Some(Entry::Symlink { target }) = &d.old {
-            eprintln!("  - symlink -> {}", sanitize_terminal_line(target));
+            if budget == 0 {
+                file_clipped = true;
+            } else {
+                let (t_disp, t_clipped) = format_preview_text(target);
+                if t_clipped {
+                    file_clipped = true;
+                }
+                eprintln!("  - symlink -> {t_disp}");
+                budget -= 1;
+            }
         }
         if let Some(Entry::Symlink { target }) = &d.new {
-            eprintln!("  + symlink -> {}", sanitize_terminal_line(target));
+            if budget == 0 {
+                file_clipped = true;
+            } else {
+                let (t_disp, t_clipped) = format_preview_text(target);
+                if t_clipped {
+                    file_clipped = true;
+                }
+                eprintln!("  + symlink -> {t_disp}");
+                budget -= 1;
+            }
         }
         let has_file = matches!(&d.old, Some(Entry::File { .. }))
             || matches!(&d.new, Some(Entry::File { .. }));
-        if !has_file {
-            continue;
-        }
-        if budget == 0 {
-            truncated_files += 1;
-            eprintln!("  ... (diff omitted: preview budget exhausted)");
-            continue;
-        }
-        let (old_b, old_sz) = match &d.old {
-            Some(e @ Entry::File { .. }) => {
-                read_entry_capped(old_src, e, &d.path, MAX_PREVIEW_FILE_BYTES)?
-            }
-            _ => (Some(Vec::new()), 0),
-        };
-        let (new_b, new_sz) = match &d.new {
-            Some(e @ Entry::File { .. }) => {
-                read_entry_capped(new_src, e, &d.path, MAX_PREVIEW_FILE_BYTES)?
-            }
-            _ => (Some(Vec::new()), 0),
-        };
-        if let (Some(ob), Some(nb)) = (old_b, new_b) {
-            if ob.is_empty() && nb.is_empty() {
-                continue;
-            }
-            if let (Ok(os), Ok(ns)) = (std::str::from_utf8(&ob), std::str::from_utf8(&nb)) {
-                if print_line_diff(os, ns, &mut budget) {
-                    truncated_files += 1;
+        let same_content = matches!(
+            (&d.old, &d.new),
+            (
+                Some(Entry::File { sha256: s1, .. }),
+                Some(Entry::File { sha256: s2, .. })
+            ) if s1 == s2
+        );
+        if has_file && !same_content {
+            let (old_b, old_sz) = match &d.old {
+                Some(e @ Entry::File { .. }) => {
+                    read_entry_capped(old_src, e, &d.path, MAX_PREVIEW_FILE_BYTES)?
                 }
-                continue;
+                _ => (Some(Vec::new()), 0),
+            };
+            let (new_b, new_sz) = match &d.new {
+                Some(e @ Entry::File { .. }) => {
+                    read_entry_capped(new_src, e, &d.path, MAX_PREVIEW_FILE_BYTES)?
+                }
+                _ => (Some(Vec::new()), 0),
+            };
+            let both_empty =
+                matches!((&old_b, &new_b), (Some(ob), Some(nb)) if ob.is_empty() && nb.is_empty());
+            if !both_empty {
+                if budget == 0 {
+                    file_clipped = true;
+                } else if let (Some(ob), Some(nb)) = (old_b, new_b)
+                    && let (Ok(os), Ok(ns)) = (std::str::from_utf8(&ob), std::str::from_utf8(&nb))
+                {
+                    if print_line_diff(os, ns, &mut budget) {
+                        file_clipped = true;
+                    }
+                } else {
+                    let oh = match &d.old {
+                        Some(Entry::File { sha256, .. }) => &sha256[..12],
+                        _ => "none",
+                    };
+                    let nh = match &d.new {
+                        Some(Entry::File { sha256, .. }) => &sha256[..12],
+                        _ => "none",
+                    };
+                    eprintln!("  binary/large: {old_sz}B ({oh}) -> {new_sz}B ({nh})");
+                    budget -= 1;
+                    file_clipped = true;
+                }
             }
         }
-        let oh = match &d.old {
-            Some(Entry::File { sha256, .. }) => &sha256[..12],
-            _ => "none",
-        };
-        let nh = match &d.new {
-            Some(Entry::File { sha256, .. }) => &sha256[..12],
-            _ => "none",
-        };
-        eprintln!("  binary/large: {old_sz}B ({oh}) -> {new_sz}B ({nh})");
-        budget = budget.saturating_sub(1);
+        if file_clipped {
+            truncated_files += 1;
+        }
     }
     Ok(truncated_files)
+}
+
+fn verify_config_hash_in_tree(tree: &Tree, expected_hash: &str, context: &str) -> Result<()> {
+    if !matches!(tree.get(CONFIG_FILE), Some(Entry::File { sha256, .. }) if *sha256 == expected_hash)
+    {
+        return Err(LenrekError::Invalid(format!(
+            "{CONFIG_FILE} modified during {context}"
+        )));
+    }
+    Ok(())
+}
+
+fn confirm_world_step_with_preview(
+    delta: &[DeltaEntry],
+    law: &LawConfig,
+    old_src: &BlobSource<'_>,
+    new_src: &BlobSource<'_>,
+    e_before: u64,
+    e_after: u64,
+    confirm: impl FnOnce(&str) -> bool,
+) -> Result<bool> {
+    let trunc = print_delta_preview(delta, law, law, old_src, new_src)?;
+    if trunc > 0 {
+        eprintln!("WARNING: preview truncated ({trunc} file(s) clipped/omitted)");
+    }
+    Ok(confirm(&format!(
+        "Commit WorldStep (E {e_before} -> {e_after}, {} files)?",
+        delta.len()
+    )))
 }
 
 fn print_failed_probes(outcomes: &[ProbeOutcome]) {
@@ -430,13 +602,51 @@ fn cmd_init(args: &[String]) -> Result<()> {
         i += 1;
     }
     let ws = PathBuf::from(".");
-    if !ws.join(CONFIG_FILE).exists() {
-        std::fs::write(ws.join(CONFIG_FILE), STARTER_CONFIG)?;
-        println!(
-            "Created starter {CONFIG_FILE}; review it and re-run `lenrek init` to seal Genesis."
-        );
-        return Ok(());
+    let ws_dir = SafeDir::open_root(&ws)?;
+    if has_store(&ws) {
+        let store = ws_dir.open_subdir(STORE_DIR)?;
+        if read_head_from_store(&store)?.is_some() {
+            return Err(LenrekError::Invalid(
+                "already initialized (`HEAD` exists)".into(),
+            ));
+        }
     }
+    match ws_dir.leaf_kind_nofollow(CONFIG_FILE)? {
+        Some(LeafKind::RegularFile) => {}
+        Some(LeafKind::Symlink) => {
+            return Err(LenrekError::Invalid(format!(
+                "{CONFIG_FILE} must be a regular file (symlink refused)"
+            )));
+        }
+        Some(LeafKind::Other) => {
+            return Err(LenrekError::Invalid(format!(
+                "{CONFIG_FILE} must be a regular file"
+            )));
+        }
+        None => {
+            if col == CollapseMode::Never {
+                return Err(LenrekError::Invalid(format!(
+                    "missing {CONFIG_FILE} (refusing to create starter config under --collapse never)"
+                )));
+            }
+            ws_dir.create_file_excl_nofollow(CONFIG_FILE, STARTER_CONFIG.as_bytes(), 0o644)?;
+            println!(
+                "Created starter {CONFIG_FILE}; review it and re-run `lenrek init` to seal Genesis."
+            );
+            return Ok(());
+        }
+    }
+    let (ws_dir, u0, spec) = scan_workspace(&ws)?;
+    let raw_bytes = ws_dir.read_file_bytes(CONFIG_FILE)?;
+    let raw_cfg = std::str::from_utf8(&raw_bytes)
+        .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 {CONFIG_FILE}")))?;
+    verify_config_hash_in_tree(&u0, &hash_blob(&raw_bytes), "init")?;
+    eprintln!(
+        "=== {CONFIG_FILE} ===\n{}===================",
+        sanitize_terminal_str(raw_cfg)
+    );
+    let confirmed = confirm_tty("Execute genesis invariants under this Law?");
+    let auth = authorize_law_amend(&spec, confirmed)?;
     if has_store(&ws) {
         let store = SafeDir::open_root(&ws)?.open_subdir(STORE_DIR)?;
         if read_head_from_store(&store)?.is_some() {
@@ -445,23 +655,13 @@ fn cmd_init(args: &[String]) -> Result<()> {
             ));
         }
     }
-    let (ws_dir, u0, spec) = scan_workspace(&ws)?;
-    let raw_bytes = ws_dir.read_file_bytes(CONFIG_FILE)?;
-    let raw_cfg = std::str::from_utf8(&raw_bytes)
-        .map_err(|_| LenrekError::Invalid(format!("non-UTF-8 {CONFIG_FILE}")))?;
-    if !matches!(u0.get(CONFIG_FILE), Some(Entry::File { sha256, .. }) if *sha256 == hash_blob(&raw_bytes))
-    {
-        return Err(LenrekError::Invalid(format!(
-            "{CONFIG_FILE} modified during init"
-        )));
+    let (ws_dir_after, u0_after, spec_after) = scan_workspace(&ws)?;
+    if u0_after != u0 || spec_after != spec {
+        return Err(LenrekError::Rejected(
+            "workspace changed during confirmation; re-run `lenrek init` to confirm".into(),
+        ));
     }
-    eprintln!(
-        "=== {CONFIG_FILE} ===\n{}===================",
-        sanitize_terminal_str(raw_cfg)
-    );
-    let confirmed = confirm_tty("Execute genesis invariants under this Law?");
-    let auth = authorize_law_amend(&spec, confirmed)?;
-    let rep = run_probes(&ws, &BlobSource::Dir(&ws_dir), &u0, &auth, false)?;
+    let rep = run_probes(&ws, &BlobSource::Dir(&ws_dir_after), &u0, &auth, false)?;
     print_failed_probes(&rep.outcomes);
     let admitted = admit_genesis(&u0, &auth, rep.metrics.clone(), msg)?;
     if col == CollapseMode::Never {
@@ -473,7 +673,7 @@ fn cmd_init(args: &[String]) -> Result<()> {
         );
         return Ok(());
     }
-    commit_admitted(&ws, &ws_dir, &admitted, None)?;
+    commit_admitted(&ws, &ws_dir_after, &admitted, None)?;
     println!(
         "GENESIS {} W={} L={} E={}",
         &admitted.node.node_hash[..12],
@@ -584,7 +784,7 @@ fn cmd_status(args: &[String]) -> Result<()> {
             println!(
                 "  [{}] {} (w={})",
                 if o.passed { "PASS" } else { "FAIL" },
-                o.name,
+                sanitize_terminal_line(&o.name),
                 o.weight
             );
         }
@@ -735,20 +935,15 @@ fn cmd_run(args: &[String]) -> Result<()> {
         rep2.metrics,
         col,
         || {
-            if let Ok(trunc) = print_delta_preview(
+            confirm_world_step_with_preview(
                 &d_pre,
-                &base.law().law,
                 &base.law().law,
                 &BlobSource::Cas(&objs),
                 &BlobSource::Dir(&actor_dir),
-            ) && trunc > 0
-            {
-                eprintln!("WARNING: preview truncated ({trunc} file(s) clipped/omitted)");
-            }
-            confirm_tty(&format!(
-                "Commit WorldStep (E {e_before} -> {e_after}, {} files)?",
-                d_pre.len()
-            ))
+                e_before,
+                e_after,
+                confirm_tty,
+            )
         },
         msg,
     )?;
@@ -824,8 +1019,27 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let base = verified.baseline();
 
     if reprobe {
+        print_law_execution_preview(
+            "amend --reprobe",
+            Some(&base.head().node_hash),
+            base.world_hash(),
+            base.law_hash(),
+            base.law(),
+        );
         let confirmed = confirm_tty("Re-probe existing workspace baseline to re-anchor energy?");
         let auth = authorize_law_amend(base.law(), confirmed)?;
+        let (re_ws_dir, _, _, re_verified) = load_verified_baseline(&ws)?;
+        let re_base = re_verified.baseline();
+        if re_base.head().node_hash != base.head().node_hash
+            || re_base.world_hash() != base.world_hash()
+            || re_base.law_hash() != base.law_hash()
+            || re_base.law() != base.law()
+        {
+            return Err(LenrekError::Rejected(
+                "baseline changed during confirmation; re-run `lenrek amend --reprobe` to confirm"
+                    .into(),
+            ));
+        }
         let rep = run_probes(
             &ws,
             &BlobSource::Cas(&objs),
@@ -845,7 +1059,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
         }
         commit_admitted(
             &ws,
-            &ws_dir,
+            &re_ws_dir,
             &admitted,
             Some((base.world_hash(), base.law_hash(), &base.head().node_hash)),
         )?;
@@ -863,19 +1077,21 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     run_actor(&ws, &actor_sh.path, &base.law().law, host_access, &child)?;
 
     let cfg2_bytes = actor_dir.read_file_bytes(CONFIG_FILE)?;
+    let cfg2_hash = hash_blob(&cfg2_bytes);
     let spec2 = parse_law_toml(
         std::str::from_utf8(&cfg2_bytes).map_err(|_| LenrekError::Invalid("bad cfg".into()))?,
     )?;
     let mut u2 = actor_dir.scan_tree(&spec2.law)?;
+    verify_config_hash_in_tree(&u2, &cfg2_hash, "amend")?;
     // P3: un-ignoring a path and creating/modifying a file on that newly visible path must be
     // separate steps (including for protected paths); newly un-ignored entries come strictly from
     // already-existing live disk files.
     reject_actor_newly_unignored(&u2, &base.law().law)?;
     if spec2.law != base.law().law {
         let live_under_new = ws_dir.scan_tree(&spec2.law)?;
-        let mut newly_unignored = lenrek::kernel::Tree::new();
+        let mut newly_unignored = Tree::new();
         for (k, entry) in live_under_new {
-            if lenrek::kernel::is_ignored(&base.law().law, &k) {
+            if is_ignored(&base.law().law, &k) {
                 newly_unignored.insert(k, entry);
             }
         }
@@ -887,6 +1103,8 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     let delta = diff(base.tree(), &u2);
 
     check_law_orthogonality(&delta, &base.law().law, &spec2.law)?;
+    let (w2_t, p2_t) = project(&u2, &spec2.law);
+    let (w2_h, l2_h) = (hash_world(&w2_t)?, hash_law(&p2_t)?);
     let truncated = print_delta_preview(
         &delta,
         &base.law().law,
@@ -894,6 +1112,7 @@ fn cmd_amend(args: &[String]) -> Result<()> {
         &BlobSource::Cas(&objs),
         &BlobSource::Dir(&actor_dir),
     )?;
+    print_law_execution_preview("amend", Some(&base.head().node_hash), &w2_h, &l2_h, &spec2);
     if truncated > 0 {
         eprintln!("WARNING: preview truncated ({truncated} file(s) clipped/omitted)");
     }
@@ -901,6 +1120,29 @@ fn cmd_amend(args: &[String]) -> Result<()> {
     // Typestate invariant: authorize_law_amend requires confirmation EVEN when col == CollapseMode::Never!
     let confirmed = confirm_tty("Execute invariants under amended Law?");
     let auth = authorize_law_amend(&spec2, confirmed)?;
+    let (re_ws_dir, _, _, re_verified) = load_verified_baseline(&ws)?;
+    let re_base = re_verified.baseline();
+    if re_base.head().node_hash != base.head().node_hash
+        || re_base.world_hash() != base.world_hash()
+        || re_base.law_hash() != base.law_hash()
+        || re_base.law() != base.law()
+    {
+        return Err(LenrekError::Rejected(
+            "baseline changed during confirmation; re-run `lenrek amend` to confirm".into(),
+        ));
+    }
+    if spec2.law != base.law().law || delta.iter().any(|d| is_ignored(&base.law().law, &d.path)) {
+        let live_under_new_after = re_ws_dir.scan_tree(&spec2.law)?;
+        verify_newly_unignored_sources(&delta, &base.law().law, &live_under_new_after)?;
+    }
+    let cfg2_after = actor_dir.read_file_bytes(CONFIG_FILE)?;
+    let u2_after = actor_dir.scan_tree(&spec2.law)?;
+    if hash_blob(&cfg2_after) != cfg2_hash || u2_after != u2 {
+        return Err(LenrekError::Rejected(
+            "candidate workspace changed during confirmation; re-run `lenrek amend` to confirm"
+                .into(),
+        ));
+    }
     let rep = run_probes(&ws, &BlobSource::Dir(&actor_dir), &u2, &auth, use_store_tmp)?;
     print_failed_probes(&rep.outcomes);
     let admitted = admit_law_step(base, &u2, &auth, rep.metrics, msg)?;
@@ -965,7 +1207,7 @@ fn cmd_log(args: &[String]) -> Result<()> {
                 e1,
                 n.after.energy,
                 n.delta.len(),
-                n.message.as_deref().unwrap_or("")
+                sanitize_terminal_line(n.message.as_deref().unwrap_or(""))
             );
         }
     }
@@ -997,7 +1239,7 @@ fn cmd_show(args: &[String]) -> Result<()> {
         node.parent.as_deref().unwrap_or("(genesis)")
     );
     if let Some(m) = &node.message {
-        println!("message: {m}");
+        println!("message: {}", sanitize_terminal_line(m));
     }
     println!(
         "world  : {} -> {}\nlaw    : {} -> {}\nenergy : {:?} -> {}",
@@ -1015,10 +1257,10 @@ fn cmd_show(args: &[String]) -> Result<()> {
             _ => "~",
         };
         let suf = match &d.new {
-            Some(Entry::Symlink { target }) => format!(" -> {target}"),
+            Some(Entry::Symlink { target }) => format!(" -> {}", sanitize_terminal_line(target)),
             _ => String::new(),
         };
-        println!("  {tag} {}{suf}", d.path);
+        println!("  {tag} {}{suf}", sanitize_terminal_line(&d.path));
     }
     Ok(())
 }
@@ -1147,14 +1389,15 @@ fn cmd_revert(args: &[String]) -> Result<()> {
         i += 1;
     }
     let ws = PathBuf::from(".");
-    let rev = revert_head(&ws, dry_run, |h| {
+    let rev = revert_head(&ws, dry_run, |h, cur_law, parent_law| {
         eprintln!(
             "  revert {:?} {} -> {}",
             h.kind,
             &h.node_hash[..12],
             h.parent.as_deref().map_or("none", |p| &p[..12])
         );
-        for d in h.delta.iter().take(40) {
+        let ordered = order_delta_priority(&h.delta, cur_law, parent_law);
+        for d in ordered.into_iter().take(40) {
             let tag = match (&d.old, &d.new) {
                 (None, Some(_)) => "-",
                 (Some(_), None) => "+",
@@ -1236,9 +1479,164 @@ fn main() -> ExitCode {
         Err(e) => {
             match &e {
                 LenrekError::LiveDiverged { law, world } => print_live_diverged(law, world),
-                _ => eprintln!("{e}"),
+                _ => eprintln!("{}", sanitize_terminal_str(&e.to_string())),
             }
             ExitCode::from(e.exit_code() as u8)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    #[test]
+    fn m4_sanitize_terminal_escapes_controls_bidi_and_separators() {
+        let payload = "a\x1b[31m\u{009b}2J\r\u{061c}\u{200e}\u{200f}\u{202a}\u{202e}\u{2066}\u{2069}\u{2028}\u{2029}\t\nΔ";
+        let line = sanitize_terminal_line(payload);
+        for bad in [
+            '\x1b', '\u{009b}', '\r', '\n', '\u{061c}', '\u{200e}', '\u{200f}', '\u{202a}',
+            '\u{202e}', '\u{2066}', '\u{2069}', '\u{2028}', '\u{2029}',
+        ] {
+            assert!(!line.contains(bad), "raw char {bad:?} leaked in {line:?}");
+        }
+        assert!(line.contains("\\x1b"));
+        assert!(line.contains("\\x9b"));
+        assert!(line.contains("\\x0d"));
+        assert!(line.contains("\\x0a"));
+        assert!(line.contains("\\u{061c}"));
+        assert!(line.contains("\\u{200e}"));
+        assert!(line.contains("\\u{200f}"));
+        assert!(line.contains("\\u{202a}"));
+        assert!(line.contains("\\u{202e}"));
+        assert!(line.contains("\\u{2066}"));
+        assert!(line.contains("\\u{2069}"));
+        assert!(line.contains("\\u{2028}"));
+        assert!(line.contains("\\u{2029}"));
+        assert!(line.contains('\t'));
+        assert!(line.contains('Δ'));
+
+        let multi = sanitize_terminal_str(payload);
+        assert!(multi.contains('\n'), "sanitize_terminal_str keeps LF");
+        assert!(
+            !multi.contains('\u{202e}')
+                && !multi.contains('\u{2028}')
+                && !multi.contains('\x1b')
+                && !multi.contains('\r')
+        );
+    }
+
+    #[test]
+    fn h4_diff_lines_bijective_and_line_char_cap() {
+        assert!(split_diff_lines("").is_empty());
+        let lf = split_diff_lines("hello\n");
+        let crlf = split_diff_lines("hello\r\n");
+        let no_nl = split_diff_lines("hello");
+        assert_ne!(lf, crlf, "LF vs CRLF must be distinct");
+        assert_ne!(lf, no_nl, "trailing LF vs no trailing LF must be distinct");
+        assert_ne!(crlf, no_nl);
+
+        let (crlf_fmt, crlf_clipped) = format_diff_line(&crlf[0]);
+        assert_eq!(crlf_fmt, "hello\\x0d");
+        assert!(!crlf_clipped);
+
+        let (no_nl_fmt, no_nl_clipped) = format_diff_line(&no_nl[0]);
+        assert_eq!(no_nl_fmt, "hello [no trailing newline]");
+        assert!(!no_nl_clipped);
+
+        let long_line = "x".repeat(MAX_PREVIEW_LINE_CHARS + 50);
+        let long_diff = split_diff_lines(&long_line);
+        let (long_fmt, long_clipped) = format_diff_line(&long_diff[0]);
+        assert!(long_clipped);
+        assert!(long_fmt.contains("... (line truncated)"));
+        assert!(long_fmt.ends_with(" [no trailing newline]"));
+        assert!(long_fmt.starts_with(&"x".repeat(MAX_PREVIEW_LINE_CHARS)));
+    }
+
+    #[test]
+    fn m11_verify_config_hash_in_tree_detects_tamper() {
+        let h1 = hash_blob(b"cfg1\n");
+        let h2 = hash_blob(b"cfg2\n");
+        let mut tree = Tree::new();
+        assert!(matches!(
+            verify_config_hash_in_tree(&tree, &h1, "amend"),
+            Err(LenrekError::Invalid(ref m)) if m == "lenrek.toml modified during amend"
+        ));
+        tree.insert(
+            CONFIG_FILE.into(),
+            Entry::Symlink {
+                target: "other".into(),
+            },
+        );
+        assert!(matches!(
+            verify_config_hash_in_tree(&tree, &h1, "amend"),
+            Err(LenrekError::Invalid(ref m)) if m == "lenrek.toml modified during amend"
+        ));
+        tree.insert(
+            CONFIG_FILE.into(),
+            Entry::File {
+                sha256: h2,
+                exec: false,
+            },
+        );
+        assert!(matches!(
+            verify_config_hash_in_tree(&tree, &h1, "amend"),
+            Err(LenrekError::Invalid(ref m)) if m == "lenrek.toml modified during amend"
+        ));
+        tree.insert(
+            CONFIG_FILE.into(),
+            Entry::File {
+                sha256: h1.clone(),
+                exec: false,
+            },
+        );
+        assert!(verify_config_hash_in_tree(&tree, &h1, "amend").is_ok());
+    }
+
+    #[test]
+    fn m16_preview_error_propagates_without_invoking_confirm() {
+        let tmp = TempDir::new().unwrap();
+        let cas_path = tmp.path().join("objects");
+        let actor_path = tmp.path().join("actor");
+        fs::create_dir_all(&cas_path).unwrap();
+        fs::create_dir_all(&actor_path).unwrap();
+        fs::write(actor_path.join("a.txt"), "new\n").unwrap();
+
+        let cas_dir = SafeDir::open_root(&cas_path).unwrap();
+        let actor_dir = SafeDir::open_root(&actor_path).unwrap();
+        let missing_sha = hash_blob(b"old\n");
+        let new_sha = hash_blob(b"new\n");
+        let delta = vec![DeltaEntry {
+            path: "a.txt".into(),
+            old: Some(Entry::File {
+                sha256: missing_sha,
+                exec: false,
+            }),
+            new: Some(Entry::File {
+                sha256: new_sha,
+                exec: false,
+            }),
+        }];
+
+        let mut confirm_called = false;
+        let res = confirm_world_step_with_preview(
+            &delta,
+            &LawConfig::default(),
+            &BlobSource::Cas(&cas_dir),
+            &BlobSource::Dir(&actor_dir),
+            0,
+            0,
+            |_| {
+                confirm_called = true;
+                true
+            },
+        );
+        assert!(res.is_err(), "missing CAS blob must fail preview");
+        assert!(
+            !confirm_called,
+            "confirm callback must never run when preview errors"
+        );
     }
 }

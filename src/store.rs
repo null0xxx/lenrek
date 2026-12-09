@@ -749,7 +749,7 @@ fn load_and_validate_revert(
 pub fn revert_head(
     ws_path: &Path,
     dry_run: bool,
-    confirm: impl FnOnce(&ProofNode) -> bool,
+    confirm: impl FnOnce(&ProofNode, &LawConfig, &LawConfig) -> bool,
 ) -> Result<ProofNode> {
     if dry_run {
         let (ws, objs, _nodes_dir, verified) = load_verified_baseline(ws_path)?;
@@ -765,16 +765,25 @@ pub fn revert_head(
 
     let ws = SafeDir::open_root(ws_path)?;
     let (store, objs, nodes_dir, tmp_dir) = ensure_store_dirs(&ws)?;
-    let (expected_head, expected_parent, expected_w, expected_l) = {
+    let (expected_head, expected_parent, expected_w, expected_l, cur_law, parent_law) = {
         let lock = lock_exclusive(&store.fd, "LOCK")?;
         recover_wal_locked(ws_path, &ws, &store, &objs, &tmp_dir, &lock)?;
-        let (base, (parent_id, _, _, _)) =
+        let (base, (parent_id, _, _, target_law)) =
             load_and_validate_revert(ws_path, &ws, &store, &objs, &nodes_dir)?;
         let expected_w = base.world_hash().to_string();
         let expected_l = base.law_hash().to_string();
-        (base.into_head(), parent_id, expected_w, expected_l)
+        let cur_law = base.law().law.clone();
+        let parent_law = target_law.unwrap_or_else(|| cur_law.clone());
+        (
+            base.into_head(),
+            parent_id,
+            expected_w,
+            expected_l,
+            cur_law,
+            parent_law,
+        )
     };
-    if !confirm(&expected_head) {
+    if !confirm(&expected_head, &cur_law, &parent_law) {
         return Err(LenrekError::Rejected("revert declined".into()));
     }
 
@@ -898,7 +907,7 @@ mod tests {
             &auth,
             test_metrics(),
             CollapseMode::Ask,
-            || true,
+            || Ok(true),
             Some("v2".to_string()),
         )
         .unwrap()
@@ -1044,7 +1053,7 @@ mod tests {
 
         // Revert path: fail dir fsync after HEAD rename in revert_head, confirm WAL retained & recovers.
         let guard_rev = fsync_fault::arm("write_atomic:HEAD", 1);
-        let err_rev = revert_head(&ws_persisted, false, |_| true).unwrap_err();
+        let err_rev = revert_head(&ws_persisted, false, |_, _, _| true).unwrap_err();
         drop(guard_rev);
         assert!(matches!(err_rev, LenrekError::Io(ref m) if m.contains("write_atomic:HEAD")));
         assert_eq!(
@@ -1097,7 +1106,7 @@ mod tests {
                 &auth,
                 test_metrics(),
                 CollapseMode::Ask,
-                || true,
+                || Ok(true),
                 Some("new_blob".to_string()),
             )
             .unwrap()
@@ -1328,7 +1337,7 @@ mod tests {
             &auth2,
             test_metrics(),
             CollapseMode::Ask,
-            || true,
+            || Ok(true),
             Some("stage_file_collision".to_string()),
         )
         .unwrap()
@@ -1400,7 +1409,7 @@ mod tests {
             &auth3,
             test_metrics(),
             CollapseMode::Ask,
-            || true,
+            || Ok(true),
             Some("stage_symlink_collision".to_string()),
         )
         .unwrap()
@@ -1574,7 +1583,7 @@ mod tests {
         );
 
         // 7. Revert restores old classification and preserves exact same inode & mode.
-        revert_head(&ws, false, |_| true).unwrap();
+        revert_head(&ws, false, |_, _, _| true).unwrap();
         let meta_reverted = fs::symlink_metadata(&secret).unwrap();
         assert_eq!(meta_reverted.ino(), ino_before);
         assert_eq!(meta_reverted.mode() & 0o777, 0o600);

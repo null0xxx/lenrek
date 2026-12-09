@@ -31,6 +31,13 @@ pub(crate) fn fsync_dir_fd(fd: &impl AsFd, label: &str) -> Result<()> {
     fsync_labeled(fd, label)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeafKind {
+    RegularFile,
+    Symlink,
+    Other,
+}
+
 pub struct SafeDir {
     pub fd: OwnedFd,
     pub root_dev: u64,
@@ -171,6 +178,43 @@ impl SafeDir {
                 Ok((sub.fd, leaf.to_string()))
             }
         }
+    }
+
+    pub fn leaf_kind_nofollow(&self, rel: &str) -> Result<Option<LeafKind>> {
+        let norm = normalize_rel_path(rel)?;
+        let (pfd, leaf) = self.open_parent(&norm)?;
+        match statat(&pfd, &leaf, AtFlags::SYMLINK_NOFOLLOW) {
+            Err(Errno::NOENT) => Ok(None),
+            Err(e) => Err(io_err(e)),
+            Ok(st) => Ok(Some(match FileType::from_raw_mode(st.st_mode as _) {
+                FileType::RegularFile => LeafKind::RegularFile,
+                FileType::Symlink => LeafKind::Symlink,
+                _ => LeafKind::Other,
+            })),
+        }
+    }
+
+    pub fn create_file_excl_nofollow(&self, rel: &str, data: &[u8], mode: u32) -> Result<()> {
+        let norm = normalize_rel_path(rel)?;
+        let (pfd, leaf) = self.open_parent(&norm)?;
+        let fd = openat(
+            &pfd,
+            &leaf,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::from_bits_truncate(mode),
+        )
+        .map_err(io_err)?;
+        let res = (|| {
+            write_all_fd(&fd, data)?;
+            fsync_labeled(&fd, &format!("create_file_excl:{leaf}"))
+        })();
+        drop(fd);
+        if let Err(e) = res {
+            let _ = unlinkat(&pfd, &leaf, AtFlags::empty());
+            return Err(e);
+        }
+        fsync_dir_fd(&pfd, &format!("create_file_excl_dir:{leaf}"))?;
+        Ok(())
     }
 
     pub fn open_file_ro(&self, rel: &str) -> Result<(OwnedFd, Stat)> {
@@ -1866,5 +1910,98 @@ mod tests {
         assert!(!active_lease.exists());
 
         fs::set_permissions(&wrong_ino_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn leaf_kind_and_create_file_excl_nofollow_protect_symlinks_and_cleanup_on_fsync_fault() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        let outside = tmp.path().join("outside");
+        fs::create_dir_all(ws.join("sub")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let dir = SafeDir::open_root(&ws).unwrap();
+
+        // 1. leaf_kind_nofollow classifies absent, regular, symlink (live & dangling), and dir.
+        assert_eq!(dir.leaf_kind_nofollow("missing.toml").unwrap(), None);
+        fs::write(ws.join("reg.toml"), "ok\n").unwrap();
+        assert_eq!(
+            dir.leaf_kind_nofollow("reg.toml").unwrap(),
+            Some(LeafKind::RegularFile)
+        );
+        let live_target = outside.join("live.txt");
+        fs::write(&live_target, "untouched\n").unwrap();
+        symlink(&live_target, ws.join("live_sym")).unwrap();
+        assert_eq!(
+            dir.leaf_kind_nofollow("live_sym").unwrap(),
+            Some(LeafKind::Symlink)
+        );
+        let dangling_target = outside.join("dangling_target.txt");
+        symlink(&dangling_target, ws.join("dangling_sym")).unwrap();
+        assert_eq!(
+            dir.leaf_kind_nofollow("dangling_sym").unwrap(),
+            Some(LeafKind::Symlink)
+        );
+        assert_eq!(
+            dir.leaf_kind_nofollow("sub").unwrap(),
+            Some(LeafKind::Other)
+        );
+
+        // Symlink parent directory must be refused by open_parent (RESOLVE_NO_SYMLINKS).
+        symlink(&outside, ws.join("symdir")).unwrap();
+        assert!(dir.leaf_kind_nofollow("symdir/foo").is_err());
+
+        // 2. create_file_excl_nofollow refuses existing regular file and symlinks without touching targets.
+        assert!(
+            dir.create_file_excl_nofollow("reg.toml", b"overwrite\n", 0o644)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(ws.join("reg.toml")).unwrap(), "ok\n");
+
+        assert!(
+            dir.create_file_excl_nofollow("live_sym", b"pwn\n", 0o644)
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&live_target).unwrap(), "untouched\n");
+
+        assert!(
+            dir.create_file_excl_nofollow("dangling_sym", b"pwn\n", 0o644)
+                .is_err()
+        );
+        assert!(
+            !dangling_target.exists(),
+            "dangling symlink target must never be created"
+        );
+
+        // 3. Injected file-fsync failure unlinks partial file so no stray starter remains.
+        let guard_fault = fsync_fault::arm("create_file_excl:lenrek.toml", 1);
+        let err = dir
+            .create_file_excl_nofollow("lenrek.toml", b"starter\n", 0o644)
+            .unwrap_err();
+        drop(guard_fault);
+        assert!(matches!(err, LenrekError::Io(_)));
+        assert!(
+            !ws.join("lenrek.toml").exists(),
+            "partial file must be unlinked on write/fsync failure"
+        );
+
+        // 4. Clean creation succeeds and syncs file before parent directory.
+        let guard_ok = fsync_fault::arm("__none__", 0);
+        dir.create_file_excl_nofollow("lenrek.toml", b"starter\n", 0o644)
+            .unwrap();
+        let log = fsync_fault::take_log();
+        drop(guard_ok);
+        assert_eq!(
+            fs::read_to_string(ws.join("lenrek.toml")).unwrap(),
+            "starter\n"
+        );
+        let pos_file = log
+            .iter()
+            .position(|x| x == "create_file_excl:lenrek.toml")
+            .expect("missing file fsync");
+        let pos_dir = log
+            .iter()
+            .position(|x| x == "create_file_excl_dir:lenrek.toml")
+            .expect("missing dir fsync");
+        assert!(pos_file < pos_dir);
     }
 }
