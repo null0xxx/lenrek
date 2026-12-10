@@ -41,3 +41,9 @@ Probe allowlists can grant access to host resources, including writes to configu
 - [src/store.rs](src/store.rs) — CAS store, WAL recovery, lock-time CAS commits, unitary revert
 - [src/main.rs](src/main.rs) — thin CLI (`init`, `status`, `run`, `amend`, `log`, `show`, `verify`, `revert`)
 - [verify.py](verify.py) — zero-dependency independent proof witness
+
+## License
+
+Copyright (C) 2026 Null.
+
+`lenrek` is licensed under the **GNU Affero General Public License v3.0 only** (`AGPL-3.0-only`). See [`LICENSE`](LICENSE) for the full text.
