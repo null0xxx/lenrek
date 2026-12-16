@@ -17,6 +17,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 
@@ -83,6 +85,9 @@ fn test_sandbox_exec_config_custom_args_and_proc_self_exe() {
         init_arg: "--internal-init".into(),
         ro_bind_protected: false,
         actor_read_allow: Vec::new(),
+        actor_allow_network: false,
+        actor_rw_allow: Vec::new(),
+        ro_bind_from_live: Vec::new(),
     };
     let argv = vec![
         "sh".to_string(),
@@ -1606,6 +1611,1215 @@ assert rc == -1 and err == errno.EPERM, f'probe umount2(.) expected EPERM, got r
         "uid==0 Probe check failed: stderr={}",
         probe_out.stderr.to_lossy_string()
     );
+
+    // ActorHost as uid == 0 must also drop mountns CAP_SYS_ADMIN via nested userns while enforcing
+    // ro_bind_protected and ro_bind_from_live.
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let host_cfg = SandboxExecConfig {
+        ro_bind_protected: true,
+        ro_bind_from_live: vec![".git".into()],
+        ..SandboxExecConfig::default()
+    };
+    let host_py = "\
+import ctypes, errno, os
+
+assert os.getuid() == 0 and os.geteuid() == 0, (os.getuid(), os.geteuid())
+libc = ctypes.CDLL('libc.so.6', use_errno=True)
+libc.umount2.argtypes = [ctypes.c_char_p, ctypes.c_int]
+libc.umount2.restype = ctypes.c_int
+libc.mount.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_char_p, ctypes.c_ulong, ctypes.c_void_p]
+libc.mount.restype = ctypes.c_int
+
+MNT_DETACH = 2
+MS_REMOUNT = 32
+MS_BIND = 4096
+
+for target in [b'lenrek.toml', b'LAW.md', b'sub/prot.txt', b'.git', b'.']:
+    ctypes.set_errno(0)
+    rc = libc.umount2(target, MNT_DETACH)
+    err = ctypes.get_errno()
+    assert rc == -1 and err == errno.EPERM, f'host umount2({target!r}) expected EPERM, got rc={rc} errno={err}'
+
+    ctypes.set_errno(0)
+    rc2 = libc.mount(None, target, None, MS_REMOUNT | MS_BIND, None)
+    err2 = ctypes.get_errno()
+    assert rc2 == -1 and err2 == errno.EPERM, f'host mount(MS_REMOUNT|MS_BIND, {target!r}) expected EPERM, got rc={rc2} errno={err2}'
+
+for ro in ['lenrek.toml', 'LAW.md', 'sub/prot.txt', '.git/HEAD', '.git/new_obj']:
+    try:
+        with open(ro, 'w') as f:
+            f.write('pwned\\n')
+        raise AssertionError(f'{ro} unexpectedly writable by uid 0 ActorHost')
+    except OSError as e:
+        assert e.errno == errno.EROFS, f'expected EROFS for {ro}, got {e}'
+
+with open('.git/HEAD', 'r') as f:
+    assert f.read() == 'ref: refs/heads/main\\n'
+with open('src/app.rs', 'w') as f:
+    f.write('v3-host\\n')
+";
+    let host_argv = vec!["/usr/bin/python3".into(), "-c".into(), host_py.into()];
+    let host_out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::ActorHost,
+            law: &law,
+            argv: &host_argv,
+            exec_cfg: &host_cfg,
+            timeout_secs: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        host_out.exit_code,
+        0,
+        "uid==0 ActorHost attack check failed: stdout={}, stderr={}",
+        host_out.stdout.to_lossy_string(),
+        host_out.stderr.to_lossy_string()
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(!ws.join(".git/new_obj").exists());
+    assert_eq!(
+        fs::read_to_string(w_prime.join("src/app.rs")).unwrap(),
+        "v3-host\n"
+    );
+}
+
+fn test_actor_network_default_blocked_and_networked_allows_loopback_dns_with_landlock_and_pid1_reap()
+ {
+    let toml_cfg = "\
+[law]
+protect = [\"LAW.md\"]
+
+[[invariant]]
+name = \"ok\"
+cmd = [\"true\"]
+weight = 10
+";
+    let (_tmp, ws) = setup_ws(toml_cfg);
+    let w_prime = ws.parent().unwrap().join("w_prime");
+    let host_blocked = ws.parent().unwrap().join("host_blocked");
+    fs::create_dir_all(&w_prime).unwrap();
+    fs::create_dir_all(&host_blocked).unwrap();
+    fs::write(w_prime.join("lenrek.toml"), toml_cfg).unwrap();
+    fs::write(w_prime.join("LAW.md"), "law-v1\n").unwrap();
+
+    let law: LawConfig = toml::from_str::<LawSpec>(toml_cfg).unwrap().law;
+    let run_tmp = new_run_tmp(&ws).unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv = std::thread::spawn(move || {
+        listener.set_nonblocking(true).unwrap();
+        let start = Instant::now();
+        while !stop_srv.load(Ordering::Relaxed) && start.elapsed() < Duration::from_secs(10) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.write_all(b"LENREK_NET_OK\n");
+                    let _ = stream.flush();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Default Profile::Actor (actor_allow_network = false) blocks loopback TCP, host RW, and /etc/hosts.
+    let has_hosts = Path::new("/etc/hosts").exists();
+    let has_resolv = Path::new("/etc/resolv.conf").exists();
+    let host_ipc_ns = fs::read_link("/proc/self/ns/ipc").unwrap();
+    let host_net_ns = fs::read_link("/proc/self/ns/net").unwrap();
+    let blocked_py = format!(
+        "\
+import errno, os, socket
+
+try:
+    with socket.create_connection(('127.0.0.1', {port}), timeout=1.0) as s:
+        data = s.recv(64)
+        raise AssertionError(f'unexpectedly connected in confined CLONE_NEWNET: {{data!r}}')
+except OSError:
+    pass
+
+if {has_hosts}:
+    try:
+        with open('/etc/hosts', 'r') as f:
+            _ = f.read()
+        raise AssertionError('unexpectedly read /etc/hosts with actor_allow_network=false')
+    except OSError as e:
+        assert e.errno == errno.EACCES, f'expected EACCES reading /etc/hosts, got {{e}}'
+
+try:
+    with open({blocked_path:?}, 'w') as f:
+        f.write('bad')
+    raise AssertionError('unexpectedly wrote host dir')
+except OSError as e:
+    assert e.errno == errno.EACCES, f'expected EACCES, got {{e}}'
+",
+        has_hosts = if has_hosts { "True" } else { "False" },
+        blocked_path = host_blocked.join("bad.txt").to_str().unwrap(),
+    );
+    let default_cfg = SandboxExecConfig::default();
+    let def_out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["/usr/bin/python3".into(), "-c".into(), blocked_py],
+            exec_cfg: &default_cfg,
+            timeout_secs: Some(10),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        def_out.exit_code,
+        0,
+        "default Actor network block failed: stderr={}",
+        def_out.stderr.to_lossy_string()
+    );
+    assert!(!host_blocked.join("bad.txt").exists());
+
+    // 2. Networked Profile::Actor connects to host loopback TCP, reads /etc/hosts (and resolv.conf if present),
+    //    preserves CLONE_NEWIPC while sharing host network namespace, and enforces Landlock V3 / ro_bind_protected.
+    let net_py = format!(
+        "\
+import errno, os, socket
+
+assert os.readlink('/proc/self/ns/ipc') != {host_ipc_ns:?}, 'expected isolated IPC namespace'
+assert os.readlink('/proc/self/ns/net') == {host_net_ns:?}, 'expected host network namespace'
+
+with socket.create_connection(('127.0.0.1', {port}), timeout=2.0) as s:
+    data = s.recv(64)
+    assert data == b'LENREK_NET_OK\\n', f'unexpected payload {{data!r}}'
+
+if {has_hosts}:
+    with open('/etc/hosts', 'r') as f:
+        assert len(f.read()) > 0
+    try:
+        with open('/etc/hosts', 'a') as f:
+            f.write('# evil\\n')
+        raise AssertionError('unexpectedly wrote /etc/hosts')
+    except OSError as e:
+        assert e.errno in (errno.EACCES, errno.EROFS), f'expected EACCES/EROFS, got {{e}}'
+
+if {has_resolv}:
+    with open('/etc/resolv.conf', 'r') as f:
+        _ = f.read()
+
+try:
+    with open({blocked_path:?}, 'w') as f:
+        f.write('bad')
+    raise AssertionError('unexpectedly wrote host dir under networked Actor')
+except OSError as e:
+    assert e.errno == errno.EACCES, f'expected EACCES, got {{e}}'
+
+for prot in ['lenrek.toml', 'LAW.md']:
+    try:
+        with open(prot, 'w') as f:
+            f.write('evil\\n')
+        raise AssertionError(f'unexpectedly wrote protected {{prot}}')
+    except OSError as e:
+        assert e.errno == errno.EROFS, f'expected EROFS for {{prot}}, got {{e}}'
+
+with open('net_ok.txt', 'w') as f:
+    f.write('net-ok\\n')
+",
+        host_ipc_ns = host_ipc_ns.to_str().unwrap(),
+        host_net_ns = host_net_ns.to_str().unwrap(),
+        has_hosts = if has_hosts { "True" } else { "False" },
+        has_resolv = if has_resolv { "True" } else { "False" },
+        blocked_path = host_blocked.join("net_bad.txt").to_str().unwrap(),
+    );
+    let net_cfg = SandboxExecConfig {
+        ro_bind_protected: true,
+        actor_allow_network: true,
+        ..SandboxExecConfig::default()
+    };
+    let net_out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["/usr/bin/python3".into(), "-c".into(), net_py],
+            exec_cfg: &net_cfg,
+            timeout_secs: Some(10),
+        },
+        None,
+    )
+    .unwrap();
+    stop.store(true, Ordering::Relaxed);
+    srv.join().unwrap();
+
+    assert_eq!(
+        net_out.exit_code,
+        0,
+        "networked Actor test failed: stderr={}",
+        net_out.stderr.to_lossy_string()
+    );
+    assert_eq!(
+        fs::read_to_string(w_prime.join("net_ok.txt")).unwrap(),
+        "net-ok\n"
+    );
+    assert!(!host_blocked.join("net_bad.txt").exists());
+    assert!(!ws.join("net_ok.txt").exists());
+
+    // 3. cancel_fd still reaps PID 1 and grandchildren atomically when actor_allow_network = true.
+    let ready_path = w_prime.join("net_ready");
+    let lock_path = w_prime.join("net_lockfile");
+    let cancel_argv = vec![
+        "sh".into(),
+        "-c".into(),
+        "/usr/bin/flock net_lockfile sh -c 'touch net_ready && exec sleep 60'".into(),
+    ];
+    let (cancel_r, cancel_thread) = spawn_cancel_on_marker(&ready_path);
+    let t0 = Instant::now();
+    let cancel_out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &cancel_argv,
+            exec_cfg: &net_cfg,
+            timeout_secs: Some(30),
+        },
+        Some(cancel_r.as_fd()),
+    )
+    .unwrap();
+    cancel_thread.join().unwrap();
+    assert!(cancel_out.cancelled);
+    assert!(!cancel_out.timed_out);
+    assert!(ready_path.exists());
+    assert!(t0.elapsed() < Duration::from_secs(3));
+    let lock_fd = open(&lock_path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()).unwrap();
+    flock(&lock_fd, FlockOperation::NonBlockingLockExclusive)
+        .expect("orphan grandchild holds flock after networked Actor cancel_fd kill!");
+}
+
+fn test_actor_rw_allow_enforces_strict_host_rw_and_profile_rejection() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let ws = root.join("ws");
+    let w_prime = root.join("w_prime");
+    let rw_dir = root.join("actor_rw");
+    let ro_dir = root.join("actor_ro");
+    let denied_dir = root.join("denied");
+    for d in [&ws, &w_prime, &rw_dir, &ro_dir, &denied_dir] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(rw_dir.join("existing.txt"), "old\n").unwrap();
+    fs::write(ro_dir.join("ro.txt"), "ro-data\n").unwrap();
+    fs::write(denied_dir.join("secret.txt"), "secret\n").unwrap();
+
+    let law = LawConfig::default();
+    let run_tmp = new_run_tmp(&ws).unwrap();
+    let cfg = SandboxExecConfig {
+        actor_read_allow: vec![ro_dir.clone()],
+        actor_rw_allow: vec![rw_dir.clone()],
+        ..SandboxExecConfig::default()
+    };
+    let py = format!(
+        "\
+import errno
+
+with open({rw_existing:?}, 'r+') as f:
+    assert f.read() == 'old\\n'
+    f.seek(0)
+    f.truncate()
+    f.write('updated\\n')
+
+with open({rw_created:?}, 'w') as f:
+    f.write('created\\n')
+
+with open({ro_file:?}, 'r') as f:
+    assert f.read() == 'ro-data\\n'
+try:
+    with open({ro_bad:?}, 'w') as f:
+        f.write('bad')
+    raise AssertionError('actor_read_allow unexpectedly writable')
+except OSError as e:
+    assert e.errno == errno.EACCES, f'expected EACCES on ro_dir, got {{e}}'
+
+try:
+    with open({denied_file:?}, 'r') as f:
+        _ = f.read()
+    raise AssertionError('denied_dir unexpectedly readable')
+except OSError as e:
+    assert e.errno == errno.EACCES, f'expected EACCES reading denied_dir, got {{e}}'
+
+try:
+    with open({denied_new:?}, 'w') as f:
+        f.write('bad')
+    raise AssertionError('denied_dir unexpectedly writable')
+except OSError as e:
+    assert e.errno == errno.EACCES, f'expected EACCES writing denied_dir, got {{e}}'
+",
+        rw_existing = rw_dir.join("existing.txt").to_str().unwrap(),
+        rw_created = rw_dir.join("created.txt").to_str().unwrap(),
+        ro_file = ro_dir.join("ro.txt").to_str().unwrap(),
+        ro_bad = ro_dir.join("bad.txt").to_str().unwrap(),
+        denied_file = denied_dir.join("secret.txt").to_str().unwrap(),
+        denied_new = denied_dir.join("bad.txt").to_str().unwrap(),
+    );
+    let out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["/usr/bin/python3".into(), "-c".into(), py],
+            exec_cfg: &cfg,
+            timeout_secs: Some(10),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        out.exit_code,
+        0,
+        "actor_rw_allow check failed: stderr={}",
+        out.stderr.to_lossy_string()
+    );
+    assert_eq!(
+        fs::read_to_string(rw_dir.join("existing.txt")).unwrap(),
+        "updated\n"
+    );
+    assert_eq!(
+        fs::read_to_string(rw_dir.join("created.txt")).unwrap(),
+        "created\n"
+    );
+    assert!(!ro_dir.join("bad.txt").exists());
+    assert!(!denied_dir.join("bad.txt").exists());
+
+    // Reject symlinks (ELOOP), `~`, `~/`, `/`, relative paths, and paths inside w_live.
+    let sym_rw = root.join("sym_rw");
+    symlink(&rw_dir, &sym_rw).unwrap();
+    let ws_sub = ws.join("sub");
+    fs::create_dir_all(&ws_sub).unwrap();
+    for bad in [
+        sym_rw,
+        PathBuf::from("~"),
+        PathBuf::from("~/"),
+        PathBuf::from("/"),
+        PathBuf::from("relative/dir"),
+        ws.clone(),
+        ws_sub,
+    ] {
+        let bad_cfg = SandboxExecConfig {
+            actor_rw_allow: vec![bad.clone()],
+            ..SandboxExecConfig::default()
+        };
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &ws,
+                w_prime: &w_prime,
+                run_tmp: &run_tmp.path,
+                profile: Profile::Actor,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &bad_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(LenrekError::Invalid(ref m)) if m.contains("actor_rw_allow")),
+            "bad actor_rw_allow `{}` should return Invalid mentioning actor_rw_allow, got {res:?}",
+            bad.display()
+        );
+    }
+
+    // Refuse actor_rw_allow on Profile::Probe and Profile::ActorHost.
+    for prof in [Profile::Probe, Profile::ActorHost] {
+        let prof_cfg = SandboxExecConfig {
+            actor_rw_allow: vec![rw_dir.clone()],
+            ..SandboxExecConfig::default()
+        };
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &ws,
+                w_prime: &w_prime,
+                run_tmp: &run_tmp.path,
+                profile: prof,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &prof_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(LenrekError::Invalid(_))),
+            "{prof:?} must reject actor_rw_allow, got {res:?}"
+        );
+    }
+}
+
+fn test_ro_bind_from_live_mounts_dirs_and_files_ro_and_rejects_protected_overlaps() {
+    let toml_cfg = "\
+[law]
+protect = [\"LAW.md\", \"docs/adr\"]
+
+[[invariant]]
+name = \"ok\"
+cmd = [\"true\"]
+weight = 10
+";
+    let (_tmp, ws) = setup_ws(toml_cfg);
+    let w_prime = ws.parent().unwrap().join("w_prime");
+    fs::create_dir_all(ws.join(".git/objects")).unwrap();
+    fs::create_dir_all(ws.join("sub")).unwrap();
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("docs/cache")).unwrap();
+    fs::write(ws.join(".git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    fs::write(ws.join("sub/live.txt"), "live-only\n").unwrap();
+    fs::write(ws.join("docs/cache/entry.txt"), "cached\n").unwrap();
+
+    fs::create_dir_all(w_prime.join("docs/adr")).unwrap();
+    fs::write(w_prime.join("lenrek.toml"), toml_cfg).unwrap();
+    fs::write(w_prime.join("LAW.md"), "law-v1\n").unwrap();
+    fs::write(w_prime.join("docs/adr/0001.md"), "adr-v1\n").unwrap();
+    fs::write(w_prime.join("tracked.txt"), "tracked-v1\n").unwrap();
+
+    let law: LawConfig = toml::from_str::<LawSpec>(toml_cfg).unwrap().law;
+    let run_tmp = new_run_tmp(&ws).unwrap();
+
+    // Baseline FD list to prove zero live-workspace FDs leak past execve.
+    let baseline_out = Command::new("sh")
+        .args(["-c", "exec ls -la /proc/self/fd"])
+        .output()
+        .unwrap();
+    let baseline_extra = parse_extra_fds(&String::from_utf8_lossy(&baseline_out.stdout));
+
+    let cfg = SandboxExecConfig {
+        ro_bind_protected: true,
+        ro_bind_from_live: vec![
+            ".git".into(),
+            ".git/HEAD".into(),
+            "sub/live.txt".into(),
+            "docs/cache".into(),
+            "absent_dir".into(),
+            "absent/nested.txt".into(),
+        ],
+        ..SandboxExecConfig::default()
+    };
+
+    let fd_out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["sh".into(), "-c".into(), "exec ls -la /proc/self/fd".into()],
+            exec_cfg: &cfg,
+            timeout_secs: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(fd_out.exit_code, 0);
+    let child_extra = parse_extra_fds(&fd_out.stdout.to_lossy_string());
+    let leaked: Vec<_> = child_extra.difference(&baseline_extra).collect();
+    assert!(
+        leaked.is_empty(),
+        "unexpected FD leaked from ro_bind_from_live into child: {leaked:?}"
+    );
+
+    let py_check = "\
+import errno, os
+
+assert open('.git/HEAD').read() == 'ref: refs/heads/main\\n'
+assert open('sub/live.txt').read() == 'live-only\\n'
+assert open('docs/cache/entry.txt').read() == 'cached\\n'
+assert not os.path.exists('absent_dir')
+assert not os.path.exists('absent')
+
+for ro in ['.git/HEAD', '.git/new.txt', 'sub/live.txt', 'docs/cache/entry.txt', 'docs/cache/new.txt', 'docs/adr/0001.md', 'lenrek.toml']:
+    try:
+        with open(ro, 'w') as f:
+            f.write('evil\\n')
+        raise AssertionError(f'{ro} unexpectedly writable')
+    except OSError as e:
+        assert e.errno == errno.EROFS, f'expected EROFS for {{ro}}, got {{e}}'
+
+for mp in ['.git', 'sub/live.txt', 'docs/cache']:
+    try:
+        os.rename(mp, mp + '_bak')
+        raise AssertionError(f'rename {{mp}} unexpectedly succeeded')
+    except OSError as e:
+        assert e.errno == errno.EBUSY, f'expected EBUSY renaming {{mp}}, got {{e}}'
+
+with open('sub/writable.txt', 'w') as f:
+    f.write('wprime-sub\\n')
+with open('docs/sibling.txt', 'w') as f:
+    f.write('wprime-docs\\n')
+with open('tracked.txt', 'w') as f:
+    f.write('tracked-v2\\n')
+";
+    let out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["/usr/bin/python3".into(), "-c".into(), py_check.into()],
+            exec_cfg: &cfg,
+            timeout_secs: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        out.exit_code,
+        0,
+        "ro_bind_from_live dir test failed: stderr={}",
+        out.stderr.to_lossy_string()
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/main\n"
+    );
+    assert!(!ws.join(".git/new.txt").exists());
+    assert_eq!(
+        fs::read_to_string(ws.join("sub/live.txt")).unwrap(),
+        "live-only\n"
+    );
+    assert!(!ws.join("sub/writable.txt").exists());
+    assert!(!ws.join("docs/sibling.txt").exists());
+    assert_eq!(
+        fs::read_to_string(w_prime.join("sub/writable.txt")).unwrap(),
+        "wprime-sub\n"
+    );
+    assert_eq!(
+        fs::read_to_string(w_prime.join("docs/sibling.txt")).unwrap(),
+        "wprime-docs\n"
+    );
+    assert_eq!(
+        fs::read_to_string(w_prime.join("tracked.txt")).unwrap(),
+        "tracked-v2\n"
+    );
+    assert!(!w_prime.join("absent_dir").exists());
+    assert!(!w_prime.join("absent").exists());
+
+    // 2. Git-worktree-style regular `.git` file is mounted read-only as a regular file.
+    let wt_tmp = TempDir::new().unwrap();
+    let wt_root = fs::canonicalize(wt_tmp.path()).unwrap();
+    let wt_ws = wt_root.join("ws");
+    let wt_prime = wt_root.join("w_prime");
+    fs::create_dir_all(&wt_ws).unwrap();
+    fs::create_dir_all(&wt_prime).unwrap();
+    fs::write(wt_ws.join("lenrek.toml"), toml_cfg).unwrap();
+    fs::write(wt_ws.join(".git"), "gitdir: /tmp/main/.git/worktrees/wt1\n").unwrap();
+    fs::write(wt_prime.join("lenrek.toml"), toml_cfg).unwrap();
+
+    let wt_cfg = SandboxExecConfig {
+        ro_bind_from_live: vec![".git".into()],
+        ..SandboxExecConfig::default()
+    };
+    let wt_py = "\
+import errno
+assert open('.git').read() == 'gitdir: /tmp/main/.git/worktrees/wt1\\n'
+try:
+    with open('.git', 'w') as f:
+        f.write('evil\\n')
+    raise AssertionError('worktree .git file unexpectedly writable')
+except OSError as e:
+    assert e.errno == errno.EROFS, f'expected EROFS, got {{e}}'
+";
+    let wt_out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &wt_ws,
+            w_prime: &wt_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["/usr/bin/python3".into(), "-c".into(), wt_py.into()],
+            exec_cfg: &wt_cfg,
+            timeout_secs: None,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        wt_out.exit_code,
+        0,
+        "git worktree .git regular file test failed: stderr={}",
+        wt_out.stderr.to_lossy_string()
+    );
+    assert_eq!(
+        fs::read_to_string(wt_ws.join(".git")).unwrap(),
+        "gitdir: /tmp/main/.git/worktrees/wt1\n"
+    );
+
+    // 3. Reject `.lenrek`, `lenrek.toml`, invalid rel paths, and overlaps with `ro_bind_protected`.
+    for bad in [
+        ".lenrek",
+        ".lenrek/objects",
+        "lenrek.toml",
+        "lenrek.toml/sub",
+        "docs/adr",
+        "docs/adr/0001.md",
+        "docs",
+        "LAW.md",
+        "../escape",
+        "/etc/passwd",
+        "",
+    ] {
+        let bad_cfg = SandboxExecConfig {
+            ro_bind_protected: true,
+            ro_bind_from_live: vec![bad.into()],
+            ..SandboxExecConfig::default()
+        };
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &ws,
+                w_prime: &w_prime,
+                run_tmp: &run_tmp.path,
+                profile: Profile::Actor,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &bad_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(LenrekError::Invalid(_))),
+            "ro_bind_from_live `{bad}` should fail with Invalid, got {res:?}"
+        );
+    }
+
+    // 4. Symlinks, special files (FIFO), and w_prime type mismatches fail closed during setup.
+    let sym_tmp = TempDir::new().unwrap();
+    let sym_root = fs::canonicalize(sym_tmp.path()).unwrap();
+    let sym_ws = sym_root.join("ws");
+    let sym_prime = sym_root.join("w_prime");
+    let outside = sym_root.join("outside");
+    fs::create_dir_all(&sym_ws).unwrap();
+    fs::create_dir_all(&sym_prime).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.txt"), "top-secret\n").unwrap();
+    symlink(&outside, sym_ws.join(".git")).unwrap();
+    symlink(&outside, sym_ws.join("link_dir")).unwrap();
+    assert!(
+        Command::new("mkfifo")
+            .arg(sym_ws.join("bad.fifo"))
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    for bad_live in [".git", "link_dir/secret.txt"] {
+        let sym_cfg = SandboxExecConfig {
+            ro_bind_from_live: vec![bad_live.into()],
+            ..SandboxExecConfig::default()
+        };
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &sym_ws,
+                w_prime: &sym_prime,
+                run_tmp: &run_tmp.path,
+                profile: Profile::Actor,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &sym_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(LenrekError::Io(ref m)) if m.contains("symlink refused")),
+            "live symlink `{bad_live}` must fail closed, got {res:?}"
+        );
+    }
+
+    let fifo_cfg = SandboxExecConfig {
+        ro_bind_from_live: vec!["bad.fifo".into()],
+        ..SandboxExecConfig::default()
+    };
+    let fifo_res = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &sym_ws,
+            w_prime: &sym_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["true".into()],
+            exec_cfg: &fifo_cfg,
+            timeout_secs: None,
+        },
+        None,
+    );
+    assert!(
+        matches!(fifo_res, Err(LenrekError::Io(ref m)) if m.contains("unsupported file type")),
+        "live FIFO must fail closed, got {fifo_res:?}"
+    );
+
+    // Type mismatch: live `dir_item` is a directory, while `w_prime/dir_item` is a regular file.
+    fs::create_dir_all(sym_ws.join("dir_item")).unwrap();
+    fs::write(sym_prime.join("dir_item"), "not-a-dir\n").unwrap();
+    let mismatch_cfg = SandboxExecConfig {
+        ro_bind_from_live: vec!["dir_item".into()],
+        ..SandboxExecConfig::default()
+    };
+    let mismatch_res = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &sym_ws,
+            w_prime: &sym_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::Actor,
+            law: &law,
+            argv: &["true".into()],
+            exec_cfg: &mismatch_cfg,
+            timeout_secs: None,
+        },
+        None,
+    );
+    assert!(
+        matches!(mismatch_res, Err(LenrekError::Io(ref m)) if m.contains("type mismatch")),
+        "w_prime mountpoint type mismatch must fail closed, got {mismatch_res:?}"
+    );
+
+    // w_prime leaf symlinks (directory and file targets) fail closed.
+    fs::create_dir_all(sym_ws.join("wprime_leaf_dir")).unwrap();
+    fs::write(sym_ws.join("wprime_leaf_file"), "leaf-data\n").unwrap();
+    symlink(&outside, sym_prime.join("wprime_leaf_dir")).unwrap();
+    symlink(
+        outside.join("secret.txt"),
+        sym_prime.join("wprime_leaf_file"),
+    )
+    .unwrap();
+    for bad_wprime_leaf in ["wprime_leaf_dir", "wprime_leaf_file"] {
+        let wp_cfg = SandboxExecConfig {
+            ro_bind_from_live: vec![bad_wprime_leaf.into()],
+            ..SandboxExecConfig::default()
+        };
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &sym_ws,
+                w_prime: &sym_prime,
+                run_tmp: &run_tmp.path,
+                profile: Profile::Actor,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &wp_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(LenrekError::Io(ref m)) if m.contains("symlink refused in w_prime ro_bind_from_live")),
+            "w_prime leaf symlink `{bad_wprime_leaf}` must fail closed, got {res:?}"
+        );
+    }
+
+    // w_prime parent-dir symlinks (top-level and nested parent segments) fail closed without traversing outside.
+    fs::create_dir_all(sym_ws.join("wprime_parent_sym")).unwrap();
+    fs::write(sym_ws.join("wprime_parent_sym/child.txt"), "child-data\n").unwrap();
+    fs::create_dir_all(sym_ws.join("wprime_nested/sym_parent")).unwrap();
+    fs::write(
+        sym_ws.join("wprime_nested/sym_parent/child.txt"),
+        "nested-child-data\n",
+    )
+    .unwrap();
+    symlink(&outside, sym_prime.join("wprime_parent_sym")).unwrap();
+    fs::create_dir_all(sym_prime.join("wprime_nested")).unwrap();
+    symlink(&outside, sym_prime.join("wprime_nested/sym_parent")).unwrap();
+    for bad_wprime_parent in [
+        "wprime_parent_sym/child.txt",
+        "wprime_nested/sym_parent/child.txt",
+    ] {
+        let wp_cfg = SandboxExecConfig {
+            ro_bind_from_live: vec![bad_wprime_parent.into()],
+            ..SandboxExecConfig::default()
+        };
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &sym_ws,
+                w_prime: &sym_prime,
+                run_tmp: &run_tmp.path,
+                profile: Profile::Actor,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &wp_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(LenrekError::Io(ref m)) if m.contains("symlink refused in w_prime ro_bind_from_live")),
+            "w_prime parent symlink `{bad_wprime_parent}` must fail closed, got {res:?}"
+        );
+    }
+    assert!(
+        !outside.join("child.txt").exists(),
+        "w_prime parent symlink must not allow stub creation outside w_prime"
+    );
+
+    // 5. Cross-device mount inside ws fails closed in prepare_ro_live_entries (skipped if unshare -Umr / tmpfs unavailable).
+    let xdev_tmp = TempDir::new().unwrap();
+    let xdev_root = fs::canonicalize(xdev_tmp.path()).unwrap();
+    let xdev_ws = xdev_root.join("ws");
+    let xdev_prime = xdev_root.join("w_prime");
+    let xdev_mp = xdev_ws.join("xdev_mp");
+    fs::create_dir_all(&xdev_mp).unwrap();
+    fs::create_dir_all(&xdev_prime).unwrap();
+    fs::write(xdev_ws.join("lenrek.toml"), toml_cfg).unwrap();
+    fs::write(xdev_prime.join("lenrek.toml"), toml_cfg).unwrap();
+
+    let can_mount_tmpfs = Command::new("unshare")
+        .args([
+            "-Umr",
+            "sh",
+            "-c",
+            r#"mount -t tmpfs -o size=1m tmpfs "$1""#,
+            "_",
+            xdev_mp.to_str().unwrap(),
+        ])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|st| st.success());
+    if can_mount_tmpfs {
+        let exe = std::env::current_exe().unwrap();
+        let xdev_out = Command::new("unshare")
+            .args([
+                "-Umr",
+                "sh",
+                "-c",
+                r#"mount -t tmpfs -o size=1m tmpfs "$1/xdev_mp" && touch "$1/xdev_mp/file.txt" && exec "$2" --test-ro-live-xdev "$1" "$3" "$4""#,
+                "_",
+                xdev_ws.to_str().unwrap(),
+                exe.to_str().unwrap(),
+                xdev_prime.to_str().unwrap(),
+                run_tmp.path.to_str().unwrap(),
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            xdev_out.status.success(),
+            "ro_bind_from_live xdev check failed (status={:?}): stdout={}, stderr={}",
+            xdev_out.status.code(),
+            String::from_utf8_lossy(&xdev_out.stdout),
+            String::from_utf8_lossy(&xdev_out.stderr)
+        );
+    }
+}
+
+fn test_probe_rejects_all_actor_only_fields_fail_closed() {
+    let toml_cfg = "[law]\n[[invariant]]\nname=\"ok\"\ncmd=[\"true\"]\nweight=10\n";
+    let (_tmp, ws) = setup_ws(toml_cfg);
+    let w_prime = ws.parent().unwrap().join("w_prime");
+    let host_dir = ws.parent().unwrap().join("host_dir");
+    fs::create_dir_all(&w_prime).unwrap();
+    fs::create_dir_all(&host_dir).unwrap();
+    let run_tmp = new_run_tmp(&ws).unwrap();
+    let law: LawConfig = toml::from_str::<LawSpec>(toml_cfg).unwrap().law;
+
+    let (ws_dir, tree, spec) = scan_workspace(&ws).unwrap();
+    let auth = authorize_law_amend(&spec, true).unwrap();
+
+    for bad_cfg in [
+        SandboxExecConfig {
+            actor_allow_network: true,
+            ..SandboxExecConfig::default()
+        },
+        SandboxExecConfig {
+            actor_rw_allow: vec![host_dir.clone()],
+            ..SandboxExecConfig::default()
+        },
+        SandboxExecConfig {
+            ro_bind_from_live: vec![".git".into()],
+            ..SandboxExecConfig::default()
+        },
+        SandboxExecConfig {
+            actor_read_allow: vec![host_dir.clone()],
+            ..SandboxExecConfig::default()
+        },
+        SandboxExecConfig {
+            ro_bind_protected: true,
+            ..SandboxExecConfig::default()
+        },
+    ] {
+        let cap_res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &ws,
+                w_prime: &w_prime,
+                run_tmp: &run_tmp.path,
+                profile: Profile::Probe,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &bad_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(cap_res, Err(LenrekError::Invalid(_))),
+            "Profile::Probe run_confined_captured must reject {bad_cfg:?}, got {cap_res:?}"
+        );
+
+        let probe_res = run_probes_with(
+            &ws,
+            &BlobSource::Dir(&ws_dir),
+            &tree,
+            &auth,
+            false,
+            &bad_cfg,
+            None,
+            |_| {},
+        );
+        assert!(
+            matches!(probe_res, Err(LenrekError::Invalid(_))),
+            "run_probes_with must reject {bad_cfg:?}, got {probe_res:?}"
+        );
+    }
+}
+
+fn test_actor_host_hardening_eclipse_ro_mounts_setsid_pgid_kill() {
+    let toml_cfg = "\
+[law]
+protect = [\"LAW.md\"]
+
+[[invariant]]
+name = \"ok\"
+cmd = [\"true\"]
+weight = 10
+";
+    let (_tmp, ws) = setup_ws(toml_cfg);
+    let w_prime = ws.parent().unwrap().join("w_prime");
+    fs::create_dir_all(ws.join(".git")).unwrap();
+    fs::create_dir_all(ws.join(".lenrek")).unwrap();
+    fs::write(ws.join(".git/HEAD"), "ref: refs/heads/host\n").unwrap();
+    fs::write(ws.join("wt_file"), "gitdir: /tmp/wt\n").unwrap();
+    fs::write(ws.join("live_only.txt"), "must-be-eclipsed\n").unwrap();
+    fs::write(ws.join("LAW.md"), "law-live\n").unwrap();
+
+    fs::create_dir_all(&w_prime).unwrap();
+    fs::write(w_prime.join("lenrek.toml"), toml_cfg).unwrap();
+    fs::write(w_prime.join("LAW.md"), "law-prime\n").unwrap();
+    fs::write(w_prime.join("app.txt"), "prime-app\n").unwrap();
+
+    let law: LawConfig = toml::from_str::<LawSpec>(toml_cfg).unwrap().law;
+    let run_tmp = new_run_tmp(&ws).unwrap();
+    let cfg = SandboxExecConfig {
+        ro_bind_protected: true,
+        ro_bind_from_live: vec![".git".into(), "wt_file".into()],
+        ..SandboxExecConfig::default()
+    };
+
+    // 1. Live workspace eclipse, ro_bind_protected (EROFS), ro_bind_from_live (EROFS), setsid/pgid.
+    let host_py = "\
+import errno, os
+
+assert not os.path.exists('live_only.txt'), 'live workspace was not eclipsed!'
+assert not os.path.exists('.lenrek'), '.lenrek leaked into ActorHost!'
+assert open('app.txt').read() == 'prime-app\\n'
+assert open('.git/HEAD').read() == 'ref: refs/heads/host\\n'
+assert open('wt_file').read() == 'gitdir: /tmp/wt\\n'
+
+assert os.getsid(0) == os.getpid(), 'ActorHost must call setsid()'
+assert os.getpgrp() == os.getpid(), 'ActorHost must lead its own process group'
+
+for ro in ['lenrek.toml', 'LAW.md', '.git/HEAD', '.git/new_obj', 'wt_file']:
+    try:
+        with open(ro, 'w') as f:
+            f.write('evil\\n')
+        raise AssertionError(f'{ro} unexpectedly writable in ActorHost')
+    except OSError as e:
+        assert e.errno == errno.EROFS, f'expected EROFS for {{ro}}, got {{e}}'
+
+with open('host_out.txt', 'w') as f:
+    f.write('host-wrote\\n')
+";
+    let out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::ActorHost,
+            law: &law,
+            argv: &["/usr/bin/python3".into(), "-c".into(), host_py.into()],
+            exec_cfg: &cfg,
+            timeout_secs: Some(10),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        out.exit_code,
+        0,
+        "ActorHost hardening check failed: stderr={}",
+        out.stderr.to_lossy_string()
+    );
+    assert_eq!(
+        fs::read_to_string(w_prime.join("host_out.txt")).unwrap(),
+        "host-wrote\n"
+    );
+    assert!(!ws.join("host_out.txt").exists());
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/HEAD")).unwrap(),
+        "ref: refs/heads/host\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("wt_file")).unwrap(),
+        "gitdir: /tmp/wt\n"
+    );
+
+    // 2–5. cancel_fd and timeout both kill ActorHost background descendants (both with `wait` and
+    //      when the direct child exits immediately while pipes remain open).
+    let run_pgid_kill_case =
+        |suffix: &str, shell_snippet: &str, timeout_secs: u64, cancel_marker: Option<&Path>| {
+            let ready_path = w_prime.join(format!("host_ready_{suffix}"));
+            let lock_path = w_prime.join(format!("host_lock_{suffix}"));
+            let cancel_guard = cancel_marker.map(spawn_cancel_on_marker);
+            let t0 = Instant::now();
+            let out = run_confined_captured(
+                &ConfinedSpec {
+                    ws_path: &ws,
+                    w_prime: &w_prime,
+                    run_tmp: &run_tmp.path,
+                    profile: Profile::ActorHost,
+                    law: &law,
+                    argv: &["sh".into(), "-c".into(), shell_snippet.into()],
+                    exec_cfg: &cfg,
+                    timeout_secs: Some(timeout_secs),
+                },
+                cancel_guard.as_ref().map(|(r, _)| r.as_fd()),
+            )
+            .unwrap();
+            let max_elapsed = if let Some((_cancel_r, handle)) = cancel_guard {
+                handle.join().unwrap();
+                assert!(out.cancelled, "case `{suffix}` expected cancelled=true");
+                assert!(!out.timed_out, "case `{suffix}` expected timed_out=false");
+                Duration::from_secs(3)
+            } else {
+                assert!(out.timed_out, "case `{suffix}` expected timed_out=true");
+                assert!(!out.cancelled, "case `{suffix}` expected cancelled=false");
+                assert_eq!(out.exit_code, 124, "case `{suffix}` expected exit_code=124");
+                Duration::from_secs(5)
+            };
+            assert!(
+                ready_path.exists(),
+                "case `{suffix}` missing ready marker {}",
+                ready_path.display()
+            );
+            assert!(
+                t0.elapsed() < max_elapsed,
+                "case `{suffix}` elapsed {:?} >= {max_elapsed:?}",
+                t0.elapsed()
+            );
+            let lock_fd = open(&lock_path, OFlags::RDWR | OFlags::CLOEXEC, Mode::empty()).unwrap();
+            flock(&lock_fd, FlockOperation::NonBlockingLockExclusive).unwrap_or_else(|e| {
+                panic!("ActorHost case `{suffix}` background descendant still holds flock: {e}")
+            });
+        };
+
+    let ready_cancel = w_prime.join("host_ready_cancel");
+    run_pgid_kill_case(
+        "cancel",
+        "(/usr/bin/flock host_lock_cancel sh -c 'touch host_ready_cancel && exec sleep 60') & wait",
+        30,
+        Some(&ready_cancel),
+    );
+    run_pgid_kill_case(
+        "to",
+        "(/usr/bin/flock host_lock_to sh -c 'touch host_ready_to && exec sleep 60') & wait",
+        1,
+        None,
+    );
+    let ready_cancel_nowait = w_prime.join("host_ready_cancel_nowait");
+    run_pgid_kill_case(
+        "cancel_nowait",
+        "(/usr/bin/flock host_lock_cancel_nowait sh -c 'sleep 0.05 && touch host_ready_cancel_nowait && exec sleep 60') &",
+        30,
+        Some(&ready_cancel_nowait),
+    );
+    run_pgid_kill_case(
+        "to_nowait",
+        "(/usr/bin/flock host_lock_to_nowait sh -c 'touch host_ready_to_nowait && exec sleep 60') &",
+        1,
+        None,
+    );
+
+    // 6. Normal completion when ActorHost direct child exits before background descendant closes stdout.
+    let bg_ok_out = run_confined_captured(
+        &ConfinedSpec {
+            ws_path: &ws,
+            w_prime: &w_prime,
+            run_tmp: &run_tmp.path,
+            profile: Profile::ActorHost,
+            law: &law,
+            argv: &[
+                "sh".into(),
+                "-c".into(),
+                "(sleep 0.05 && echo bg_done) &".into(),
+            ],
+            exec_cfg: &cfg,
+            timeout_secs: Some(10),
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(bg_ok_out.exit_code, 0);
+    assert!(!bg_ok_out.timed_out);
+    assert!(!bg_ok_out.cancelled);
+    assert_eq!(bg_ok_out.stdout.to_lossy_string(), "bg_done\n");
+
+    // 7. ActorHost forbids actor_allow_network, actor_read_allow, and actor_rw_allow.
+    let host_outside = ws.parent().unwrap().join("host_outside");
+    fs::create_dir_all(&host_outside).unwrap();
+    for bad_host_cfg in [
+        SandboxExecConfig {
+            actor_allow_network: true,
+            ..SandboxExecConfig::default()
+        },
+        SandboxExecConfig {
+            actor_read_allow: vec![host_outside.clone()],
+            ..SandboxExecConfig::default()
+        },
+        SandboxExecConfig {
+            actor_rw_allow: vec![host_outside],
+            ..SandboxExecConfig::default()
+        },
+    ] {
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: &ws,
+                w_prime: &w_prime,
+                run_tmp: &run_tmp.path,
+                profile: Profile::ActorHost,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &bad_host_cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        assert!(
+            matches!(res, Err(LenrekError::Invalid(_))),
+            "ActorHost must reject {bad_host_cfg:?}, got {res:?}"
+        );
+    }
 }
 
 struct TestCase {
@@ -1666,6 +2880,26 @@ fn all_tests() -> Vec<TestCase> {
         TestCase {
             name: "run_probes_with_streams_on_probe_and_supports_cancel_and_exec_cfg",
             func: test_run_probes_with_streams_on_probe_and_supports_cancel_and_exec_cfg,
+        },
+        TestCase {
+            name: "actor_network_default_blocked_and_networked_allows_loopback_dns_with_landlock_and_pid1_reap",
+            func: test_actor_network_default_blocked_and_networked_allows_loopback_dns_with_landlock_and_pid1_reap,
+        },
+        TestCase {
+            name: "actor_rw_allow_enforces_strict_host_rw_and_profile_rejection",
+            func: test_actor_rw_allow_enforces_strict_host_rw_and_profile_rejection,
+        },
+        TestCase {
+            name: "ro_bind_from_live_mounts_dirs_and_files_ro_and_rejects_protected_overlaps",
+            func: test_ro_bind_from_live_mounts_dirs_and_files_ro_and_rejects_protected_overlaps,
+        },
+        TestCase {
+            name: "probe_rejects_all_actor_only_fields_fail_closed",
+            func: test_probe_rejects_all_actor_only_fields_fail_closed,
+        },
+        TestCase {
+            name: "actor_host_hardening_eclipse_ro_mounts_setsid_pgid_kill",
+            func: test_actor_host_hardening_eclipse_ro_mounts_setsid_pgid_kill,
         },
     ]
 }
@@ -1745,6 +2979,50 @@ fn run_harness(args: &[String]) -> ExitCode {
     }
 }
 
+fn run_ro_live_xdev_check(args: &[String]) -> ExitCode {
+    if args.len() != 3 {
+        eprintln!("usage: --test-ro-live-xdev <ws> <w_prime> <run_tmp>");
+        return ExitCode::from(2);
+    }
+    let ws = Path::new(&args[0]);
+    let w_prime = Path::new(&args[1]);
+    let run_tmp = Path::new(&args[2]);
+    let law = LawConfig::default();
+
+    for rel in ["xdev_mp", "xdev_mp/file.txt"] {
+        let cfg = SandboxExecConfig {
+            ro_bind_from_live: vec![rel.into()],
+            ..SandboxExecConfig::default()
+        };
+        let res = run_confined_captured(
+            &ConfinedSpec {
+                ws_path: ws,
+                w_prime,
+                run_tmp,
+                profile: Profile::Actor,
+                law: &law,
+                argv: &["true".into()],
+                exec_cfg: &cfg,
+                timeout_secs: None,
+            },
+            None,
+        );
+        if !matches!(
+            res,
+            Err(LenrekError::Io(ref m))
+                if m.contains("cross-mount refused") || m.contains("cross-device")
+        ) {
+            eprintln!("expected Errno::XDEV rejection for `{rel}`, got {res:?}");
+            return ExitCode::from(1);
+        }
+    }
+    if w_prime.join("xdev_mp").exists() {
+        eprintln!("xdev_mp stub must not be created in w_prime on XDEV error");
+        return ExitCode::from(1);
+    }
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
     match args.get(1).map(String::as_str) {
@@ -1759,6 +3037,7 @@ fn main() -> ExitCode {
             std::thread::sleep(Duration::from_secs(5));
             ExitCode::from(0)
         }
+        Some("--test-ro-live-xdev") => run_ro_live_xdev_check(&args[2..]),
         _ => run_harness(&args[1..]),
     }
 }

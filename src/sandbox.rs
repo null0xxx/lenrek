@@ -19,8 +19,8 @@ use rustix::fs::{
 use rustix::io::{Errno, FdFlags, fcntl_setfd};
 use rustix::mount::{MountFlags, MountPropagationFlags, mount_bind, mount_change, mount_remount};
 use rustix::process::{
-    Pid, PidfdFlags, Signal, getegid, geteuid, getgid, getppid, getuid, pidfd_open,
-    set_parent_process_death_signal, setsid,
+    Pid, PidfdFlags, Signal, getegid, geteuid, getgid, getppid, getuid, kill_process_group,
+    pidfd_open, set_parent_process_death_signal, setsid,
 };
 use rustix::thread::{UnshareFlags, set_no_new_privs};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -603,6 +603,7 @@ fn open_allowlist_with_home(
     read_allow: &[String],
     read_kind: &str,
     rw_allow: &[String],
+    rw_kind: &str,
     home: Option<&OsStr>,
 ) -> Result<OpenedAllowlist> {
     let canon_w_live = fs::canonicalize(w_live)?;
@@ -631,14 +632,7 @@ fn open_allowlist_with_home(
         read_kind,
         home,
     )?;
-    let rw = open_allow_entries(
-        &root_fd,
-        &canon_w_live,
-        w_live_id,
-        rw_allow,
-        "rw_allow",
-        home,
-    )?;
+    let rw = open_allow_entries(&root_fd, &canon_w_live, w_live_id, rw_allow, rw_kind, home)?;
     Ok(OpenedAllowlist { read, rw })
 }
 
@@ -647,9 +641,17 @@ fn open_allowlist_labeled(
     read_allow: &[String],
     read_kind: &str,
     rw_allow: &[String],
+    rw_kind: &str,
 ) -> Result<OpenedAllowlist> {
     let home = std::env::var_os("HOME");
-    open_allowlist_with_home(w_live, read_allow, read_kind, rw_allow, home.as_deref())
+    open_allowlist_with_home(
+        w_live,
+        read_allow,
+        read_kind,
+        rw_allow,
+        rw_kind,
+        home.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -659,10 +661,10 @@ fn open_probe_allowlist_with_home(
     rw_allow: &[String],
     home: Option<&OsStr>,
 ) -> Result<OpenedAllowlist> {
-    open_allowlist_with_home(w_live, read_allow, "read_allow", rw_allow, home)
+    open_allowlist_with_home(w_live, read_allow, "read_allow", rw_allow, "rw_allow", home)
 }
 
-// Strictly for hardcoded OS runtime `sys_ro` paths (which legitimately traverse distro symlinks).
+// Strictly for hardcoded OS runtime `sys_ro` / `NET_DNS_RO` paths (which legitimately traverse distro symlinks).
 // User `read_allow` / `rw_allow` MUST NEVER be passed here.
 fn add_landlock_opt(
     rs: RulesetCreated,
@@ -685,12 +687,26 @@ fn add_landlock_opt(
     Ok(rs)
 }
 
+const NET_DNS_RO: &[&str] = &[
+    "/etc/hosts",
+    "/etc/resolv.conf",
+    "/etc/host.conf",
+    "/etc/gai.conf",
+    "/etc/services",
+    "/etc/protocols",
+    "/run/systemd/resolve",
+    "/run/NetworkManager/resolv.conf",
+    "/run/resolvconf",
+];
+
 fn apply_landlock(
     w_live: &Path,
     run_tmp: &Path,
     read_allow: &[String],
     read_kind: &str,
     rw_allow: &[String],
+    rw_kind: &str,
+    allow_network_dns: bool,
 ) -> std::io::Result<()> {
     let abi = ABI::V3;
     let ro_dir = AccessFs::from_read(abi);
@@ -729,7 +745,12 @@ fn apply_landlock(
     for p in sys_ro {
         rs = add_landlock_opt(rs, Path::new(p), ro_dir, ro_file)?;
     }
-    let allow = open_allowlist_labeled(w_live, read_allow, read_kind, rw_allow)
+    if allow_network_dns {
+        for p in NET_DNS_RO {
+            rs = add_landlock_opt(rs, Path::new(p), ro_dir, ro_file)?;
+        }
+    }
+    let allow = open_allowlist_labeled(w_live, read_allow, read_kind, rw_allow, rw_kind)
         .map_err(|e| std::io::Error::other(e.to_string()))?;
     for entry in allow.read {
         let acc = if entry.is_dir { ro_dir } else { ro_file };
@@ -780,7 +801,10 @@ struct ExecArgs<'a> {
     read_allow: Vec<String>,
     rw_allow: Vec<String>,
     ro_bind: Vec<String>,
+    ro_live: Vec<String>,
     actor_read_allow: Vec<String>,
+    actor_rw_allow: Vec<String>,
+    actor_allow_network: bool,
     prog: &'a String,
     argv: &'a [String],
 }
@@ -790,8 +814,10 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
         (None, None, None, None, 120u64, None);
     let mut init_arg = "__exec-init".to_string();
     let mut alive_fd = None;
-    let (mut status_stdin, mut read_allow, mut rw_allow, mut ro_bind, mut actor_read_allow, mut i) =
-        (false, Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0);
+    let (mut status_stdin, mut read_allow, mut rw_allow, mut ro_bind, mut ro_live) =
+        (false, Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut actor_read_allow, mut actor_rw_allow, mut actor_allow_network, mut i) =
+        (Vec::new(), Vec::new(), false, 0);
     while i < args.len() {
         match args[i].as_str() {
             "--profile" => {
@@ -847,9 +873,20 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
                 i += 1;
                 ro_bind.push(args.get(i)?.clone());
             }
+            "--ro-live" => {
+                i += 1;
+                ro_live.push(args.get(i)?.clone());
+            }
             "--actor-read" => {
                 i += 1;
                 actor_read_allow.push(args.get(i)?.clone());
+            }
+            "--actor-rw" => {
+                i += 1;
+                actor_rw_allow.push(args.get(i)?.clone());
+            }
+            "--actor-net" => {
+                actor_allow_network = true;
             }
             "--" => {
                 i += 1;
@@ -863,9 +900,16 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
     if prof != Profile::Probe && (!read_allow.is_empty() || !rw_allow.is_empty()) {
         return None;
     }
-    if prof != Profile::Actor && (!ro_bind.is_empty() || !actor_read_allow.is_empty()) {
+    if prof != Profile::Actor
+        && (!actor_read_allow.is_empty() || !actor_rw_allow.is_empty() || actor_allow_network)
+    {
         return None;
     }
+    if prof == Profile::Probe && (!ro_bind.is_empty() || !ro_live.is_empty()) {
+        return None;
+    }
+    let ro_bind = deduplicate_rel_paths(&ro_bind).ok()?;
+    let ro_live = validate_ro_live_paths(&ro_live, &ro_bind).ok()?;
     Some(ExecArgs {
         prof,
         w_live: w_live?,
@@ -879,7 +923,10 @@ fn parse_exec_args(args: &[String]) -> Option<ExecArgs<'_>> {
         read_allow,
         rw_allow,
         ro_bind,
+        ro_live,
         actor_read_allow,
+        actor_rw_allow,
+        actor_allow_network,
         prog: args.get(i)?,
         argv: &args[i + 1..],
     })
@@ -954,10 +1001,32 @@ fn collect_ro_bind_paths(law: &LawConfig) -> Result<Vec<String>> {
     deduplicate_rel_paths(&raw)
 }
 
+fn validate_ro_live_paths(ro_live: &[String], protected: &[String]) -> Result<Vec<String>> {
+    if ro_live.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dedup = deduplicate_rel_paths(ro_live)?;
+    for rel in &dedup {
+        if matches_prefix(rel, STORE_DIR) || matches_prefix(rel, CONFIG_FILE) {
+            return Err(LenrekError::Invalid(format!(
+                "invalid ro_bind_from_live `{rel}`: cannot mount `{STORE_DIR}` or `{CONFIG_FILE}`"
+            )));
+        }
+        for prot in protected {
+            if matches_prefix(rel, prot) || matches_prefix(prot, rel) {
+                return Err(LenrekError::Invalid(format!(
+                    "invalid ro_bind_from_live `{rel}`: overlaps protected path `{prot}`"
+                )));
+            }
+        }
+    }
+    Ok(dedup)
+}
+
 fn resolve_mount_base<'a>(
     path: &'a str,
     w_live_fd: &'a OwnedFd,
-    mounted: &'a BTreeMap<&'a str, OwnedFd>,
+    mounted: &'a BTreeMap<String, OwnedFd>,
 ) -> (&'a OwnedFd, &'a str) {
     for (idx, byte) in path.bytes().enumerate().rev() {
         if byte == b'/' {
@@ -970,16 +1039,43 @@ fn resolve_mount_base<'a>(
     (w_live_fd, path)
 }
 
-fn map_ro_bind_open_err(e: Errno, full_rel: &str) -> std::io::Error {
+fn map_ro_open_err(e: Errno, kind: &str, full_rel: &str) -> std::io::Error {
     match e {
-        Errno::LOOP => {
-            std::io::Error::other(format!("symlink refused in protected ro-bind `{full_rel}`"))
-        }
-        Errno::XDEV => std::io::Error::other(format!(
-            "cross-mount refused in protected ro-bind `{full_rel}`"
-        )),
-        other => std::io::Error::other(format!("open protected ro-bind `{full_rel}`: {other}")),
+        Errno::LOOP => std::io::Error::other(format!("symlink refused in {kind} `{full_rel}`")),
+        Errno::XDEV => std::io::Error::other(format!("cross-mount refused in {kind} `{full_rel}`")),
+        other => std::io::Error::other(format!("open {kind} `{full_rel}`: {other}")),
     }
+}
+
+fn mount_bind_verified(
+    src_fd: &OwnedFd,
+    dst_fd: &OwnedFd,
+    base_fd: &OwnedFd,
+    sub_rel: &str,
+    expected_id: (u64, u64),
+    kind: &str,
+    full_rel: &str,
+) -> std::io::Result<OwnedFd> {
+    // Bind the exact verified dentry via `/proc/self/fd`, then re-open the newly stacked
+    // mountpoint under `BENEATH | NO_SYMLINKS` and confirm `(st_dev, st_ino)` matches.
+    let src_proc = format!("/proc/self/fd/{}", src_fd.as_raw_fd());
+    let dst_proc = format!("/proc/self/fd/{}", dst_fd.as_raw_fd());
+    mount_bind(&src_proc, &dst_proc).map_err(std::io::Error::from)?;
+    let mp_fd = openat2(
+        base_fd,
+        sub_rel,
+        OFlags::PATH | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+    )
+    .map_err(|e| map_ro_open_err(e, kind, full_rel))?;
+    let mp_st = fstat(&mp_fd).map_err(std::io::Error::from)?;
+    if (mp_st.st_dev, mp_st.st_ino) != expected_id {
+        return Err(std::io::Error::other(format!(
+            "mount identity mismatch on {kind} `{full_rel}`"
+        )));
+    }
+    Ok(mp_fd)
 }
 
 fn self_bind_verified_entry(
@@ -998,7 +1094,7 @@ fn self_bind_verified_entry(
     ) {
         Ok(fd) => fd,
         Err(Errno::NOENT | Errno::NOTDIR) => return Ok(None),
-        Err(e) => return Err(map_ro_bind_open_err(e, full_rel)),
+        Err(e) => return Err(map_ro_open_err(e, "protected ro-bind", full_rel)),
     };
     let st = fstat(&fd).map_err(std::io::Error::from)?;
     let ft = FileType::from_raw_mode(st.st_mode as _);
@@ -1016,41 +1112,51 @@ fn self_bind_verified_entry(
         return Ok(None);
     }
 
-    // Bind the exact verified dentry via `/proc/self/fd`, then re-open the newly stacked
-    // mountpoint under `BENEATH | NO_SYMLINKS` and confirm `(st_dev, st_ino)` matches.
-    let fd_proc = format!("/proc/self/fd/{}", fd.as_raw_fd());
-    mount_bind(&fd_proc, &fd_proc).map_err(std::io::Error::from)?;
-    let mp_fd = openat2(
+    let mp_fd = mount_bind_verified(
+        &fd,
+        &fd,
         base_fd,
         sub_rel,
-        OFlags::PATH | OFlags::CLOEXEC,
-        Mode::empty(),
-        ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-    )
-    .map_err(|e| map_ro_bind_open_err(e, full_rel))?;
-    let mp_st = fstat(&mp_fd).map_err(std::io::Error::from)?;
-    if (mp_st.st_dev, mp_st.st_ino) != (st.st_dev, st.st_ino) {
-        return Err(std::io::Error::other(format!(
-            "mount identity mismatch on protected ro-bind `{full_rel}`"
-        )));
-    }
-    drop(fd);
+        (st.st_dev, st.st_ino),
+        "protected ro-bind",
+        full_rel,
+    )?;
     Ok(Some(mp_fd))
 }
 
-fn apply_ro_bind_mounts(w_live: &Path, raw_paths: &[String]) -> std::io::Result<()> {
-    let rels = deduplicate_rel_paths(raw_paths)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-    if rels.is_empty() {
-        return Ok(());
-    }
-    let w_live_fd = open(
-        w_live,
+fn remount_fd_readonly(mp_fd: &OwnedFd) -> std::io::Result<()> {
+    let mp_proc = format!("/proc/self/fd/{}", mp_fd.as_raw_fd());
+    let vfs = statvfs(&mp_proc).map_err(std::io::Error::from)?;
+    let inherited = statvfs_to_mount_flags(vfs.f_flag);
+    mount_remount(
+        &mp_proc,
+        inherited | MountFlags::BIND | MountFlags::RDONLY,
+        "",
+    )
+    .map_err(std::io::Error::from)
+}
+
+fn open_dir_path_stat(dir: &Path) -> std::io::Result<(OwnedFd, rustix::fs::Stat)> {
+    let fd = open(
+        dir,
         OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
     .map_err(std::io::Error::from)?;
-    let w_live_st = fstat(&w_live_fd).map_err(std::io::Error::from)?;
+    let st = fstat(&fd).map_err(std::io::Error::from)?;
+    Ok((fd, st))
+}
+
+fn apply_ro_bind_mounts(
+    w_live: &Path,
+    raw_paths: &[String],
+) -> std::io::Result<BTreeMap<String, OwnedFd>> {
+    let rels = deduplicate_rel_paths(raw_paths)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    if rels.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let (w_live_fd, w_live_st) = open_dir_path_stat(w_live)?;
 
     // Collect existing unprotected intermediate ancestors shallowest-first so setting
     // `d_mountpoint` on every ancestor blocks `mv`/`rmdir` rename-bypass attacks while keeping
@@ -1069,13 +1175,13 @@ fn apply_ro_bind_mounts(w_live: &Path, raw_paths: &[String]) -> std::io::Result<
         }
     }
 
-    let mut mounted_ancestors: BTreeMap<&str, OwnedFd> = BTreeMap::new();
+    let mut mounted_ancestors: BTreeMap<String, OwnedFd> = BTreeMap::new();
     for (_, anc) in ancestors {
         let (base_fd, sub_rel) = resolve_mount_base(anc, &w_live_fd, &mounted_ancestors);
         if let Some(mp_fd) =
             self_bind_verified_entry(base_fd, sub_rel, w_live_st.st_dev, anc, true)?
         {
-            mounted_ancestors.insert(anc, mp_fd);
+            mounted_ancestors.insert(anc.to_string(), mp_fd);
         }
     }
 
@@ -1085,15 +1191,275 @@ fn apply_ro_bind_mounts(w_live: &Path, raw_paths: &[String]) -> std::io::Result<
         else {
             continue;
         };
-        let mp_proc = format!("/proc/self/fd/{}", mp_fd.as_raw_fd());
-        let vfs = statvfs(&mp_proc).map_err(std::io::Error::from)?;
-        let inherited = statvfs_to_mount_flags(vfs.f_flag);
-        mount_remount(
-            &mp_proc,
-            inherited | MountFlags::BIND | MountFlags::RDONLY,
-            "",
+        remount_fd_readonly(&mp_fd)?;
+    }
+    Ok(mounted_ancestors)
+}
+
+struct PreparedRoLive {
+    rel: String,
+    src_fd: OwnedFd,
+    src_st: rustix::fs::Stat,
+    is_dir: bool,
+}
+
+fn matches_entry_type(ft: FileType, is_dir: bool) -> bool {
+    if is_dir {
+        ft == FileType::Directory
+    } else {
+        ft == FileType::RegularFile
+    }
+}
+
+fn ensure_w_prime_parent_dir(
+    w_prime_fd: &OwnedFd,
+    w_prime_dev: u64,
+    parent_rel: &str,
+    rel: &str,
+) -> std::io::Result<Option<OwnedFd>> {
+    if parent_rel.is_empty() {
+        return Ok(None);
+    }
+    let mut cur_owner: Option<OwnedFd> = None;
+    for seg in parent_rel.split('/') {
+        let parent = cur_owner.as_ref().unwrap_or(w_prime_fd);
+        let open_seg = || {
+            openat2(
+                parent,
+                seg,
+                OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+        };
+        let next = match open_seg() {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match mkdirat(parent, seg, Mode::from_bits_truncate(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => {
+                        return Err(std::io::Error::other(format!(
+                            "create parent dir `{seg}` for ro_bind_from_live `{rel}`: {e}"
+                        )));
+                    }
+                }
+                open_seg().map_err(|e| map_ro_open_err(e, "w_prime ro_bind_from_live", rel))?
+            }
+            Err(e) => return Err(map_ro_open_err(e, "w_prime ro_bind_from_live", rel)),
+        };
+        let st = fstat(&next).map_err(std::io::Error::from)?;
+        if FileType::from_raw_mode(st.st_mode as _) != FileType::Directory {
+            return Err(std::io::Error::other(format!(
+                "non-directory parent `{seg}` in w_prime for ro_bind_from_live `{rel}`"
+            )));
+        }
+        if st.st_dev != w_prime_dev {
+            return Err(std::io::Error::other(format!(
+                "cross-device parent `{seg}` in w_prime for ro_bind_from_live `{rel}`"
+            )));
+        }
+        cur_owner = Some(next);
+    }
+    Ok(cur_owner)
+}
+
+fn ensure_w_prime_leaf_stub(
+    parent_fd: &OwnedFd,
+    w_prime_dev: u64,
+    leaf: &str,
+    rel: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    match statat(parent_fd, leaf, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(leaf_st) => {
+            let ft = FileType::from_raw_mode(leaf_st.st_mode as _);
+            if ft == FileType::Symlink {
+                return Err(std::io::Error::other(format!(
+                    "symlink refused in w_prime ro_bind_from_live `{rel}`"
+                )));
+            }
+            if leaf_st.st_dev != w_prime_dev {
+                return Err(std::io::Error::other(format!(
+                    "cross-device w_prime ro_bind_from_live `{rel}`"
+                )));
+            }
+            if !matches_entry_type(ft, is_dir) {
+                return Err(std::io::Error::other(format!(
+                    "type mismatch in w_prime for ro_bind_from_live `{rel}`"
+                )));
+            }
+        }
+        Err(Errno::NOENT) => {
+            if is_dir {
+                mkdirat(parent_fd, leaf, Mode::from_bits_truncate(0o700)).map_err(|e| {
+                    std::io::Error::other(format!(
+                        "create dir stub for ro_bind_from_live `{rel}`: {e}"
+                    ))
+                })?;
+            } else {
+                let stub = openat(
+                    parent_fd,
+                    leaf,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    Mode::from_bits_truncate(0o600),
+                )
+                .map_err(|e| {
+                    std::io::Error::other(format!(
+                        "create file stub for ro_bind_from_live `{rel}`: {e}"
+                    ))
+                })?;
+                drop(stub);
+            }
+            let verify_fd = openat2(
+                parent_fd,
+                leaf,
+                OFlags::PATH | OFlags::CLOEXEC,
+                Mode::empty(),
+                ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+            )
+            .map_err(|e| map_ro_open_err(e, "w_prime ro_bind_from_live", rel))?;
+            let vst = fstat(&verify_fd).map_err(std::io::Error::from)?;
+            let vft = FileType::from_raw_mode(vst.st_mode as _);
+            if vst.st_dev != w_prime_dev || !matches_entry_type(vft, is_dir) {
+                return Err(std::io::Error::other(format!(
+                    "invalid stub in w_prime for ro_bind_from_live `{rel}`"
+                )));
+            }
+        }
+        Err(e) => {
+            return Err(std::io::Error::other(format!(
+                "stat w_prime ro_bind_from_live `{rel}`: {e}"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn ensure_w_prime_stub(
+    w_prime_fd: &OwnedFd,
+    w_prime_dev: u64,
+    rel: &str,
+    is_dir: bool,
+) -> std::io::Result<()> {
+    let (parent_owner, leaf) = match rel.rsplit_once('/') {
+        Some((parent_rel, leaf)) => (
+            ensure_w_prime_parent_dir(w_prime_fd, w_prime_dev, parent_rel, rel)?,
+            leaf,
+        ),
+        None => (None, rel),
+    };
+    let parent_fd = parent_owner.as_ref().unwrap_or(w_prime_fd);
+    ensure_w_prime_leaf_stub(parent_fd, w_prime_dev, leaf, rel, is_dir)
+}
+
+fn prepare_ro_live_entries(
+    w_live: &Path,
+    w_prime: &Path,
+    ro_live: &[String],
+) -> std::io::Result<Vec<PreparedRoLive>> {
+    if ro_live.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (live_root_fd, live_st) = open_dir_path_stat(w_live)?;
+
+    let mut prepared = Vec::new();
+    for rel in ro_live {
+        let src_fd = match openat2(
+            &live_root_fd,
+            rel.as_str(),
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT | Errno::NOTDIR) => continue,
+            Err(e) => return Err(map_ro_open_err(e, "ro_bind_from_live", rel)),
+        };
+        let src_st = fstat(&src_fd).map_err(std::io::Error::from)?;
+        if src_st.st_dev != live_st.st_dev {
+            return Err(std::io::Error::other(format!(
+                "cross-device ro_bind_from_live `{rel}`"
+            )));
+        }
+        let is_dir = match FileType::from_raw_mode(src_st.st_mode as _) {
+            FileType::Directory => true,
+            FileType::RegularFile => false,
+            FileType::Symlink => {
+                return Err(std::io::Error::other(format!(
+                    "symlink refused in ro_bind_from_live `{rel}`"
+                )));
+            }
+            _ => {
+                return Err(std::io::Error::other(format!(
+                    "unsupported file type in ro_bind_from_live `{rel}`"
+                )));
+            }
+        };
+        prepared.push(PreparedRoLive {
+            rel: rel.clone(),
+            src_fd,
+            src_st,
+            is_dir,
+        });
+    }
+    drop(live_root_fd);
+
+    if !prepared.is_empty() {
+        let (w_prime_fd, w_prime_st) = open_dir_path_stat(w_prime)?;
+        for entry in &prepared {
+            ensure_w_prime_stub(&w_prime_fd, w_prime_st.st_dev, &entry.rel, entry.is_dir)?;
+        }
+    }
+    Ok(prepared)
+}
+
+fn apply_ro_live_mounts(
+    w_live: &Path,
+    prepared: Vec<PreparedRoLive>,
+    mounted_ancestors: &BTreeMap<String, OwnedFd>,
+) -> std::io::Result<()> {
+    if prepared.is_empty() {
+        return Ok(());
+    }
+    let (eclipsed_w_live_fd, eclipsed_st) = open_dir_path_stat(w_live)?;
+
+    for entry in prepared {
+        let (base_fd, sub_rel) =
+            resolve_mount_base(&entry.rel, &eclipsed_w_live_fd, mounted_ancestors);
+        let dst_fd = openat2(
+            base_fd,
+            sub_rel,
+            OFlags::PATH | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_XDEV,
         )
-        .map_err(std::io::Error::from)?;
+        .map_err(|e| map_ro_open_err(e, "eclipsed ro_bind_from_live", &entry.rel))?;
+        let dst_st = fstat(&dst_fd).map_err(std::io::Error::from)?;
+        let dst_ft = FileType::from_raw_mode(dst_st.st_mode as _);
+        if dst_ft == FileType::Symlink
+            || dst_st.st_dev != eclipsed_st.st_dev
+            || !matches_entry_type(dst_ft, entry.is_dir)
+        {
+            return Err(std::io::Error::other(format!(
+                "invalid eclipsed mountpoint for ro_bind_from_live `{}`",
+                entry.rel
+            )));
+        }
+
+        let mp_fd = mount_bind_verified(
+            &entry.src_fd,
+            &dst_fd,
+            base_fd,
+            sub_rel,
+            (entry.src_st.st_dev, entry.src_st.st_ino),
+            "ro_bind_from_live",
+            &entry.rel,
+        )?;
+        remount_fd_readonly(&mp_fd)?;
     }
     Ok(())
 }
@@ -1241,6 +1607,38 @@ fn relay_init_status(
     }
 }
 
+fn write_self_id_maps(uid: u32, gid: u32) -> std::io::Result<()> {
+    fs::write("/proc/self/setgroups", "deny")?;
+    fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
+    fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
+    Ok(())
+}
+
+fn arm_pdeathsig_and_check_ppid(expected_ppid: Option<u32>) -> std::io::Result<()> {
+    set_parent_process_death_signal(Some(Signal::KILL))?;
+    if let Some(expected) = expected_ppid
+        && getppid().map(|p| p.as_raw_nonzero().get() as u32) != Some(expected)
+    {
+        return Err(std::io::Error::other("parent exited before sandbox setup"));
+    }
+    Ok(())
+}
+
+fn drop_root_mountns_cap_if_needed(expected_ppid: Option<u32>) -> std::io::Result<()> {
+    if getuid().is_root() || geteuid().is_root() {
+        // The child mountns was created while `euid == 0`, so the process retains `CAP_SYS_ADMIN`
+        // over it across `execve`. Enter a nested userns without `CLONE_NEWNS` before NNP/Landlock
+        // so `umount2`/`MS_REMOUNT` fail with `EPERM` even as `uid == 0`.
+        let euid = geteuid().as_raw();
+        let egid = getegid().as_raw();
+        #[allow(deprecated)]
+        rustix::thread::unshare(UnshareFlags::NEWUSER)?;
+        write_self_id_maps(euid, egid)?;
+        arm_pdeathsig_and_check_ppid(expected_ppid)?;
+    }
+    Ok(())
+}
+
 pub fn exec_child(args: &[String]) -> i32 {
     let Some(ea) = parse_exec_args(args) else {
         eprintln!("__exec: missing or invalid arguments");
@@ -1263,12 +1661,7 @@ pub fn exec_child(args: &[String]) -> i32 {
     };
 
     let setup_and_spawn = |status_w: &mut Option<OwnedFd>| -> std::io::Result<SpawnedPid1> {
-        set_parent_process_death_signal(Some(Signal::KILL))?;
-        if let Some(expected) = ea.ppid
-            && getppid().map(|p| p.as_raw_nonzero().get() as u32) != Some(expected)
-        {
-            return Err(std::io::Error::other("parent exited before sandbox setup"));
-        }
+        arm_pdeathsig_and_check_ppid(ea.ppid)?;
         let w_live = fs::canonicalize(&ea.w_live)?;
         let w_prime = fs::canonicalize(&w_prime)?;
         let run_tmp = fs::canonicalize(&ea.run_tmp)?;
@@ -1277,24 +1670,38 @@ pub fn exec_child(args: &[String]) -> i32 {
         let (uid, gid) = (getuid().as_raw(), getgid().as_raw());
         let mut flags = UnshareFlags::NEWUSER | UnshareFlags::NEWNS;
         if ea.prof != Profile::ActorHost {
-            flags |= UnshareFlags::NEWNET | UnshareFlags::NEWPID | UnshareFlags::NEWIPC;
+            flags |= UnshareFlags::NEWPID | UnshareFlags::NEWIPC;
+            if !(ea.prof == Profile::Actor && ea.actor_allow_network) {
+                flags |= UnshareFlags::NEWNET;
+            }
         }
         #[allow(deprecated)]
         rustix::thread::unshare(flags)?;
-        fs::write("/proc/self/setgroups", "deny")?;
-        fs::write("/proc/self/uid_map", format!("{uid} {uid} 1\n"))?;
-        fs::write("/proc/self/gid_map", format!("{gid} {gid} 1\n"))?;
+        write_self_id_maps(uid, gid)?;
         mount_change(
             "/",
             MountPropagationFlags::REC | MountPropagationFlags::PRIVATE,
         )?;
+        let prepared_ro_live = if ea.prof != Profile::Probe && !ea.ro_live.is_empty() {
+            prepare_ro_live_entries(&w_live, &w_prime, &ea.ro_live)?
+        } else {
+            Vec::new()
+        };
         mount_bind(&w_prime, &w_live)?;
-        if ea.prof == Profile::Actor && !ea.ro_bind.is_empty() {
-            apply_ro_bind_mounts(&w_live, &ea.ro_bind)?;
+        let mounted_ancestors = if ea.prof != Profile::Probe && !ea.ro_bind.is_empty() {
+            apply_ro_bind_mounts(&w_live, &ea.ro_bind)?
+        } else {
+            BTreeMap::new()
+        };
+        if !prepared_ro_live.is_empty() {
+            apply_ro_live_mounts(&w_live, prepared_ro_live, &mounted_ancestors)?;
         }
+        drop(mounted_ancestors);
         std::env::set_current_dir(&w_live)?;
 
         if ea.prof == Profile::ActorHost {
+            setsid()?;
+            drop_root_mountns_cap_if_needed(ea.ppid)?;
             set_no_new_privs(true)?;
             let mut cmd = Command::new(ea.prog);
             cmd.args(ea.argv)
@@ -1325,8 +1732,16 @@ pub fn exec_child(args: &[String]) -> i32 {
         for rw in &ea.rw_allow {
             cmd.arg("--rw").arg(rw);
         }
-        for arp in &ea.actor_read_allow {
-            cmd.arg("--actor-read").arg(arp);
+        if ea.prof == Profile::Actor {
+            for arp in &ea.actor_read_allow {
+                cmd.arg("--actor-read").arg(arp);
+            }
+            for arw in &ea.actor_rw_allow {
+                cmd.arg("--actor-rw").arg(arw);
+            }
+            if ea.actor_allow_network {
+                cmd.arg("--actor-net");
+            }
         }
 
         let (sock_parent, alive_r_guard, alive_w) = if status_w.is_some() {
@@ -1402,7 +1817,7 @@ pub fn exec_init(args: &[String]) -> i32 {
     };
 
     let setup = |status_ref: Option<&OwnedFd>| -> std::io::Result<()> {
-        set_parent_process_death_signal(Some(Signal::KILL))?;
+        arm_pdeathsig_and_check_ppid(None)?;
         let alive_owned = if let Some(raw_fd) = ea.alive_fd {
             // `#![forbid(unsafe_code)]` forbids `FromRawFd::from_raw_fd`; inspect via `/proc/self/fd`.
             let proc_fd = format!("/proc/self/fd/{raw_fd}");
@@ -1424,18 +1839,8 @@ pub fn exec_init(args: &[String]) -> i32 {
         }
         // New session/pgid inside the PID namespace detaches inherited host PGID so kill(0) cannot signal host processes.
         setsid()?;
-        if ea.prof != Profile::ActorHost && (getuid().is_root() || geteuid().is_root()) {
-            // `exec_child` created the child mountns while `euid == 0`, so `exec_init` retains
-            // `CAP_SYS_ADMIN` over it across `execve`. Enter a nested userns without `CLONE_NEWNS`
-            // before NNP/Landlock so `umount2`/`MS_REMOUNT` fail with `EPERM` even as `uid == 0`.
-            let euid = geteuid().as_raw();
-            let egid = getegid().as_raw();
-            #[allow(deprecated)]
-            rustix::thread::unshare(UnshareFlags::NEWUSER)?;
-            fs::write("/proc/self/setgroups", "deny")?;
-            fs::write("/proc/self/uid_map", format!("{euid} {euid} 1\n"))?;
-            fs::write("/proc/self/gid_map", format!("{egid} {egid} 1\n"))?;
-            set_parent_process_death_signal(Some(Signal::KILL))?;
+        if ea.prof != Profile::ActorHost {
+            drop_root_mountns_cap_if_needed(None)?;
             if let Some(ref fd) = alive_owned {
                 check_fd_alive(fd, "alive-fd", true)?;
             }
@@ -1446,16 +1851,32 @@ pub fn exec_init(args: &[String]) -> i32 {
         drop(alive_owned);
         set_no_new_privs(true)?;
         if ea.prof != Profile::ActorHost {
-            let (ro, read_kind, rw) = match ea.prof {
+            let (ro, read_kind, rw, rw_kind, allow_network_dns) = match ea.prof {
                 Profile::Probe => (
                     ea.read_allow.as_slice(),
                     "read_allow",
                     ea.rw_allow.as_slice(),
+                    "rw_allow",
+                    false,
                 ),
-                Profile::Actor => (ea.actor_read_allow.as_slice(), "actor_read_allow", &[][..]),
-                Profile::ActorHost => (&[][..], "read_allow", &[][..]),
+                Profile::Actor => (
+                    ea.actor_read_allow.as_slice(),
+                    "actor_read_allow",
+                    ea.actor_rw_allow.as_slice(),
+                    "actor_rw_allow",
+                    ea.actor_allow_network,
+                ),
+                Profile::ActorHost => (&[][..], "read_allow", &[][..], "rw_allow", false),
             };
-            apply_landlock(&ea.w_live, &ea.run_tmp, ro, read_kind, rw)?;
+            apply_landlock(
+                &ea.w_live,
+                &ea.run_tmp,
+                ro,
+                read_kind,
+                rw,
+                rw_kind,
+                allow_network_dns,
+            )?;
         }
         Ok(())
     };
@@ -1495,6 +1916,18 @@ pub struct SandboxExecConfig {
     pub init_arg: String,
     pub ro_bind_protected: bool,
     pub actor_read_allow: Vec<PathBuf>,
+    /// Allow host network namespace on `Profile::Actor` (omits ONLY `CLONE_NEWNET`;
+    /// retains `NEWPID`, `NEWIPC`, Landlock ABI V3 `FullyEnforced`, and adds OS DNS runtime paths RO).
+    /// Forbidden (`Err(LenrekError::Invalid)`) on `Profile::Probe` and `Profile::ActorHost`.
+    pub actor_allow_network: bool,
+    /// Host RW allowlist strictly for `Profile::Actor` (validated with `open_allow_entries`,
+    /// labeled `"actor_rw_allow"`, outside `w_live`, no symlinks, no bare `~` or `/`).
+    /// Forbidden on `Profile::Probe` and `Profile::ActorHost`.
+    pub actor_rw_allow: Vec<PathBuf>,
+    /// Workspace-relative paths (e.g. `.git`, `.venv`, `node_modules`) to bind-mount READ-ONLY
+    /// from live `w_live` onto `w_prime` inside `CLONE_NEWNS` (never mutating live `w_live`).
+    /// Permitted on `Profile::Actor` and `Profile::ActorHost`; forbidden on `Profile::Probe`.
+    pub ro_bind_from_live: Vec<String>,
 }
 
 impl Default for SandboxExecConfig {
@@ -1504,6 +1937,9 @@ impl Default for SandboxExecConfig {
             init_arg: "__exec-init".to_string(),
             ro_bind_protected: false,
             actor_read_allow: Vec::new(),
+            actor_allow_network: false,
+            actor_rw_allow: Vec::new(),
+            ro_bind_from_live: Vec::new(),
         }
     }
 }
@@ -1517,15 +1953,76 @@ fn validate_exec_arg(arg: &str, label: &str) -> Result<()> {
     Ok(())
 }
 
-fn actor_read_allow_strings(paths: &[PathBuf]) -> Result<Vec<String>> {
+fn allow_paths_to_strings(paths: &[PathBuf], label: &str) -> Result<Vec<String>> {
     paths
         .iter()
         .map(|p| {
             p.to_str()
                 .map(ToOwned::to_owned)
-                .ok_or_else(|| LenrekError::Invalid("non-UTF-8 path in actor_read_allow".into()))
+                .ok_or_else(|| LenrekError::Invalid(format!("non-UTF-8 path in {label}")))
         })
         .collect()
+}
+
+struct ValidatedSpecArgs {
+    ro_bind: Vec<String>,
+    ro_live: Vec<String>,
+    actor_read_allow: Vec<String>,
+    actor_rw_allow: Vec<String>,
+}
+
+fn validate_confined_spec(spec: &ConfinedSpec<'_>) -> Result<ValidatedSpecArgs> {
+    validate_exec_arg(&spec.exec_cfg.exec_arg, "exec_arg")?;
+    validate_exec_arg(&spec.exec_cfg.init_arg, "init_arg")?;
+    if spec.profile == Profile::Probe {
+        if spec.exec_cfg.ro_bind_protected
+            || !spec.exec_cfg.actor_read_allow.is_empty()
+            || spec.exec_cfg.actor_allow_network
+            || !spec.exec_cfg.actor_rw_allow.is_empty()
+            || !spec.exec_cfg.ro_bind_from_live.is_empty()
+        {
+            return Err(LenrekError::Invalid(
+                "actor-only SandboxExecConfig fields are forbidden on Profile::Probe".into(),
+            ));
+        }
+        return Ok(ValidatedSpecArgs {
+            ro_bind: Vec::new(),
+            ro_live: Vec::new(),
+            actor_read_allow: Vec::new(),
+            actor_rw_allow: Vec::new(),
+        });
+    }
+    if spec.profile == Profile::ActorHost
+        && (!spec.exec_cfg.actor_read_allow.is_empty()
+            || !spec.exec_cfg.actor_rw_allow.is_empty()
+            || spec.exec_cfg.actor_allow_network)
+    {
+        return Err(LenrekError::Invalid(
+            "actor_read_allow, actor_rw_allow, and actor_allow_network are forbidden on Profile::ActorHost"
+                .into(),
+        ));
+    }
+
+    let ro_bind = if spec.exec_cfg.ro_bind_protected {
+        collect_ro_bind_paths(spec.law)?
+    } else {
+        Vec::new()
+    };
+    let ro_live = validate_ro_live_paths(&spec.exec_cfg.ro_bind_from_live, &ro_bind)?;
+    let (actor_read_allow, actor_rw_allow) = if spec.profile == Profile::Actor {
+        (
+            allow_paths_to_strings(&spec.exec_cfg.actor_read_allow, "actor_read_allow")?,
+            allow_paths_to_strings(&spec.exec_cfg.actor_rw_allow, "actor_rw_allow")?,
+        )
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    Ok(ValidatedSpecArgs {
+        ro_bind,
+        ro_live,
+        actor_read_allow,
+        actor_rw_allow,
+    })
 }
 
 enum ConfinedIo<'a> {
@@ -1539,8 +2036,7 @@ enum ConfinedIo<'a> {
 }
 
 fn build_confined(spec: &ConfinedSpec<'_>, io_mode: ConfinedIo<'_>) -> Result<Command> {
-    validate_exec_arg(&spec.exec_cfg.exec_arg, "exec_arg")?;
-    validate_exec_arg(&spec.exec_cfg.init_arg, "init_arg")?;
+    let validated = validate_confined_spec(spec)?;
     let timeout_secs = spec.timeout_secs.unwrap_or(spec.law.timeout_secs).max(1);
 
     let mut cmd = Command::new("/proc/self/exe");
@@ -1566,14 +2062,23 @@ fn build_confined(spec: &ConfinedSpec<'_>, io_mode: ConfinedIo<'_>) -> Result<Co
         for rw in &spec.law.rw_allow {
             cmd.arg("--rw").arg(rw);
         }
-    } else if spec.profile == Profile::Actor {
-        if spec.exec_cfg.ro_bind_protected {
-            for rel in collect_ro_bind_paths(spec.law)? {
-                cmd.arg("--ro-bind").arg(rel);
-            }
+    } else {
+        for rel in &validated.ro_bind {
+            cmd.arg("--ro-bind").arg(rel);
         }
-        for arp in actor_read_allow_strings(&spec.exec_cfg.actor_read_allow)? {
-            cmd.arg("--actor-read").arg(arp);
+        for rel in &validated.ro_live {
+            cmd.arg("--ro-live").arg(rel);
+        }
+        if spec.profile == Profile::Actor {
+            for arp in &validated.actor_read_allow {
+                cmd.arg("--actor-read").arg(arp);
+            }
+            for arw in &validated.actor_rw_allow {
+                cmd.arg("--actor-rw").arg(arw);
+            }
+            if spec.exec_cfg.actor_allow_network {
+                cmd.arg("--actor-net");
+            }
         }
     }
     if !matches!(io_mode, ConfinedIo::Inherit) {
@@ -2001,12 +2506,14 @@ impl CapturePipes {
 
 fn drain_after_kill(pipes: &mut CapturePipes, profile: Profile) {
     let _ = pipes.drain_ready(ReadyPipes::ALL_PIPES);
-    if profile == Profile::ActorHost {
-        return;
-    }
-    // Wait briefly for CLONE_NEWPID teardown (`PR_SET_PDEATHSIG(SIGKILL)` -> `zap_pid_ns_processes`)
-    // to close all child pipe write-ends so descendants are gone before returning to caller.
-    let Some(grace_deadline) = Instant::now().checked_add(Duration::from_millis(500)) else {
+    // Wait briefly for process teardown (`CLONE_NEWPID` atomic zap or `ActorHost` process-group
+    // `SIGKILL`) to close child pipe write-ends so killed descendants exit before returning.
+    let grace = if profile == Profile::ActorHost {
+        Duration::from_millis(100)
+    } else {
+        Duration::from_millis(500)
+    };
+    let Some(grace_deadline) = Instant::now().checked_add(grace) else {
         return;
     };
     while pipes.any_open() {
@@ -2031,6 +2538,30 @@ fn drain_after_kill(pipes: &mut CapturePipes, profile: Profile) {
     }
 }
 
+fn kill_child_for_profile(child: &mut std::process::Child, profile: Profile) {
+    if profile == Profile::ActorHost {
+        // Ignore `ESRCH` if `setsid()` in `exec_child` has not executed yet.
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+    let _ = child.kill();
+    if profile == Profile::ActorHost {
+        // Second sweep closes the window where `exec_child` called `setsid()` between the
+        // first `kill_process_group` (`ESRCH`) and `child.kill()` before `child.wait()`.
+        let _ = kill_process_group(Pid::from_child(child), Signal::KILL);
+    }
+}
+
+fn kill_and_reap_if_running(
+    child: &mut std::process::Child,
+    child_status: Option<ExitStatus>,
+    profile: Profile,
+) {
+    if child_status.is_none() {
+        kill_child_for_profile(child, profile);
+        let _ = child.wait();
+    }
+}
+
 fn kill_and_drain(
     child: &mut std::process::Child,
     child_status: &mut Option<ExitStatus>,
@@ -2038,7 +2569,7 @@ fn kill_and_drain(
     profile: Profile,
 ) -> Result<()> {
     if child_status.is_none() {
-        let _ = child.kill();
+        kill_child_for_profile(child, profile);
         *child_status = Some(child.wait()?);
     }
     drain_after_kill(pipes, profile);
@@ -2094,6 +2625,7 @@ pub fn run_confined_captured(
     if spec.argv.is_empty() {
         return Err(LenrekError::Usage("missing command after `--`".into()));
     }
+    let validated = validate_confined_spec(spec)?;
     let w_live = fs::canonicalize(spec.ws_path)?;
     match spec.profile {
         Profile::Probe => {
@@ -2102,11 +2634,17 @@ pub fn run_confined_captured(
                 &spec.law.read_allow,
                 "read_allow",
                 &spec.law.rw_allow,
+                "rw_allow",
             )?;
         }
         Profile::Actor => {
-            let actor_ro = actor_read_allow_strings(&spec.exec_cfg.actor_read_allow)?;
-            let _ = open_allowlist_labeled(&w_live, &actor_ro, "actor_read_allow", &[])?;
+            let _ = open_allowlist_labeled(
+                &w_live,
+                &validated.actor_read_allow,
+                "actor_read_allow",
+                &validated.actor_rw_allow,
+                "actor_rw_allow",
+            )?;
         }
         Profile::ActorHost => {}
     }
@@ -2149,11 +2687,17 @@ pub fn run_confined_captured(
     let deadline = Instant::now().checked_add(Duration::from_secs(timeout_secs));
     let mut pipes = CapturePipes::new(status_r, stdout_r, stderr_r);
     let mut child_status: Option<ExitStatus> = None;
+    let mut actor_host_child_exited = false;
     let mut timed_out = false;
     let mut cancelled = false;
 
     while pipes.any_open() || child_status.is_none() {
-        if child_status.is_none()
+        // For `ActorHost`, keep the exited direct child unreaped while any pipe remains open so
+        // its PID/PGID stays pinned and `kill_child_for_profile` can SIGKILL same-PGID descendants
+        // on timeout, cancel, or poll error.
+        let can_reap = spec.profile != Profile::ActorHost || !pipes.any_open();
+        if can_reap
+            && child_status.is_none()
             && let Some(st) = child.try_wait()?
         {
             child_status = Some(st);
@@ -2173,6 +2717,7 @@ pub fn run_confined_captured(
         let mut tags = Vec::with_capacity(5);
         pipes.push_poll_fds(&mut pollfds, &mut tags);
         if child_status.is_none()
+            && !actor_host_child_exited
             && let Some(ref pfd) = pidfd
         {
             pollfds.push(PollFd::new(pfd, PollFlags::IN));
@@ -2184,7 +2729,9 @@ pub fn run_confined_captured(
         }
 
         let rem = deadline.map(|d| d.saturating_duration_since(Instant::now()));
-        let needs_poll_fallback = child_status.is_none() && pidfd.is_none() && !pipes.any_open();
+        let needs_poll_fallback = child_status.is_none()
+            && (pidfd.is_none() || actor_host_child_exited)
+            && !pipes.any_open();
         let poll_dur = match (rem, needs_poll_fallback) {
             (Some(r), true) => Some(r.min(Duration::from_millis(25))),
             (Some(r), false) => Some(r),
@@ -2196,10 +2743,7 @@ pub fn run_confined_captured(
             Ok(_) => {}
             Err(Errno::INTR) => continue,
             Err(e) => {
-                if child_status.is_none() {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                }
+                kill_and_reap_if_running(&mut child, child_status, spec.profile);
                 return Err(LenrekError::Io(format!("poll confined child: {e}")));
             }
         }
@@ -2212,9 +2756,16 @@ pub fn run_confined_captured(
             kill_and_drain(&mut child, &mut child_status, &mut pipes, spec.profile)?;
             break;
         }
-        pipes.drain_ready(ready)?;
+        if let Err(e) = pipes.drain_ready(ready) {
+            kill_and_reap_if_running(&mut child, child_status, spec.profile);
+            return Err(e);
+        }
         if ready.pidfd && child_status.is_none() {
-            child_status = child.try_wait()?;
+            if spec.profile == Profile::ActorHost && pipes.any_open() {
+                actor_host_child_exited = true;
+            } else {
+                child_status = child.try_wait()?;
+            }
         }
     }
 
@@ -2313,6 +2864,7 @@ fn run_probes_inner(
         &spec.law.read_allow,
         "read_allow",
         &spec.law.rw_allow,
+        "rw_allow",
     )?;
     let mut passed_set = BTreeSet::new();
     let mut outcomes = Vec::with_capacity(spec.invariant.len());
@@ -3017,6 +3569,9 @@ mod tests {
         assert_eq!(def.init_arg, "__exec-init");
         assert!(!def.ro_bind_protected);
         assert!(def.actor_read_allow.is_empty());
+        assert!(!def.actor_allow_network);
+        assert!(def.actor_rw_allow.is_empty());
+        assert!(def.ro_bind_from_live.is_empty());
 
         let law = LawConfig {
             timeout_secs: 45,
@@ -3036,6 +3591,9 @@ mod tests {
             init_arg: "--internal-init".into(),
             ro_bind_protected: true,
             actor_read_allow: vec![PathBuf::from("/opt/toolchain")],
+            actor_allow_network: true,
+            actor_rw_allow: vec![PathBuf::from("/opt/cache")],
+            ro_bind_from_live: vec![".git".into(), ".git/hooks".into(), "node_modules".into()],
         };
         let argv = vec!["echo".into(), "hi".into()];
         let actor_spec = ConfinedSpec {
@@ -3065,10 +3623,18 @@ mod tests {
             !args.windows(2).any(|w| w == ["--ro-bind", "tests/sub"]),
             "nested protected descendant should be covered by `tests`"
         );
+        assert!(args.windows(2).any(|w| w == ["--ro-live", ".git"]));
+        assert!(args.windows(2).any(|w| w == ["--ro-live", "node_modules"]));
+        assert!(
+            !args.windows(2).any(|w| w == ["--ro-live", ".git/hooks"]),
+            "nested ro_bind_from_live descendant should be deduplicated under `.git`"
+        );
         assert!(
             args.windows(2)
                 .any(|w| w == ["--actor-read", "/opt/toolchain"])
         );
+        assert!(args.windows(2).any(|w| w == ["--actor-rw", "/opt/cache"]));
+        assert!(args.contains(&"--actor-net"));
         assert!(
             !args.contains(&"--read"),
             "actor must never inherit probe read_allow"
@@ -3078,11 +3644,17 @@ mod tests {
             "actor must never inherit probe rw_allow"
         );
 
-        // Probe must never receive actor flags.
+        // Probe builds cleanly with probe-only config and rejects all actor/ro-bind fields fail-closed.
+        let probe_cfg = SandboxExecConfig {
+            exec_arg: "--internal-exec".into(),
+            init_arg: "--internal-init".into(),
+            ..SandboxExecConfig::default()
+        };
         let pcmd = build_confined(
             &ConfinedSpec {
                 profile: Profile::Probe,
                 timeout_secs: None,
+                exec_cfg: &probe_cfg,
                 ..actor_spec
             },
             ConfinedIo::Inherit,
@@ -3093,7 +3665,137 @@ mod tests {
         assert!(pargs.windows(2).any(|w| w == ["--read", "/probe/ro"]));
         assert!(pargs.windows(2).any(|w| w == ["--rw", "/probe/rw"]));
         assert!(!pargs.contains(&"--ro-bind"));
+        assert!(!pargs.contains(&"--ro-live"));
         assert!(!pargs.contains(&"--actor-read"));
+        assert!(!pargs.contains(&"--actor-rw"));
+        assert!(!pargs.contains(&"--actor-net"));
+
+        for bad_probe_cfg in [
+            SandboxExecConfig {
+                ro_bind_protected: true,
+                ..SandboxExecConfig::default()
+            },
+            SandboxExecConfig {
+                actor_read_allow: vec![PathBuf::from("/opt/toolchain")],
+                ..SandboxExecConfig::default()
+            },
+            SandboxExecConfig {
+                actor_allow_network: true,
+                ..SandboxExecConfig::default()
+            },
+            SandboxExecConfig {
+                actor_rw_allow: vec![PathBuf::from("/opt/cache")],
+                ..SandboxExecConfig::default()
+            },
+            SandboxExecConfig {
+                ro_bind_from_live: vec![".git".into()],
+                ..SandboxExecConfig::default()
+            },
+        ] {
+            let err = build_confined(
+                &ConfinedSpec {
+                    profile: Profile::Probe,
+                    exec_cfg: &bad_probe_cfg,
+                    ..actor_spec
+                },
+                ConfinedIo::Inherit,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, LenrekError::Invalid(_)),
+                "Probe should return Invalid for {bad_probe_cfg:?}, got {err:?}"
+            );
+        }
+
+        // ActorHost allows ro_bind_protected + ro_bind_from_live, and rejects actor-read/rw/net.
+        let host_cfg = SandboxExecConfig {
+            ro_bind_protected: true,
+            ro_bind_from_live: vec![".git".into()],
+            ..SandboxExecConfig::default()
+        };
+        let hcmd = build_confined(
+            &ConfinedSpec {
+                profile: Profile::ActorHost,
+                exec_cfg: &host_cfg,
+                ..actor_spec
+            },
+            ConfinedIo::Inherit,
+        )
+        .unwrap();
+        let hargs: Vec<&str> = hcmd.get_args().map(|a| a.to_str().unwrap()).collect();
+        assert!(hargs.windows(2).any(|w| w == ["--ro-bind", "lenrek.toml"]));
+        assert!(hargs.windows(2).any(|w| w == ["--ro-live", ".git"]));
+        assert!(!hargs.contains(&"--read"));
+        assert!(!hargs.contains(&"--rw"));
+        assert!(!hargs.contains(&"--actor-read"));
+        assert!(!hargs.contains(&"--actor-rw"));
+        assert!(!hargs.contains(&"--actor-net"));
+
+        for bad_host_cfg in [
+            SandboxExecConfig {
+                actor_read_allow: vec![PathBuf::from("/opt/toolchain")],
+                ..SandboxExecConfig::default()
+            },
+            SandboxExecConfig {
+                actor_rw_allow: vec![PathBuf::from("/opt/cache")],
+                ..SandboxExecConfig::default()
+            },
+            SandboxExecConfig {
+                actor_allow_network: true,
+                ..SandboxExecConfig::default()
+            },
+        ] {
+            let err = build_confined(
+                &ConfinedSpec {
+                    profile: Profile::ActorHost,
+                    exec_cfg: &bad_host_cfg,
+                    ..actor_spec
+                },
+                ConfinedIo::Inherit,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, LenrekError::Invalid(_)),
+                "ActorHost should return Invalid for {bad_host_cfg:?}, got {err:?}"
+            );
+        }
+
+        // Invalid ro_bind_from_live rejected on Actor and ActorHost.
+        for bad_ro_live in [
+            ".lenrek",
+            ".lenrek/objects",
+            "lenrek.toml",
+            "lenrek.toml/sub",
+            "tests",
+            "tests/unit.rs",
+            "docs",
+            "docs/adr",
+            "docs/adr/0001.md",
+            "../escape",
+            "/etc/passwd",
+            "",
+        ] {
+            let bad_live_cfg = SandboxExecConfig {
+                ro_bind_protected: true,
+                ro_bind_from_live: vec![bad_ro_live.into()],
+                ..SandboxExecConfig::default()
+            };
+            for prof in [Profile::Actor, Profile::ActorHost] {
+                let err = build_confined(
+                    &ConfinedSpec {
+                        profile: prof,
+                        exec_cfg: &bad_live_cfg,
+                        ..actor_spec
+                    },
+                    ConfinedIo::Inherit,
+                )
+                .unwrap_err();
+                assert!(
+                    matches!(err, LenrekError::Invalid(_)),
+                    "{prof:?} should reject ro_bind_from_live `{bad_ro_live}`, got {err:?}"
+                );
+            }
+        }
 
         // Invalid exec_arg / init_arg rejected cleanly.
         for bad in ["", "--", "a\0b"] {
@@ -3139,18 +3841,37 @@ mod tests {
     }
 
     #[test]
-    fn node0b_open_allowlist_labeled_reports_actor_read_allow() {
+    fn node0b_open_allowlist_labeled_reports_actor_read_and_rw_allow() {
         let tmp = TempDir::new().unwrap();
         let root = fs::canonicalize(tmp.path()).unwrap();
         let ws = root.join("ws");
         fs::create_dir_all(&ws).unwrap();
-        let err =
-            open_allowlist_labeled(&ws, &["relative/path".to_string()], "actor_read_allow", &[])
-                .err()
-                .expect("relative actor_read_allow entry must fail");
+        let err = open_allowlist_labeled(
+            &ws,
+            &["relative/path".to_string()],
+            "actor_read_allow",
+            &[],
+            "actor_rw_allow",
+        )
+        .err()
+        .expect("relative actor_read_allow entry must fail");
         assert!(
             matches!(err, LenrekError::Invalid(ref m) if m.contains("actor_read_allow")),
             "expected actor_read_allow label in error, got: {err:?}"
+        );
+
+        let err_rw = open_allowlist_labeled(
+            &ws,
+            &[],
+            "actor_read_allow",
+            &["relative/path".to_string()],
+            "actor_rw_allow",
+        )
+        .err()
+        .expect("relative actor_rw_allow entry must fail");
+        assert!(
+            matches!(err_rw, LenrekError::Invalid(ref m) if m.contains("actor_rw_allow")),
+            "expected actor_rw_allow label in error, got: {err_rw:?}"
         );
     }
 
@@ -3173,9 +3894,66 @@ mod tests {
         assert_eq!(ea.init_arg, "__exec-init");
         assert_eq!(ea.alive_fd, None);
         assert!(ea.ro_bind.is_empty());
+        assert!(ea.ro_live.is_empty());
         assert!(ea.actor_read_allow.is_empty());
+        assert!(ea.actor_rw_allow.is_empty());
+        assert!(!ea.actor_allow_network);
 
-        // Reject --rw / --read on Actor, and --ro-bind / --actor-read on Probe.
+        // Valid Actor with all actor flags and ActorHost with ro-bind + ro-live.
+        let actor_full: Vec<String> = [
+            "--profile",
+            "actor",
+            "--w-live",
+            "/tmp/w",
+            "--run-tmp",
+            "/tmp/rt",
+            "--actor-net",
+            "--actor-read",
+            "/opt/ro",
+            "--actor-rw",
+            "/opt/rw",
+            "--ro-bind",
+            "docs/adr",
+            "--ro-live",
+            ".git",
+            "--ro-live",
+            ".git/objects",
+            "--",
+            "true",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let ea_full = parse_exec_args(&actor_full).unwrap();
+        assert!(ea_full.actor_allow_network);
+        assert_eq!(ea_full.actor_read_allow, vec!["/opt/ro"]);
+        assert_eq!(ea_full.actor_rw_allow, vec!["/opt/rw"]);
+        assert_eq!(ea_full.ro_bind, vec!["docs/adr"]);
+        assert_eq!(ea_full.ro_live, vec![".git"]);
+
+        let host_ro: Vec<String> = [
+            "--profile",
+            "actor-host",
+            "--w-live",
+            "/tmp/w",
+            "--run-tmp",
+            "/tmp/rt",
+            "--ro-bind",
+            "lenrek.toml",
+            "--ro-live",
+            ".git",
+            "--",
+            "true",
+        ]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+        let ea_host = parse_exec_args(&host_ro).unwrap();
+        assert_eq!(ea_host.prof, Profile::ActorHost);
+        assert_eq!(ea_host.ro_bind, vec!["lenrek.toml"]);
+        assert_eq!(ea_host.ro_live, vec![".git"]);
+
+        // Reject forbidden flags per profile and invalid/overlapping --ro-live.
         for bad_args in [
             vec![
                 "--profile",
@@ -3220,8 +3998,154 @@ mod tests {
                 "/tmp/w",
                 "--run-tmp",
                 "/tmp/rt",
+                "--ro-live",
+                ".git",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "probe",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
                 "--actor-read",
                 "/tmp/host",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "probe",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--actor-rw",
+                "/tmp/host",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "probe",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--actor-net",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor-host",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--read",
+                "/tmp/host",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor-host",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--rw",
+                "/tmp/host",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor-host",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--actor-read",
+                "/tmp/host",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor-host",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--actor-rw",
+                "/tmp/host",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor-host",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--actor-net",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--ro-live",
+                ".lenrek",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--ro-live",
+                "lenrek.toml",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--ro-bind",
+                "docs/adr",
+                "--ro-live",
+                "docs",
+                "--",
+                "true",
+            ],
+            vec![
+                "--profile",
+                "actor-host",
+                "--w-live",
+                "/tmp/w",
+                "--run-tmp",
+                "/tmp/rt",
+                "--ro-bind",
+                "docs/adr",
+                "--ro-live",
+                "docs/adr/0001.md",
                 "--",
                 "true",
             ],
