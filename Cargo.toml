@@ -6,6 +6,8 @@ license = "AGPL-3.0-only"
 repository = "https://github.com/null0xxx/lenrek"
 description = "Sovereign proof-carrying reality kernel built backwards from 4 mathematical laws"
 
+[workspace]
+
 [dependencies]
 landlock = "0.4"
 rustix = { version = "1.1", features = ["event", "fs", "mount", "process", "thread"] }

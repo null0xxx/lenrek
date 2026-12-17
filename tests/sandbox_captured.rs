@@ -2595,6 +2595,103 @@ fn test_probe_rejects_all_actor_only_fields_fail_closed() {
     }
 }
 
+fn test_probe_nested_crate_with_parent_cargo_toml_requires_workspace_table() {
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let parent_repo = root.join("parent_repo");
+    let parent_cargo = parent_repo.join("Cargo.toml");
+    let ws = parent_repo.join(".atlas/run-1/worktree");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(
+        &parent_cargo,
+        "[package]\nname = \"parent_repo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+
+    let toml_cfg = "\
+[law]
+timeout_secs = 30
+ignore_names = [\".git\", \"target\"]
+read_allow = [\"~/.cargo\", \"~/.rustup\"]
+
+[[invariant]]
+name = \"cargo-check\"
+cmd = [\"cargo\", \"check\", \"--offline\", \"--quiet\"]
+weight = 10
+";
+    fs::write(ws.join("lenrek.toml"), toml_cfg).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn ping() -> u32 {\n    1\n}\n").unwrap();
+
+    let cfg = SandboxExecConfig {
+        exec_arg: "--internal-exec".into(),
+        init_arg: "--internal-init".into(),
+        ..SandboxExecConfig::default()
+    };
+    let run_check_probe = |manifest: &str| {
+        fs::write(ws.join("Cargo.toml"), manifest).unwrap();
+        let (ws_dir, tree, spec) = scan_workspace(&ws).unwrap();
+        let auth = authorize_law_amend(&spec, true).unwrap();
+        run_probes_with(
+            &ws,
+            &BlobSource::Dir(&ws_dir),
+            &tree,
+            &auth,
+            false,
+            &cfg,
+            None,
+            |_| {},
+        )
+        .unwrap()
+    };
+
+    let fail_report = run_check_probe(
+        "\
+[package]
+name = \"nested_probe\"
+version = \"0.1.0\"
+edition = \"2024\"
+",
+    );
+    assert_eq!(fail_report.metrics.energy, 10);
+    assert!(fail_report.metrics.passed.is_empty());
+    assert_eq!(fail_report.outcomes.len(), 1);
+    assert!(!fail_report.outcomes[0].passed);
+    assert_ne!(fail_report.outcomes[0].exit_code, 0);
+    assert!(
+        fail_report.outcomes[0].tail.contains("Permission denied"),
+        "expected Permission denied reading parent Cargo.toml under Profile::Probe, got: {}",
+        fail_report.outcomes[0].tail
+    );
+    let parent_cargo_str = parent_cargo.to_str().unwrap();
+    assert!(
+        fail_report.outcomes[0].tail.contains(parent_cargo_str),
+        "expected parent Cargo.toml path `{parent_cargo_str}` in probe failure tail, got: {}",
+        fail_report.outcomes[0].tail
+    );
+
+    let pass_report = run_check_probe(
+        "\
+[package]
+name = \"nested_probe\"
+version = \"0.1.0\"
+edition = \"2024\"
+
+[workspace]
+",
+    );
+    assert_eq!(
+        pass_report.metrics.energy, 0,
+        "expected E=0 with standalone [workspace], outcomes={:?}",
+        pass_report.outcomes
+    );
+    assert_eq!(pass_report.metrics.passed, vec!["cargo-check".to_string()]);
+    assert_eq!(pass_report.outcomes.len(), 1);
+    assert!(pass_report.outcomes[0].passed);
+    assert_eq!(pass_report.outcomes[0].exit_code, 0);
+    assert!(!ws.join("target").exists());
+    assert!(!ws.join("Cargo.lock").exists());
+}
+
 fn test_actor_host_hardening_eclipse_ro_mounts_setsid_pgid_kill() {
     let toml_cfg = "\
 [law]
@@ -2896,6 +2993,10 @@ fn all_tests() -> Vec<TestCase> {
         TestCase {
             name: "probe_rejects_all_actor_only_fields_fail_closed",
             func: test_probe_rejects_all_actor_only_fields_fail_closed,
+        },
+        TestCase {
+            name: "probe_nested_crate_with_parent_cargo_toml_requires_workspace_table",
+            func: test_probe_nested_crate_with_parent_cargo_toml_requires_workspace_table,
         },
         TestCase {
             name: "actor_host_hardening_eclipse_ro_mounts_setsid_pgid_kill",
